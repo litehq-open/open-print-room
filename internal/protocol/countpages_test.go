@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -392,6 +393,88 @@ func buildIndirectDecodeParmsPDF(t *testing.T) []byte {
 	return buf.Bytes()
 }
 
+// buildIndirectFilterPDF builds a PDF 1.5 file whose object stream names its
+// /FlateDecode filter indirectly: /Filter 6 0 R, or /Filter [6 0 R] when
+// array is true.
+func buildIndirectFilterPDF(t *testing.T, array bool) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.5\n%\xE2\xE3\xCF\xD3\n")
+	const (
+		objStmNum = 4
+		xrefNum   = 5
+		filterNum = 6
+	)
+	type objDef struct {
+		num  int
+		body string
+	}
+	objs := []objDef{
+		{1, "<< /Type /Catalog /Pages 2 0 R >>"},
+		{2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"},
+		{3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>"},
+	}
+	var header bytes.Buffer
+	var bodies bytes.Buffer
+	for i, o := range objs {
+		if i > 0 {
+			header.WriteByte(' ')
+		}
+		fmt.Fprintf(&header, "%d %d", o.num, bodies.Len())
+		bodies.WriteString(o.body)
+		bodies.WriteByte('\n')
+	}
+	first := header.Len() + 1
+	var raw bytes.Buffer
+	raw.Write(header.Bytes())
+	raw.WriteByte(' ')
+	raw.Write(bodies.Bytes())
+	compressed := zlibBytes(t, raw.Bytes())
+
+	writeObj := func(num int, body []byte) int {
+		off := buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj\n", num)
+		buf.Write(body)
+		buf.WriteString("\nendobj\n")
+		return off
+	}
+	filterRef := fmt.Sprintf("%d 0 R", filterNum)
+	if array {
+		filterRef = "[" + filterRef + "]"
+	}
+	stmDict := fmt.Sprintf("<< /Type /ObjStm /N %d /First %d /Length %d /Filter %s >>", len(objs), first, len(compressed), filterRef)
+	stmBody := append([]byte(stmDict+"\nstream\n"), compressed...)
+	stmBody = append(stmBody, []byte("\nendstream")...)
+	objStmOff := writeObj(objStmNum, stmBody)
+	filterOff := writeObj(filterNum, []byte("/FlateDecode"))
+
+	xrefOff := buf.Len()
+	total := filterNum + 1
+	const rowLen = 7
+	rows := make([]byte, 0, total*rowLen)
+	appendRow := func(typ byte, f2, f3 uint32) {
+		rows = append(rows, typ,
+			byte(f2>>24), byte(f2>>16), byte(f2>>8), byte(f2),
+			byte(f3>>8), byte(f3))
+	}
+	appendRow(0, 0, 65535)
+	for i := range objs {
+		appendRow(2, uint32(objStmNum), uint32(i))
+	}
+	appendRow(1, uint32(objStmOff), 0)
+	appendRow(1, uint32(xrefOff), 0)
+	appendRow(1, uint32(filterOff), 0)
+	dict := fmt.Sprintf("<< /Type /XRef /Size %d /W [1 4 2] /Root 1 0 R /Length %d >>", total, len(rows))
+	xrefBody := append([]byte(dict+"\nstream\n"), rows...)
+	xrefBody = append(xrefBody, []byte("\nendstream")...)
+	if off := writeObj(xrefNum, xrefBody); off != xrefOff {
+		t.Fatalf("xref stream offset = %d, want %d", off, xrefOff)
+	}
+	fmt.Fprintf(&buf, "startxref\n%d\n", xrefOff)
+	buf.WriteString("%%EOF\n")
+	return buf.Bytes()
+}
+
 func TestCountPagesClassicXref(t *testing.T) {
 	for _, pages := range []int{1, 2, 13} {
 		for _, compress := range []bool{false, true} {
@@ -482,9 +565,31 @@ func TestCountPagesHybridXrefStream(t *testing.T) {
 
 func TestCountPagesHostileObjectStreamCount(t *testing.T) {
 	pdf := buildHostileObjStmPDF(t)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
 	got, err := CountPages(pdf)
+	runtime.ReadMemStats(&after)
 	if !errors.Is(err, ErrUnreadable) {
 		t.Errorf("CountPages() = (%d, %v), want ErrUnreadable", got, err)
+	}
+	const maxAlloc = 32 << 20
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > maxAlloc {
+		t.Errorf("CountPages() allocated %d bytes for the hostile PDF, want at most %d", allocated, maxAlloc)
+	}
+}
+
+func TestCountPagesIndirectFilter(t *testing.T) {
+	for _, array := range []bool{false, true} {
+		t.Run(fmt.Sprintf("array=%v", array), func(t *testing.T) {
+			pdf := buildIndirectFilterPDF(t, array)
+			got, err := CountPages(pdf)
+			if err != nil {
+				t.Fatalf("CountPages() error = %v", err)
+			}
+			if got != 1 {
+				t.Errorf("CountPages() = %d, want 1", got)
+			}
+		})
 	}
 }
 

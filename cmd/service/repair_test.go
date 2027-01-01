@@ -5,11 +5,15 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -741,20 +745,13 @@ func TestAdminSignInLimit(t *testing.T) {
 	env := newTestEnv(t, nil)
 	base := time.Date(2027, 4, 1, 10, 0, 0, 0, time.UTC)
 	env.svc.now = func() time.Time { return base }
-	resp, body := env.do(http.MethodGet, "/admin/login", "", nil, nil, "")
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /admin/login status = %d, want 200", resp.StatusCode)
-	}
-	pending := findSetCookie(resp, cookieAdminLogin)
-	if pending == nil || pending.Value == "" {
-		t.Fatal("GET /admin/login did not set a pending cookie")
-	}
-	csrf := extractCSRF(t, body)
-	pendingCookie := cookieAdminLogin + "=" + pending.Value
 
 	wrongMessage := ""
 	for i := 0; i < adminMaxFailures; i++ {
-		resp, body = env.doForm(http.MethodPost, "/admin/login", pendingCookie, url.Values{
+		// A fresh pending cookie per attempt proves the limit is for the
+		// whole service, not per cookie.
+		pendingCookie, csrf := env.adminLoginPending()
+		resp, body := env.doForm(http.MethodPost, "/admin/login", pendingCookie, url.Values{
 			"password": {"wrong-password"},
 			"csrf":     {csrf},
 		})
@@ -767,9 +764,10 @@ func TestAdminSignInLimit(t *testing.T) {
 		wrongMessage = string(body)
 	}
 
-	// The 6th attempt is refused even with the right password and the same
-	// plain text as a wrong password.
-	resp, body = env.doForm(http.MethodPost, "/admin/login", pendingCookie, url.Values{
+	// The 6th attempt with a fresh pending cookie is refused even with the
+	// right password and the same plain text as a wrong password.
+	pendingCookie, csrf := env.adminLoginPending()
+	resp, body := env.doForm(http.MethodPost, "/admin/login", pendingCookie, url.Values{
 		"password": {testAdminPassword},
 		"csrf":     {csrf},
 	})
@@ -785,6 +783,7 @@ func TestAdminSignInLimit(t *testing.T) {
 
 	// After the 15 minute window the right password works again.
 	env.svc.now = func() time.Time { return base.Add(16 * time.Minute) }
+	pendingCookie, csrf = env.adminLoginPending()
 	resp, body = env.doForm(http.MethodPost, "/admin/login", pendingCookie, url.Values{
 		"password": {testAdminPassword},
 		"csrf":     {csrf},
@@ -794,6 +793,209 @@ func TestAdminSignInLimit(t *testing.T) {
 	}
 	if findSetCookie(resp, cookieAdmin) == nil {
 		t.Errorf("sign-in after window did not set an admin cookie")
+	}
+}
+
+func cheapAdminHash(t *testing.T, password string) string {
+	t.Helper()
+	salt := []byte("test-salt-16byte")
+	key := pbkdf2SHA256([]byte(password), salt, 1, passwordKeyBytes)
+	return fmt.Sprintf("%s$%d$%s$%s", passwordHashScheme, 1,
+		base64.RawStdEncoding.EncodeToString(salt),
+		base64.RawStdEncoding.EncodeToString(key))
+}
+
+func TestAdminSignInLimitConcurrent(t *testing.T) {
+	env := newTestEnv(t, func(cfg *Config) {
+		cfg.AdminPasswordHash = cheapAdminHash(t, testAdminPassword)
+	})
+	base := time.Date(2027, 4, 2, 10, 0, 0, 0, time.UTC)
+	env.svc.now = func() time.Time { return base }
+
+	const attempts = 10
+	cookies := make([]string, 0, attempts+1)
+	csrfs := make([]string, 0, attempts+1)
+	for i := 0; i < attempts+1; i++ {
+		cookie, csrf := env.adminLoginPending()
+		cookies = append(cookies, cookie)
+		csrfs = append(csrfs, csrf)
+	}
+
+	gate := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(gate) }) }
+	defer release()
+
+	overLimit := make(chan struct{})
+	var overOnce sync.Once
+	var verifications atomic.Int64
+	env.svc.mu.Lock()
+	env.svc.verifyAdminPassword = func(hash, password string) bool {
+		if verifications.Add(1) > adminMaxFailures {
+			overOnce.Do(func() { close(overLimit) })
+		}
+		<-gate
+		return verifyPassword(hash, password)
+	}
+	env.svc.mu.Unlock()
+
+	type result struct {
+		status int
+		body   string
+		admin  bool
+		err    error
+	}
+	results := make(chan result, attempts)
+	for i := 0; i < attempts; i++ {
+		cookie, csrf := cookies[i], csrfs[i]
+		go func() {
+			form := url.Values{"password": {"wrong-password"}, "csrf": {csrf}}.Encode()
+			req, err := http.NewRequest(http.MethodPost, env.baseURL+"/admin/login", strings.NewReader(form))
+			if err != nil {
+				results <- result{err: err}
+				return
+			}
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set("Cookie", cookie)
+			resp, err := env.client.Do(req)
+			if err != nil {
+				results <- result{err: err}
+				return
+			}
+			body, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if readErr != nil {
+				results <- result{err: readErr}
+				return
+			}
+			results <- result{
+				status: resp.StatusCode,
+				body:   string(body),
+				admin:  findSetCookie(resp, cookieAdmin) != nil,
+			}
+		}()
+	}
+
+	var got []result
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	for len(got) < adminMaxFailures {
+		select {
+		case r := <-results:
+			got = append(got, r)
+		case <-overLimit:
+			release()
+			t.Fatalf("more than %d concurrent sign-ins reached the password check", adminMaxFailures)
+		case <-timer.C:
+			release()
+			t.Fatalf("only %d of %d concurrent sign-ins were refused while %d password checks were held", len(got), attempts, adminMaxFailures)
+		}
+	}
+	// The rest are waiting in the password check; let them finish.
+	release()
+	for len(got) < attempts {
+		select {
+		case r := <-results:
+			got = append(got, r)
+		case <-timer.C:
+			t.Fatalf("only %d of %d concurrent sign-ins finished", len(got), attempts)
+		}
+	}
+
+	wantBody := "That sign-in was not accepted.\n"
+	for i, r := range got {
+		if r.err != nil {
+			t.Fatalf("concurrent wrong attempt %d error = %v", i+1, r.err)
+		}
+		if r.status != http.StatusForbidden {
+			t.Errorf("concurrent wrong attempt %d status = %d, want 403", i+1, r.status)
+		}
+		if r.admin {
+			t.Errorf("concurrent wrong attempt %d set an admin cookie", i+1)
+		}
+		if r.body != wantBody {
+			t.Errorf("concurrent wrong attempt %d body = %q, want %q", i+1, r.body, wantBody)
+		}
+	}
+	if gotChecks := verifications.Load(); gotChecks != adminMaxFailures {
+		t.Errorf("password verifications = %d, want %d", gotChecks, adminMaxFailures)
+	}
+
+	// A correct password during the window is refused with the same text.
+	resp, body := env.doForm(http.MethodPost, "/admin/login", cookies[attempts], url.Values{
+		"password": {testAdminPassword},
+		"csrf":     {csrfs[attempts]},
+	})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("correct password during the limit status = %d, want 403 (body %s)", resp.StatusCode, body)
+	}
+	if string(body) != wantBody {
+		t.Errorf("correct password during the limit body = %q, want %q", body, wantBody)
+	}
+	if findSetCookie(resp, cookieAdmin) != nil {
+		t.Errorf("correct password during the limit set an admin cookie")
+	}
+	if gotChecks := verifications.Load(); gotChecks != adminMaxFailures {
+		t.Errorf("password verifications after refused correct password = %d, want %d", gotChecks, adminMaxFailures)
+	}
+}
+
+func TestPrintAgainRefusedWhenPrinterNotAllowed(t *testing.T) {
+	env := newTestEnv(t, nil)
+	fullCookie := env.memberCookie("member-001", "harbour-front")
+	env.uploadOK(fullCookie, uploadOpts{printer: "harbour-front", pdf: makeTestPDF(1)})
+	job := env.claimOK(testPCFrontToken, "harbour-front-pc")
+	resp, data := env.report(testPCFrontToken, job.JobID, protocol.Report{
+		Result: protocol.ResultUnknown, PagesPrinted: 1,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("unknown report status = %d, want 200 (body %s)", resp.StatusCode, data)
+	}
+
+	// The session allows only another printer, so it cannot print the old job
+	// on harbour-front again.
+	narrowCookie := env.memberCookie("member-001", "harbour-copy")
+	resp, body := env.doForm(http.MethodPost, "/jobs/"+job.JobID+"/again", narrowCookie, nil)
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Errorf("print again to a printer not allowed status = %d, want 422 (body %s)", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "That printer is not allowed for you.") {
+		t.Errorf("print again refusal body = %q, want plain printer refusal", body)
+	}
+	if got := len(env.jobsFor("member-001")); got != 1 {
+		t.Errorf("job count after refused print again = %d, want 1", got)
+	}
+	if files := env.jobFiles(); len(files) != 1 {
+		t.Errorf("files after refused print again = %d, want 1", len(files))
+	}
+}
+
+func TestUploadNumberSurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	env1 := newTestEnvInDir(t, dir, nil)
+	memberCookie := env1.memberCookie("member-001", "harbour-front")
+	uploadNumber := "upload-number-across-restart"
+	env1.uploadOK(memberCookie, uploadOpts{printer: "harbour-front", pdf: makeTestPDF(1), uploadID: uploadNumber})
+	jobs := env1.jobsFor("member-001")
+	if len(jobs) != 1 {
+		t.Fatalf("job count after first upload = %d, want 1", len(jobs))
+	}
+	firstJobID := jobs[0].ID
+	env1.svc.Close()
+	_ = env1.srv.Close()
+	_ = env1.ln.Close()
+
+	env2 := newTestEnvInDir(t, dir, nil)
+	resp, body := env2.upload(memberCookie, uploadOpts{printer: "harbour-front", pdf: makeTestPDF(2), uploadID: uploadNumber})
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/" {
+		t.Fatalf("duplicate upload after restart status = %d Location = %q, want 303 / (body %s)", resp.StatusCode, resp.Header.Get("Location"), body)
+	}
+	jobs = env2.jobsFor("member-001")
+	if len(jobs) != 1 {
+		t.Fatalf("job count after duplicate upload across restart = %d, want 1", len(jobs))
+	}
+	if jobs[0].ID != firstJobID {
+		t.Errorf("job after duplicate upload across restart = %q, want the first job %q", jobs[0].ID, firstJobID)
 	}
 }
 

@@ -190,3 +190,24 @@ func (s *Service) loadUsedJTI() error {
 	}
 	return nil
 }
+
+func (s *Service) loadUploads() error {
+	data, err := os.ReadFile(filepath.Join(s.dataDir, "uploads.json"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var stored map[string]uploadRecord
+	if err := json.Unmarshal(data, &stored); err != nil {
+		return err
+	}
+	for key, rec := range stored {
+		if key == "" || rec.JobID == "" || rec.Person == "" {
+			continue
+		}
+		s.uploads[key] = rec
+	}
+	return nil
+}

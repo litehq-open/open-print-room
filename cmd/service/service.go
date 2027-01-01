@@ -32,6 +32,7 @@ const (
 	cookieAdminLogin  = "opr_admin_pending"
 	loginCookieTTL    = 10 * time.Minute
 	uploadNumberTTL   = 10 * time.Minute
+	maxUploadRecords  = 1024
 
 	adminMaxFailures   = 5
 	adminFailureWindow = 15 * time.Minute
@@ -81,6 +82,9 @@ type Service struct {
 	printPCs      []PrintPCConfig
 	connectedHash string
 	adminHash     string
+	// verifyAdminPassword is verifyPassword in production; tests replace it
+	// to observe or pace password checks.
+	verifyAdminPassword func(hash, password string) bool
 
 	mu               sync.Mutex
 	jobs             map[string]*JobRecord
@@ -91,6 +95,7 @@ type Service struct {
 	adminSessions    map[string]int64
 	adminFailCount   int
 	adminFailStart   time.Time
+	adminInFlight    int
 	notify           chan struct{}
 	saveJobHook      func(*JobRecord) error
 	saveLinksHook    func() error
@@ -232,31 +237,32 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 	}
 
 	s := &Service{
-		cfg:           cfg,
-		dataDir:       cfg.DataDir,
-		secret:        secret,
-		logger:        logger,
-		now:           time.Now,
-		sessionTTL:    sessionTTL,
-		retention:     retention,
-		sweepEvery:    sweepEvery,
-		stuckAfter:    stuckAfter,
-		publicURL:     publicURL,
-		maxPDFSize:    maxPDFSize,
-		printersByID:  printersByID,
-		printers:      printers,
-		peopleSet:     peopleSet,
-		peopleOrder:   peopleOrder,
-		printPCs:      printPCs,
-		connectedHash: connectedHash,
-		adminHash:     cfg.AdminPasswordHash,
-		jobs:          make(map[string]*JobRecord),
-		links:         make(map[string]*LinkRecord),
-		linksByHash:   make(map[string]*LinkRecord),
-		usedJTI:       make(map[string]int64),
-		uploads:       make(map[string]uploadRecord),
-		adminSessions: make(map[string]int64),
-		notify:        make(chan struct{}),
+		cfg:                 cfg,
+		dataDir:             cfg.DataDir,
+		secret:              secret,
+		logger:              logger,
+		now:                 time.Now,
+		sessionTTL:          sessionTTL,
+		retention:           retention,
+		sweepEvery:          sweepEvery,
+		stuckAfter:          stuckAfter,
+		publicURL:           publicURL,
+		maxPDFSize:          maxPDFSize,
+		printersByID:        printersByID,
+		printers:            printers,
+		peopleSet:           peopleSet,
+		peopleOrder:         peopleOrder,
+		printPCs:            printPCs,
+		connectedHash:       connectedHash,
+		adminHash:           cfg.AdminPasswordHash,
+		verifyAdminPassword: verifyPassword,
+		jobs:                make(map[string]*JobRecord),
+		links:               make(map[string]*LinkRecord),
+		linksByHash:         make(map[string]*LinkRecord),
+		usedJTI:             make(map[string]int64),
+		uploads:             make(map[string]uploadRecord),
+		adminSessions:       make(map[string]int64),
+		notify:              make(chan struct{}),
 	}
 	if err := s.loadJobs(); err != nil {
 		return nil, errors.New("stored jobs could not be read")
@@ -266,6 +272,9 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 	}
 	if err := s.loadUsedJTI(); err != nil {
 		return nil, errors.New("stored used passes could not be read")
+	}
+	if err := s.loadUploads(); err != nil {
+		return nil, errors.New("stored upload records could not be read")
 	}
 	s.mu.Lock()
 	s.sweepLocked(s.now())
@@ -402,9 +411,9 @@ func (s *Service) sweepLocked(now time.Time) {
 			delete(s.adminSessions, sid)
 		}
 	}
-	for key, rec := range s.uploads {
-		if !now.Before(rec.Exp) {
-			delete(s.uploads, key)
+	if s.trimUploadsLocked(now, maxUploadRecords) {
+		if err := s.saveUploadsLocked(); err != nil {
+			s.logger.Printf("upload records could not be saved")
 		}
 	}
 	if s.adminFailCount > 0 && now.Sub(s.adminFailStart) >= adminFailureWindow {
@@ -453,6 +462,43 @@ func (s *Service) saveUsedJTILocked() error {
 		return err
 	}
 	return atomicWriteFile(filepath.Join(s.dataDir, "used_jti.json"), data)
+}
+
+func (s *Service) saveUploadsLocked() error {
+	data, err := json.MarshalIndent(s.uploads, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(filepath.Join(s.dataDir, "uploads.json"), data)
+}
+
+// trimUploadsLocked drops expired upload records and keeps at most limit of
+// the newest ones. It reports whether anything was removed.
+func (s *Service) trimUploadsLocked(now time.Time, limit int) bool {
+	changed := false
+	for key, rec := range s.uploads {
+		if !now.Before(rec.Exp) {
+			delete(s.uploads, key)
+			changed = true
+		}
+	}
+	for len(s.uploads) > limit {
+		var oldestKey string
+		var oldestExp time.Time
+		first := true
+		for key, rec := range s.uploads {
+			if first || rec.Exp.Before(oldestExp) ||
+				(rec.Exp.Equal(oldestExp) && key < oldestKey) {
+				oldestKey, oldestExp, first = key, rec.Exp, false
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(s.uploads, oldestKey)
+		changed = true
+	}
+	return changed
 }
 
 func (s *Service) signalLocked() {

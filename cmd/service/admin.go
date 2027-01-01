@@ -69,14 +69,20 @@ func (s *Service) adminLoginSubmit(w http.ResponseWriter, r *http.Request) {
 		s.adminFailCount = 0
 		s.adminFailStart = time.Time{}
 	}
-	if s.adminFailCount >= adminMaxFailures {
+	// Reserve a place before the slow password check so concurrent attempts
+	// all count against the whole-service limit.
+	if s.adminFailCount+s.adminInFlight >= adminMaxFailures {
 		s.mu.Unlock()
 		writePlain(w, http.StatusForbidden, "That sign-in was not accepted.")
 		return
 	}
+	s.adminInFlight++
+	verify := s.verifyAdminPassword
 	s.mu.Unlock()
-	if !verifyPassword(s.adminHash, r.PostForm.Get("password")) {
-		s.mu.Lock()
+	ok := verify(s.adminHash, r.PostForm.Get("password"))
+	s.mu.Lock()
+	s.adminInFlight--
+	if !ok {
 		now = s.now()
 		if s.adminFailCount > 0 && now.Sub(s.adminFailStart) >= adminFailureWindow {
 			s.adminFailCount = 0
@@ -90,7 +96,6 @@ func (s *Service) adminLoginSubmit(w http.ResponseWriter, r *http.Request) {
 		writePlain(w, http.StatusForbidden, "That sign-in was not accepted.")
 		return
 	}
-	s.mu.Lock()
 	s.adminFailCount = 0
 	s.adminFailStart = time.Time{}
 	s.mu.Unlock()

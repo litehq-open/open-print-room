@@ -123,8 +123,9 @@ func (s *Service) handleClaim(w http.ResponseWriter, r *http.Request, pc PrintPC
 				return
 			}
 			*found = updated
+			jobID := found.ID
 			resp := protocol.Job{
-				JobID:     found.ID,
+				JobID:     jobID,
 				PrinterID: found.Printer,
 				Pages:     found.Pages,
 				Copies:    found.Options.Copies,
@@ -135,7 +136,7 @@ func (s *Service) handleClaim(w http.ResponseWriter, r *http.Request, pc PrintPC
 				SHA256:    found.SHA256,
 			}
 			s.mu.Unlock()
-			s.logger.Printf("job %s offered", found.ID)
+			s.logger.Printf("job %s offered", jobID)
 			writeJSON(w, http.StatusOK, resp)
 			return
 		}

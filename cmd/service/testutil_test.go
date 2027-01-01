@@ -280,6 +280,19 @@ func extractCSRF(t *testing.T, body []byte) string {
 	return string(m[1])
 }
 
+func (e *testEnv) adminLoginPending() (cookie, csrf string) {
+	e.t.Helper()
+	resp, body := e.do(http.MethodGet, "/admin/login", "", nil, nil, "")
+	if resp.StatusCode != http.StatusOK {
+		e.t.Fatalf("GET /admin/login status = %d, want 200", resp.StatusCode)
+	}
+	pending := findSetCookie(resp, cookieAdminLogin)
+	if pending == nil || pending.Value == "" {
+		e.t.Fatalf("GET /admin/login did not set a pending cookie")
+	}
+	return cookieAdminLogin + "=" + pending.Value, extractCSRF(e.t, body)
+}
+
 func (e *testEnv) adminLogin() (adminCookie, csrf string) {
 	e.t.Helper()
 	resp, body := e.do(http.MethodGet, "/admin/login", "", nil, nil, "")

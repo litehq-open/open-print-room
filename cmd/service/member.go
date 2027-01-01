@@ -368,7 +368,8 @@ func (s *Service) createJob(person, sessionID, uploadNumber, printerID string, o
 	now := s.now()
 	uploadKey := ""
 	if uploadNumber != "" {
-		uploadKey = sessionID + "\x00" + uploadNumber
+		keySum := sha256.Sum256([]byte(sessionID + "\x00" + uploadNumber))
+		uploadKey = hex.EncodeToString(keySum[:])
 		if rec, ok := s.uploads[uploadKey]; ok && rec.Person == person && now.Before(rec.Exp) {
 			return nil, true, nil
 		}
@@ -404,7 +405,11 @@ func (s *Service) createJob(person, sessionID, uploadNumber, printerID string, o
 	}
 	s.jobs[jobID] = j
 	if uploadKey != "" {
+		s.trimUploadsLocked(now, maxUploadRecords-1)
 		s.uploads[uploadKey] = uploadRecord{JobID: jobID, Person: person, Exp: now.Add(uploadNumberTTL)}
+		if err := s.saveUploadsLocked(); err != nil {
+			s.logger.Printf("upload records could not be saved")
+		}
 	}
 	s.signalLocked()
 	s.logger.Printf("job %s queued", jobID)
@@ -434,6 +439,11 @@ func (s *Service) handleJobPath(w http.ResponseWriter, r *http.Request) {
 	if old == nil || old.Person != ms.Person {
 		s.mu.Unlock()
 		writePlain(w, http.StatusNotFound, "That job was not found.")
+		return
+	}
+	if !containsString(ms.Printers, old.Printer) {
+		s.mu.Unlock()
+		writePlain(w, http.StatusUnprocessableEntity, "That printer is not allowed for you.")
 		return
 	}
 	if old.State == protocol.StateExpired {

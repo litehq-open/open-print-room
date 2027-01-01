@@ -1,0 +1,51 @@
+{
+  "listen": "127.0.0.1:8443",
+  "cert": "cert.pem",
+  "key": "key.pem",
+  "data_dir": "data",
+  "public_url": "https://prints.harbour-house.example",
+  "connected_system_token_sha256": "REPLACE-WITH-SHA256-HEX-OF-CONNECTED-SYSTEM-TOKEN",
+  "pass_secret": "REPLACE-WITH-RANDOM-PASS-SECRET",
+  "admin_password_hash": "REPLACE-WITH-PBKDF2-SHA256-ADMIN-PASSWORD-HASH",
+  "session_lifetime": "8h",
+  "retention": "24h",
+  "sweep_interval": "1m",
+  "stuck_after_minutes": 30,
+  "print_pcs": [
+    {
+      "id": "harbour-front-pc",
+      "printer": "harbour-front",
+      "token_sha256": "REPLACE-WITH-SHA256-HEX-OF-PRINT-PC-TOKEN"
+    }
+  ],
+  "people": [
+    "member-001",
+    "member-002"
+  ],
+  "printers": [
+    {
+      "id": "harbour-front",
+      "name": "Front office",
+      "paper": ["A4", "A3"],
+      "color": true,
+      "duplex": true,
+      "pdf_direct": true
+    },
+    {
+      "id": "harbour-copy",
+      "name": "Copy room",
+      "paper": ["A4"],
+      "color": false,
+      "duplex": false,
+      "pdf_direct": true
+    },
+    {
+      "id": "harbour-legacy",
+      "name": "Back office",
+      "paper": ["A4"],
+      "color": false,
+      "duplex": false,
+      "pdf_direct": false
+    }
+  ]
+}

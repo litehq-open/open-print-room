@@ -1,0 +1,731 @@
+package main
+
+import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/litehq-open/open-print-room/internal/protocol"
+)
+
+const (
+	maxJSONBody       = 1 << 20
+	maxPDFSize        = 50 << 20
+	maxFormOverhead   = 1 << 20
+	passMaxAhead      = 10 * time.Minute
+	cookieMember      = "opr_member"
+	cookieAdmin       = "opr_admin"
+	cookieAdminLogin  = "opr_admin_pending"
+	loginCookieTTL    = 10 * time.Minute
+	uploadNumberTTL   = 10 * time.Minute
+	maxUploadRecords  = 1024
+
+	adminMaxFailures   = 5
+	adminFailureWindow = 15 * time.Minute
+	defaultStuckAfter  = 30 * time.Minute
+)
+
+type memberSession struct {
+	Kind     string   `json:"kind"`
+	Sid      string   `json:"sid"`
+	Person   string   `json:"person"`
+	Printers []string `json:"printers"`
+	LinkID   string   `json:"link_id,omitempty"`
+	Exp      int64    `json:"exp"`
+}
+
+type uploadRecord struct {
+	JobID  string    `json:"job_id"`
+	Person string    `json:"person"`
+	Exp    time.Time `json:"exp"`
+}
+
+type adminSession struct {
+	Kind string `json:"kind"`
+	Sid  string `json:"sid"`
+	Exp  int64  `json:"exp"`
+}
+
+// Service is the print service: HTTPS handlers, the job queue state machine,
+// storage under the data folder and the sweeper.
+type Service struct {
+	cfg        Config
+	dataDir    string
+	secret     []byte
+	logger     *log.Logger
+	now        func() time.Time
+	sessionTTL time.Duration
+	retention  time.Duration
+	sweepEvery time.Duration
+	stuckAfter time.Duration
+	publicURL  string
+	maxPDFSize int64
+
+	printersByID  map[string]protocol.Printer
+	printers      []protocol.Printer
+	peopleSet     map[string]bool
+	peopleOrder   []string
+	printPCs      []PrintPCConfig
+	connectedHash string
+	adminHash     string
+	// verifyAdminPassword is verifyPassword in production; tests replace it
+	// to observe or pace password checks.
+	verifyAdminPassword func(hash, password string) bool
+
+	mu               sync.Mutex
+	jobs             map[string]*JobRecord
+	links            map[string]*LinkRecord
+	linksByHash      map[string]*LinkRecord
+	usedJTI          map[string]int64
+	uploads          map[string]uploadRecord
+	adminSessions    map[string]int64
+	adminFailCount   int
+	adminFailStart   time.Time
+	adminInFlight    int
+	notify           chan struct{}
+	saveJobHook      func(*JobRecord) error
+	saveLinksHook    func() error
+
+	sweepStop chan struct{}
+	sweepDone chan struct{}
+}
+
+// NewService checks the settings, loads stored state, sweeps expired jobs
+// once on start and returns a ready service.
+func NewService(cfg Config, logger *log.Logger) (*Service, error) {
+	if logger == nil {
+		logger = log.Default()
+	}
+	if cfg.DataDir == "" {
+		return nil, errors.New("data_dir is required")
+	}
+	sessionTTL, err := parseDurationSetting("session_lifetime", cfg.SessionLifetime, defaultSessionLifetime)
+	if err != nil {
+		return nil, err
+	}
+	retention, err := parseDurationSetting("retention", cfg.Retention, defaultRetention)
+	if err != nil {
+		return nil, err
+	}
+	sweepEvery, err := parseDurationSetting("sweep_interval", cfg.SweepInterval, defaultSweepInterval)
+	if err != nil {
+		return nil, err
+	}
+	stuckAfter := defaultStuckAfter
+	if cfg.StuckAfterMinutes < 0 {
+		return nil, errors.New("stuck_after_minutes must not be negative")
+	}
+	if cfg.StuckAfterMinutes > 0 {
+		stuckAfter = time.Duration(cfg.StuckAfterMinutes) * time.Minute
+	}
+	if isPlaceholderValue(cfg.AdminPasswordHash) || sampleAdminHashes[cfg.AdminPasswordHash] {
+		return nil, errors.New("admin_password_hash must be a freshly made hash, not a sample or placeholder; use -hash-password")
+	}
+	if _, _, _, err := parsePasswordHash(cfg.AdminPasswordHash); err != nil {
+		return nil, err
+	}
+	if isPlaceholderValue(cfg.PassSecret) || samplePassSecrets[strings.ToLower(cfg.PassSecret)] {
+		return nil, errors.New("pass_secret must be a fresh secret, not a sample or placeholder; use -gen-secret")
+	}
+	if len(cfg.PassSecret) < minPassSecretLength {
+		return nil, errors.New("pass_secret must be at least 32 characters")
+	}
+	connectedHash := strings.ToLower(cfg.ConnectedSystemTokenSHA256)
+	if connectedHash != "" {
+		if isPlaceholderValue(connectedHash) || sampleTokenHashes[connectedHash] {
+			return nil, errors.New("connected_system_token_sha256 must be a fresh token hash, not a sample or placeholder; use -gen-token and -hash-token")
+		}
+		if !isHex64(connectedHash) {
+			return nil, errors.New("connected_system_token_sha256 must be a SHA-256 hex hash")
+		}
+	}
+	seenTokenHashes := make(map[string]bool)
+	if connectedHash != "" {
+		seenTokenHashes[connectedHash] = true
+	}
+
+	printersByID := make(map[string]protocol.Printer)
+	printers := make([]protocol.Printer, 0, len(cfg.Printers))
+	for _, p := range cfg.Printers {
+		if p.ID == "" || p.Name == "" {
+			return nil, errors.New("every printer needs an id and a name")
+		}
+		if _, dup := printersByID[p.ID]; dup {
+			return nil, errors.New("printer ids must be unique")
+		}
+		if len(p.Paper) == 0 {
+			return nil, errors.New("every printer needs at least one paper size")
+		}
+		for _, paper := range p.Paper {
+			if paper != protocol.PaperA4 && paper != protocol.PaperA3 {
+				return nil, errors.New("printer paper sizes must be A4 or A3")
+			}
+		}
+		printersByID[p.ID] = p
+		printers = append(printers, p)
+	}
+
+	peopleSet := make(map[string]bool)
+	peopleOrder := make([]string, 0, len(cfg.People))
+	for _, person := range cfg.People {
+		if person == "" || strings.ContainsAny(person, " \t\r\n/") {
+			return nil, errors.New("person numbers must not be empty or contain spaces or slashes")
+		}
+		if peopleSet[person] {
+			continue
+		}
+		peopleSet[person] = true
+		peopleOrder = append(peopleOrder, person)
+	}
+
+	printPCs := make([]PrintPCConfig, 0, len(cfg.PrintPCs))
+	seenPC := make(map[string]bool)
+	for _, pc := range cfg.PrintPCs {
+		if pc.ID == "" {
+			return nil, errors.New("every print PC needs an id")
+		}
+		if seenPC[pc.ID] {
+			return nil, errors.New("print PC ids must be unique")
+		}
+		seenPC[pc.ID] = true
+		if _, ok := printersByID[pc.Printer]; !ok {
+			return nil, errors.New("every print PC needs a known printer")
+		}
+		pc.TokenSHA256 = strings.ToLower(pc.TokenSHA256)
+		if isPlaceholderValue(pc.TokenSHA256) || sampleTokenHashes[pc.TokenSHA256] {
+			return nil, errors.New("every print PC needs a fresh token_sha256 hash, not a sample or placeholder; use -gen-token and -hash-token")
+		}
+		if !isHex64(pc.TokenSHA256) {
+			return nil, errors.New("every print PC needs a token_sha256 hash")
+		}
+		if seenTokenHashes[pc.TokenSHA256] {
+			return nil, errors.New("token hashes must be different for the connected system and every print PC")
+		}
+		seenTokenHashes[pc.TokenSHA256] = true
+		printPCs = append(printPCs, pc)
+	}
+
+	publicURL := cfg.PublicURL
+	if publicURL == "" {
+		publicURL = defaultPublicURL
+	}
+	publicURL = strings.TrimRight(publicURL, "/")
+
+	if err := os.MkdirAll(filepath.Join(cfg.DataDir, "jobs"), 0o700); err != nil {
+		return nil, errors.New("the data folder could not be created")
+	}
+	if err := os.MkdirAll(filepath.Join(cfg.DataDir, "files"), 0o700); err != nil {
+		return nil, errors.New("the data folder could not be created")
+	}
+	secret, err := loadOrCreateSecret(cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
+
+	s := &Service{
+		cfg:                 cfg,
+		dataDir:             cfg.DataDir,
+		secret:              secret,
+		logger:              logger,
+		now:                 time.Now,
+		sessionTTL:          sessionTTL,
+		retention:           retention,
+		sweepEvery:          sweepEvery,
+		stuckAfter:          stuckAfter,
+		publicURL:           publicURL,
+		maxPDFSize:          maxPDFSize,
+		printersByID:        printersByID,
+		printers:            printers,
+		peopleSet:           peopleSet,
+		peopleOrder:         peopleOrder,
+		printPCs:            printPCs,
+		connectedHash:       connectedHash,
+		adminHash:           cfg.AdminPasswordHash,
+		verifyAdminPassword: verifyPassword,
+		jobs:                make(map[string]*JobRecord),
+		links:               make(map[string]*LinkRecord),
+		linksByHash:         make(map[string]*LinkRecord),
+		usedJTI:             make(map[string]int64),
+		uploads:             make(map[string]uploadRecord),
+		adminSessions:       make(map[string]int64),
+		notify:              make(chan struct{}),
+	}
+	if err := s.loadJobs(); err != nil {
+		return nil, errors.New("stored jobs could not be read")
+	}
+	if err := s.loadLinks(); err != nil {
+		return nil, errors.New("stored links could not be read")
+	}
+	if err := s.loadUsedJTI(); err != nil {
+		return nil, errors.New("stored used passes could not be read")
+	}
+	if err := s.loadUploads(); err != nil {
+		return nil, errors.New("stored upload records could not be read")
+	}
+	s.mu.Lock()
+	s.sweepLocked(s.now())
+	s.mu.Unlock()
+	return s, nil
+}
+
+// StartSweeper starts the timer that expires old jobs and deletes their files.
+func (s *Service) StartSweeper() {
+	s.mu.Lock()
+	if s.sweepStop != nil {
+		s.mu.Unlock()
+		return
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	s.sweepStop = stop
+	s.sweepDone = done
+	interval := s.sweepEvery
+	s.mu.Unlock()
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				s.Sweep()
+			}
+		}
+	}()
+}
+
+// Close stops the sweeper timer if it is running.
+func (s *Service) Close() {
+	s.mu.Lock()
+	stop := s.sweepStop
+	done := s.sweepDone
+	s.sweepStop = nil
+	s.sweepDone = nil
+	s.mu.Unlock()
+	if stop != nil {
+		close(stop)
+		<-done
+	}
+}
+
+// Sweep expires jobs whose time has run out, deletes files of terminal jobs
+// and drops used pass ids whose expiry has passed.
+func (s *Service) Sweep() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sweepLocked(s.now())
+}
+
+func (s *Service) sweepLocked(now time.Time) {
+	expiredNow := 0
+	for _, j := range s.jobs {
+		updated := *j
+		changed := false
+		expired := false
+		switch updated.State {
+		case protocol.StateQueued, protocol.StateOffered, protocol.StatePrinting, protocol.StateUnknown:
+			if !now.Before(updated.ExpiresAt) {
+				updated.State = protocol.StateExpired
+				changed = true
+				expired = true
+			} else if (updated.State == protocol.StatePrinting || updated.State == protocol.StateOffered) &&
+				!updated.Reported && s.stuckAfter > 0 {
+				start := updated.CreatedAt
+				if updated.OfferedAt != nil {
+					start = *updated.OfferedAt
+				}
+				if !now.Before(start.Add(s.stuckAfter)) {
+					updated.State = protocol.StateUnknown
+					changed = true
+				}
+			}
+		}
+		deleteFileID := ""
+		if updated.State == protocol.StateExpired || updated.State == protocol.StatePrinted || updated.State == protocol.StateFailed {
+			if updated.FileID != "" {
+				deleteFileID = updated.FileID
+				updated.FileID = ""
+				changed = true
+			}
+		}
+		if changed {
+			if err := s.saveJobLocked(&updated); err != nil {
+				s.logger.Printf("a job record could not be saved")
+				continue
+			}
+			*j = updated
+			if deleteFileID != "" {
+				s.removeBlobLocked(deleteFileID)
+			}
+			if expired {
+				expiredNow++
+			}
+		}
+	}
+
+	referenced := make(map[string]bool)
+	for _, j := range s.jobs {
+		if j.State != protocol.StateExpired && j.State != protocol.StatePrinted && j.State != protocol.StateFailed && j.FileID != "" {
+			referenced[j.FileID+".pdf"] = true
+		}
+	}
+	if entries, err := os.ReadDir(filepath.Join(s.dataDir, "files")); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || referenced[e.Name()] {
+				continue
+			}
+			_ = os.Remove(filepath.Join(s.dataDir, "files", e.Name()))
+		}
+	}
+
+	jtiChanged := false
+	for jti, exp := range s.usedJTI {
+		if exp <= now.Unix() {
+			delete(s.usedJTI, jti)
+			jtiChanged = true
+		}
+	}
+	if jtiChanged {
+		if err := s.saveUsedJTILocked(); err != nil {
+			s.logger.Printf("used passes could not be saved")
+		}
+	}
+	for sid, exp := range s.adminSessions {
+		if exp <= now.Unix() {
+			delete(s.adminSessions, sid)
+		}
+	}
+	if s.trimUploadsLocked(now, maxUploadRecords) {
+		if err := s.saveUploadsLocked(); err != nil {
+			s.logger.Printf("upload records could not be saved")
+		}
+	}
+	if s.adminFailCount > 0 && now.Sub(s.adminFailStart) >= adminFailureWindow {
+		s.adminFailCount = 0
+		s.adminFailStart = time.Time{}
+	}
+	if expiredNow > 0 {
+		s.logger.Printf("sweeper expired %d jobs", expiredNow)
+	}
+}
+
+func (s *Service) saveJobLocked(j *JobRecord) error {
+	if s.saveJobHook != nil {
+		if err := s.saveJobHook(j); err != nil {
+			return err
+		}
+	}
+	data, err := json.MarshalIndent(j, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(s.jobPath(j.ID), data)
+}
+
+func (s *Service) saveLinksLocked() error {
+	if s.saveLinksHook != nil {
+		if err := s.saveLinksHook(); err != nil {
+			return err
+		}
+	}
+	list := make([]*LinkRecord, 0, len(s.links))
+	for _, l := range s.links {
+		list = append(list, l)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
+	data, err := json.MarshalIndent(list, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(filepath.Join(s.dataDir, "links.json"), data)
+}
+
+func (s *Service) saveUsedJTILocked() error {
+	data, err := json.MarshalIndent(s.usedJTI, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(filepath.Join(s.dataDir, "used_jti.json"), data)
+}
+
+func (s *Service) saveUploadsLocked() error {
+	data, err := json.MarshalIndent(s.uploads, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(filepath.Join(s.dataDir, "uploads.json"), data)
+}
+
+// trimUploadsLocked drops expired upload records and keeps at most limit of
+// the newest ones. It reports whether anything was removed.
+func (s *Service) trimUploadsLocked(now time.Time, limit int) bool {
+	changed := false
+	for key, rec := range s.uploads {
+		if !now.Before(rec.Exp) {
+			delete(s.uploads, key)
+			changed = true
+		}
+	}
+	for len(s.uploads) > limit {
+		var oldestKey string
+		var oldestExp time.Time
+		first := true
+		for key, rec := range s.uploads {
+			if first || rec.Exp.Before(oldestExp) ||
+				(rec.Exp.Equal(oldestExp) && key < oldestKey) {
+				oldestKey, oldestExp, first = key, rec.Exp, false
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(s.uploads, oldestKey)
+		changed = true
+	}
+	return changed
+}
+
+func (s *Service) signalLocked() {
+	close(s.notify)
+	s.notify = make(chan struct{})
+}
+
+func (s *Service) generateJobIDLocked() (string, error) {
+	for i := 0; i < 8; i++ {
+		part, err := randomHex(12)
+		if err != nil {
+			return "", err
+		}
+		id := "job-" + part
+		if _, exists := s.jobs[id]; !exists {
+			return id, nil
+		}
+	}
+	return "", errors.New("could not make a job id")
+}
+
+func loadOrCreateSecret(dataDir string) ([]byte, error) {
+	path := filepath.Join(dataDir, "secret.key")
+	data, err := os.ReadFile(path)
+	if err == nil {
+		if len(data) < 32 {
+			return nil, errors.New("the session key is too short")
+		}
+		return data, nil
+	}
+	if !os.IsNotExist(err) {
+		return nil, errors.New("the session key could not be read")
+	}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return nil, errors.New("the session key could not be made")
+	}
+	if err := atomicWriteFile(path, key); err != nil {
+		return nil, errors.New("the session key could not be saved")
+	}
+	return key, nil
+}
+
+func (s *Service) signRaw(purpose string, payload []byte) []byte {
+	mac := hmac.New(sha256.New, s.secret)
+	mac.Write([]byte(purpose))
+	mac.Write([]byte{0})
+	mac.Write(payload)
+	return mac.Sum(nil)
+}
+
+func (s *Service) signValue(purpose string, v any) (string, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	payload := base64.RawURLEncoding.EncodeToString(raw)
+	sig := base64.RawURLEncoding.EncodeToString(s.signRaw(purpose, []byte(payload)))
+	return payload + "." + sig, nil
+}
+
+func (s *Service) verifyValue(purpose, value string, v any) bool {
+	parts := strings.Split(value, ".")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return false
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return false
+	}
+	if subtle.ConstantTimeCompare(sig, s.signRaw(purpose, []byte(parts[0]))) != 1 {
+		return false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	return dec.Decode(v) == nil
+}
+
+func (s *Service) newMemberSession(person string, printers []string, linkID string) (string, error) {
+	sid, err := randomHex(16)
+	if err != nil {
+		return "", err
+	}
+	ms := memberSession{
+		Kind:     "member",
+		Sid:      sid,
+		Person:   person,
+		Printers: append([]string(nil), printers...),
+		LinkID:   linkID,
+		Exp:      s.now().Add(s.sessionTTL).Unix(),
+	}
+	return s.signValue("member", ms)
+}
+
+// memberSessionAllowed checks that the person, the personal link (if the
+// session came from one) and every printer in the session are still allowed.
+func (s *Service) memberSessionAllowed(ms memberSession) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.peopleSet[ms.Person] {
+		return false
+	}
+	if ms.LinkID != "" {
+		link := s.links[ms.LinkID]
+		if link == nil || link.Withdrawn || link.Person != ms.Person {
+			return false
+		}
+		for _, id := range ms.Printers {
+			if !containsString(link.Printers, id) {
+				return false
+			}
+		}
+	}
+	for _, id := range ms.Printers {
+		if _, ok := s.printersByID[id]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) readMemberSession(w http.ResponseWriter, r *http.Request) (memberSession, bool) {
+	var ms memberSession
+	c, err := r.Cookie(cookieMember)
+	if err != nil || c.Value == "" {
+		return ms, false
+	}
+	if !s.verifyValue("member", c.Value, &ms) {
+		clearCookie(w, cookieMember, s.now())
+		return ms, false
+	}
+	if ms.Kind != "member" || ms.Person == "" || len(ms.Printers) == 0 || ms.Exp <= s.now().Unix() {
+		clearCookie(w, cookieMember, s.now())
+		return ms, false
+	}
+	if !s.memberSessionAllowed(ms) {
+		clearCookie(w, cookieMember, s.now())
+		return memberSession{}, false
+	}
+	return ms, true
+}
+
+func (s *Service) newAdminSession() (adminSession, string, error) {
+	sid, err := randomHex(16)
+	if err != nil {
+		return adminSession{}, "", err
+	}
+	exp := s.now().Add(s.sessionTTL).Unix()
+	as := adminSession{Kind: "admin", Sid: sid, Exp: exp}
+	value, err := s.signValue("admin", as)
+	if err != nil {
+		return adminSession{}, "", err
+	}
+	s.mu.Lock()
+	s.adminSessions[sid] = exp
+	s.mu.Unlock()
+	return as, value, nil
+}
+
+func (s *Service) readAdminSession(r *http.Request) (adminSession, bool) {
+	var as adminSession
+	c, err := r.Cookie(cookieAdmin)
+	if err != nil || c.Value == "" {
+		return as, false
+	}
+	if !s.verifyValue("admin", c.Value, &as) {
+		return as, false
+	}
+	if as.Kind != "admin" || as.Sid == "" || as.Exp <= s.now().Unix() {
+		return as, false
+	}
+	s.mu.Lock()
+	exp, ok := s.adminSessions[as.Sid]
+	s.mu.Unlock()
+	if !ok || exp <= s.now().Unix() {
+		return as, false
+	}
+	return as, true
+}
+
+func (s *Service) csrfForSession(sid string) string {
+	mac := hmac.New(sha256.New, s.secret)
+	mac.Write([]byte("csrf\x00"))
+	mac.Write([]byte(sid))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Service) loginCSRF(nonce string) string {
+	mac := hmac.New(sha256.New, s.secret)
+	mac.Write([]byte("login\x00"))
+	mac.Write([]byte(nonce))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func constantTimeEqual(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+func setSessionCookie(w http.ResponseWriter, name, value string, ttl time.Duration, now time.Time) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    value,
+		Path:     "/",
+		Expires:  now.Add(ttl),
+		MaxAge:   int(ttl.Seconds()),
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func clearCookie(w http.ResponseWriter, name string, now time.Time) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    "",
+		Path:     "/",
+		Expires:  now.Add(-time.Hour),
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+	})
+}

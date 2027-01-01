@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func zlibBytes(t *testing.T, raw []byte) []byte {
@@ -617,5 +618,190 @@ func TestCountPagesUsesPagesNotDeclaredCount(t *testing.T) {
 	}
 	if got != 2 {
 		t.Errorf("CountPages() = %d, want 2 (the actual pages, not the declared count)", got)
+	}
+}
+
+// buildCyclicPageTreePDF builds a classic PDF whose page tree includes itself
+// as a kid, with the same byte length as the normal two-page tree so all xref
+// offsets stay valid.
+func buildCyclicPageTreePDF(t *testing.T) []byte {
+	t.Helper()
+	pdf := buildClassicPDF(t, 2, false, false)
+	out := bytes.Replace(pdf, []byte("/Kids [3 0 R 4 0 R]"), []byte("/Kids [3 0 R 2 0 R]"), 1)
+	if bytes.Equal(out, pdf) {
+		t.Fatal("fixture replacement failed")
+	}
+	return out
+}
+
+func TestCountPagesCyclicPageTree(t *testing.T) {
+	pdf := buildCyclicPageTreePDF(t)
+	got, err := CountPages(pdf)
+	if !errors.Is(err, ErrUnreadable) {
+		t.Errorf("CountPages() = (%d, %v), want ErrUnreadable", got, err)
+	}
+}
+
+// buildHugeCountPDF builds a tiny PDF whose page tree declares a huge /Count
+// and has no kids.
+func buildHugeCountPDF(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.4\n")
+	offsets := make(map[int]int)
+	writeObj := func(num int, body string) {
+		offsets[num] = buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj\n%s\nendobj\n", num, body)
+	}
+	writeObj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+	writeObj(2, "<< /Type /Pages /Kids [] /Count 16777216 >>")
+	xrefOff := buf.Len()
+	fmt.Fprintf(&buf, "xref\n0 3\n")
+	buf.WriteString("0000000000 65535 f \n")
+	fmt.Fprintf(&buf, "%010d 00000 n \n", offsets[1])
+	fmt.Fprintf(&buf, "%010d 00000 n \n", offsets[2])
+	fmt.Fprintf(&buf, "trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", xrefOff)
+	return buf.Bytes()
+}
+
+func TestCountPagesHugeDeclaredCount(t *testing.T) {
+	pdf := buildHugeCountPDF(t)
+	got, err := CountPages(pdf)
+	if !errors.Is(err, ErrUnreadable) {
+		t.Errorf("CountPages() = (%d, %v), want ErrUnreadable", got, err)
+	}
+}
+
+// buildIndirectLengthPDF builds a PDF 1.5 file whose uncompressed object
+// stream has an indirect /Length and whose raw body contains the bytes
+// "endstream" inside a string. The stream only parses correctly when the
+// indirect /Length is resolved instead of scanning for "endstream".
+func buildIndirectLengthPDF(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.5\n%\xE2\xE3\xCF\xD3\n")
+	const (
+		objStmNum = 4
+		xrefNum   = 5
+		lengthNum = 6
+	)
+	type objDef struct {
+		num  int
+		body string
+	}
+	objs := []objDef{
+		{1, "<< /Type /Catalog /Pages 2 0 R /Note (endstream) >>"},
+		{2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"},
+		{3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>"},
+	}
+	var header bytes.Buffer
+	var bodies bytes.Buffer
+	for i, o := range objs {
+		if i > 0 {
+			header.WriteByte(' ')
+		}
+		fmt.Fprintf(&header, "%d %d", o.num, bodies.Len())
+		bodies.WriteString(o.body)
+		bodies.WriteByte('\n')
+	}
+	first := header.Len() + 1
+	var raw bytes.Buffer
+	raw.Write(header.Bytes())
+	raw.WriteByte(' ')
+	raw.Write(bodies.Bytes())
+	rawData := raw.Bytes()
+	if !bytes.Contains(rawData, []byte("endstream")) {
+		t.Fatal("fixture object stream has no endstream marker inside it")
+	}
+
+	writeObj := func(num int, body []byte) int {
+		off := buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj\n", num)
+		buf.Write(body)
+		buf.WriteString("\nendobj\n")
+		return off
+	}
+	stmDict := fmt.Sprintf("<< /Type /ObjStm /N %d /First %d /Length %d 0 R >>", len(objs), first, lengthNum)
+	stmBody := append([]byte(stmDict+"\nstream\n"), rawData...)
+	stmBody = append(stmBody, []byte("\nendstream")...)
+	objStmOff := writeObj(objStmNum, stmBody)
+	lengthOff := writeObj(lengthNum, []byte(fmt.Sprintf("%d", len(rawData))))
+
+	xrefOff := buf.Len()
+	total := lengthNum + 1
+	const rowLen = 7
+	rows := make([]byte, 0, total*rowLen)
+	appendRow := func(typ byte, f2, f3 uint32) {
+		rows = append(rows, typ,
+			byte(f2>>24), byte(f2>>16), byte(f2>>8), byte(f2),
+			byte(f3>>8), byte(f3))
+	}
+	appendRow(0, 0, 65535)
+	for i := range objs {
+		appendRow(2, uint32(objStmNum), uint32(i))
+	}
+	appendRow(1, uint32(objStmOff), 0)
+	appendRow(1, uint32(xrefOff), 0)
+	appendRow(1, uint32(lengthOff), 0)
+	dict := fmt.Sprintf("<< /Type /XRef /Size %d /W [1 4 2] /Root 1 0 R /Length %d >>", total, len(rows))
+	xrefBody := append([]byte(dict+"\nstream\n"), rows...)
+	xrefBody = append(xrefBody, []byte("\nendstream")...)
+	if off := writeObj(xrefNum, xrefBody); off != xrefOff {
+		t.Fatalf("xref stream offset = %d, want %d", off, xrefOff)
+	}
+	fmt.Fprintf(&buf, "startxref\n%d\n", xrefOff)
+	buf.WriteString("%%EOF\n")
+	return buf.Bytes()
+}
+
+func TestCountPagesIndirectLength(t *testing.T) {
+	pdf := buildIndirectLengthPDF(t)
+	got, err := CountPages(pdf)
+	if err != nil {
+		t.Fatalf("CountPages() error = %v", err)
+	}
+	if got != 1 {
+		t.Errorf("CountPages() = %d, want 1", got)
+	}
+}
+
+// buildHostileXrefStreamPDF builds a small PDF whose xref stream declares
+// /Size 16777216 with /W [1 0 0]; the zlib data is about 16 KiB compressed
+// and inflates to 16 MiB of 0x01 rows.
+func buildHostileXrefStreamPDF(t *testing.T) []byte {
+	t.Helper()
+	rows := bytes.Repeat([]byte{1}, 16777216)
+	xdata := zlibBytes(t, rows)
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.5\n%\xE2\xE3\xCF\xD3\n")
+	xrefOff := buf.Len()
+	dict := fmt.Sprintf("<< /Type /XRef /Size 16777216 /W [1 0 0] /Length %d /Filter /FlateDecode >>", len(xdata))
+	buf.WriteString("1 0 obj\n")
+	buf.WriteString(dict)
+	buf.WriteString("\nstream\n")
+	buf.Write(xdata)
+	buf.WriteString("\nendstream\nendobj\n")
+	fmt.Fprintf(&buf, "startxref\n%d\n", xrefOff)
+	buf.WriteString("%%EOF\n")
+	return buf.Bytes()
+}
+
+func TestCountPagesHostileXrefStream(t *testing.T) {
+	pdf := buildHostileXrefStreamPDF(t)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	start := time.Now()
+	got, err := CountPages(pdf)
+	elapsed := time.Since(start)
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, ErrUnreadable) {
+		t.Errorf("CountPages() = (%d, %v), want ErrUnreadable", got, err)
+	}
+	if elapsed > 5*time.Second {
+		t.Errorf("CountPages() took %v, want at most 5s", elapsed)
+	}
+	const maxAlloc = 64 << 20
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > maxAlloc {
+		t.Errorf("CountPages() allocated %d bytes for the hostile xref stream, want at most %d", allocated, maxAlloc)
 	}
 }

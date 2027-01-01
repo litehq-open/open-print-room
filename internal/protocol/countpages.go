@@ -61,7 +61,7 @@ func CountPages(pdf []byte) (int, error) {
 		deadline:      time.Now().Add(maxPDFTime),
 		memLimit:      maxPDFMemory,
 	}
-	start, err := findStartXref(pdf)
+	start, err := p.findStartXref()
 	if err != nil {
 		return 0, ErrUnreadable
 	}
@@ -187,6 +187,12 @@ func isPDFDelimiter(b byte) bool {
 	return false
 }
 
+// maxPDFCommentBytes bounds how far skipWS scans for the end of a comment.
+// A hostile file can put '%' near many positions; scanning to the end of the
+// data from each one is quadratic. A comment longer than this is treated as
+// running to the end of the data without scanning it.
+const maxPDFCommentBytes = 4096
+
 func skipWS(data []byte, pos int) int {
 	for pos < len(data) {
 		b := data[pos]
@@ -195,9 +201,18 @@ func skipWS(data []byte, pos int) int {
 			continue
 		}
 		if b == '%' {
-			for pos < len(data) && data[pos] != '\n' && data[pos] != '\r' {
-				pos++
+			limit := pos + maxPDFCommentBytes
+			if limit > len(data) {
+				limit = len(data)
 			}
+			rel := bytes.IndexByte(data[pos:limit], '\n')
+			if cr := bytes.IndexByte(data[pos:limit], '\r'); cr >= 0 && (rel < 0 || cr < rel) {
+				rel = cr
+			}
+			if rel < 0 {
+				return len(data)
+			}
+			pos += rel
 			continue
 		}
 		break
@@ -219,15 +234,23 @@ func hexVal(b byte) int {
 
 // parseSignedInt reads an integer token and returns its value and the
 // position just after it. The token must be followed by whitespace, a
-// delimiter or the end of the data.
+// delimiter or the end of the data. Digits are parsed in place, without
+// copying the token, so a long number cannot allocate.
 func parseSignedInt(data []byte, pos int) (int64, int, bool) {
 	pos = skipWS(data, pos)
 	start := pos
+	neg := false
 	if pos < len(data) && (data[pos] == '+' || data[pos] == '-') {
+		neg = data[pos] == '-'
 		pos++
 	}
 	digits := pos
+	var n uint64
 	for pos < len(data) && data[pos] >= '0' && data[pos] <= '9' {
+		if pos-digits >= 19 {
+			return 0, start, false
+		}
+		n = n*10 + uint64(data[pos]-'0')
 		pos++
 	}
 	if pos == digits {
@@ -236,11 +259,20 @@ func parseSignedInt(data []byte, pos int) (int64, int, bool) {
 	if pos < len(data) && !isPDFWhitespace(data[pos]) && !isPDFDelimiter(data[pos]) {
 		return 0, start, false
 	}
-	n, err := strconv.ParseInt(string(data[start:pos]), 10, 64)
-	if err != nil {
+	const maxInt64 = int64(^uint64(0) >> 1)
+	if neg {
+		if n > uint64(maxInt64)+1 {
+			return 0, start, false
+		}
+		if n == uint64(maxInt64)+1 {
+			return -maxInt64 - 1, pos, true
+		}
+		return -int64(n), pos, true
+	}
+	if n > uint64(maxInt64) {
 		return 0, start, false
 	}
-	return n, pos, true
+	return int64(n), pos, true
 }
 
 func (p *pdfParser) parseName(data []byte, pos int) (pdfName, int, error) {
@@ -516,14 +548,26 @@ func (p *pdfParser) parseArray(data []byte, pos int, depth int) (pdfValue, int, 
 	}
 }
 
+// parseNumberOrRef parses a number or "num gen R" reference. Integers are
+// parsed in place, without copying the token; a fractional token longer than
+// maxPDFNumberBytes is refused rather than copied.
 func parseNumberOrRef(data []byte, pos int) (pdfValue, int, error) {
 	start := pos
 	isInt := true
+	neg := false
 	if pos < len(data) && (data[pos] == '+' || data[pos] == '-') {
+		neg = data[pos] == '-'
 		pos++
 	}
 	digits := 0
+	var n uint64
+	overflow := false
 	for pos < len(data) && data[pos] >= '0' && data[pos] <= '9' {
+		if digits >= 19 {
+			overflow = true
+		} else {
+			n = n*10 + uint64(data[pos]-'0')
+		}
 		pos++
 		digits++
 	}
@@ -541,11 +585,26 @@ func parseNumberOrRef(data []byte, pos int) (pdfValue, int, error) {
 	if pos < len(data) && !isPDFWhitespace(data[pos]) && !isPDFDelimiter(data[pos]) {
 		return nil, start, ErrUnreadable
 	}
-	numStr := string(data[start:pos])
 	if isInt {
-		n, err := strconv.ParseInt(numStr, 10, 64)
-		if err != nil {
+		if overflow {
 			return nil, start, ErrUnreadable
+		}
+		const maxInt64 = int64(^uint64(0) >> 1)
+		var in int64
+		if neg {
+			if n > uint64(maxInt64)+1 {
+				return nil, start, ErrUnreadable
+			}
+			if n == uint64(maxInt64)+1 {
+				in = -maxInt64 - 1
+			} else {
+				in = -int64(n)
+			}
+		} else {
+			if n > uint64(maxInt64) {
+				return nil, start, ErrUnreadable
+			}
+			in = int64(n)
 		}
 		p2 := skipWS(data, pos)
 		gen, n2, ok := parseSignedInt(data, p2)
@@ -553,14 +612,18 @@ func parseNumberOrRef(data []byte, pos int) (pdfValue, int, error) {
 			p3 := skipWS(data, n2)
 			if p3 < len(data) && data[p3] == 'R' &&
 				(p3+1 >= len(data) || isPDFWhitespace(data[p3+1]) || isPDFDelimiter(data[p3+1])) {
-				if n >= 0 && n <= maxPDFObjects {
-					return pdfRef{num: int(n), gen: int(gen)}, p3 + 1, nil
+				if in >= 0 && in <= maxPDFObjects {
+					return pdfRef{num: int(in), gen: int(gen)}, p3 + 1, nil
 				}
 			}
 		}
-		return pdfNumber(float64(n)), pos, nil
+		return pdfNumber(float64(in)), pos, nil
 	}
-	f, err := strconv.ParseFloat(numStr, 64)
+	const maxPDFNumberBytes = 64
+	if pos-start > maxPDFNumberBytes {
+		return nil, start, ErrUnreadable
+	}
+	f, err := strconv.ParseFloat(string(data[start:pos]), 64)
 	if err != nil {
 		return nil, start, ErrUnreadable
 	}
@@ -604,9 +667,16 @@ func pdfInt64(v pdfValue) (int64, bool) {
 	return int64(f), true
 }
 
-func findStartXref(data []byte) (int64, error) {
+// findStartXref scans backwards for the last "startxref" that is followed by
+// an in-range offset. It checks the call deadline on every iteration so a
+// hostile file full of "startxref" markers cannot run past the time limit.
+func (p *pdfParser) findStartXref() (int64, error) {
+	data := p.data
 	searchEnd := len(data)
 	for {
+		if err := p.checkDeadline(); err != nil {
+			return 0, err
+		}
 		idx := bytes.LastIndex(data[:searchEnd], []byte("startxref"))
 		if idx < 0 {
 			return 0, ErrUnreadable
@@ -1165,7 +1235,10 @@ func (p *pdfParser) applyPredictor(data []byte, params pdfDict) ([]byte, error) 
 	}
 	rows := len(data) / stride
 	outCap := rows * rowLen
-	if err := p.charge(int64(outCap) * 2); err != nil {
+	// Charge the output buffer, the per-row buffers and the previous row
+	// before allocating any of them. A hostile /Columns can make rowLen large
+	// even when the decoded stream is empty.
+	if err := p.charge(int64(outCap)*2 + int64(rowLen)); err != nil {
 		return nil, err
 	}
 	out := make([]byte, 0, outCap)
@@ -1338,7 +1411,7 @@ func (p *pdfParser) readStream(d pdfDict, after int) ([]byte, error) {
 	if idx < 0 {
 		return nil, ErrUnreadable
 	}
-	end := pos + idx
+	end := idx
 	if end > pos && p.data[end-1] == '\n' {
 		end--
 	}

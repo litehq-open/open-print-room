@@ -805,3 +805,139 @@ func TestCountPagesHostileXrefStream(t *testing.T) {
 		t.Errorf("CountPages() allocated %d bytes for the hostile xref stream, want at most %d", allocated, maxAlloc)
 	}
 }
+
+// buildFallbackLengthPDF takes the two-page xref-stream PDF and damages the
+// xref stream's /Length (zero, or removed) without changing the file length,
+// so the parser has to fall back to scanning for "endstream".
+func buildFallbackLengthPDF(t *testing.T, missing bool) []byte {
+	t.Helper()
+	pdf := buildXrefStreamPDF(t, 2, false, false)
+	const key = "/Length "
+	idx := bytes.LastIndex(pdf, []byte(key))
+	if idx < 0 {
+		t.Fatal("fixture has no /Length")
+	}
+	start := idx + len(key)
+	end := start
+	for end < len(pdf) && pdf[end] >= '0' && pdf[end] <= '9' {
+		end++
+	}
+	if end == start {
+		t.Fatal("fixture /Length has no digits")
+	}
+	repl := bytes.Repeat([]byte("0"), end-start)
+	if missing {
+		// Blank the key and its value so the dictionary has no /Length.
+		start = idx
+		repl = bytes.Repeat([]byte(" "), end-start)
+	}
+	out := make([]byte, 0, len(pdf))
+	out = append(out, pdf[:start]...)
+	out = append(out, repl...)
+	out = append(out, pdf[end:]...)
+	if len(out) != len(pdf) {
+		t.Fatalf("fixture length = %d, want %d", len(out), len(pdf))
+	}
+	return out
+}
+
+func TestCountPagesStreamLengthFallback(t *testing.T) {
+	for _, missing := range []bool{false, true} {
+		name := "wrong length"
+		if missing {
+			name = "missing length"
+		}
+		t.Run(name, func(t *testing.T) {
+			pdf := buildFallbackLengthPDF(t, missing)
+			got, err := CountPages(pdf)
+			if err != nil {
+				t.Fatalf("CountPages() error = %v", err)
+			}
+			if got != 2 {
+				t.Errorf("CountPages() = %d, want 2", got)
+			}
+		})
+	}
+}
+
+// buildHostilePredictorPDF builds a small PDF whose xref stream inflates to
+// nothing and whose /DecodeParms asks for a 16M-column predictor row.
+func buildHostilePredictorPDF(t *testing.T) []byte {
+	t.Helper()
+	xdata := zlibBytes(t, nil)
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.5\n")
+	xrefOff := buf.Len()
+	dict := fmt.Sprintf("<< /Type /XRef /Size 2 /W [1 4 2] /Root 1 0 R /Length %d /Filter /FlateDecode /DecodeParms << /Predictor 12 /Colors 8 /BitsPerComponent 8 /Columns 16777216 >> >>", len(xdata))
+	buf.WriteString("1 0 obj\n")
+	buf.WriteString(dict)
+	buf.WriteString("\nstream\n")
+	buf.Write(xdata)
+	buf.WriteString("\nendstream\nendobj\n")
+	fmt.Fprintf(&buf, "startxref\n%d\n", xrefOff)
+	buf.WriteString("%%EOF\n")
+	return buf.Bytes()
+}
+
+func TestCountPagesHostilePredictorColumns(t *testing.T) {
+	pdf := buildHostilePredictorPDF(t)
+	if len(pdf) >= 1024 {
+		t.Fatalf("fixture is %d bytes, want a small PDF", len(pdf))
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got, err := CountPages(pdf)
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, ErrUnreadable) {
+		t.Errorf("CountPages() = (%d, %v), want ErrUnreadable", got, err)
+	}
+	const maxAlloc = 64 << 20
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > maxAlloc {
+		t.Errorf("CountPages() allocated %d bytes for the hostile predictor, want at most %d", allocated, maxAlloc)
+	}
+}
+
+// buildHostileStartxrefPDF builds a ~1 MiB file full of "startxref%" with no
+// newlines, so an unbounded comment scan is quadratic.
+func buildHostileStartxrefPDF() []byte {
+	const size = 1 << 20
+	unit := []byte("startxref%")
+	buf := make([]byte, 0, size+len(unit))
+	buf = append(buf, []byte("%PDF-1.5\n")...)
+	for len(buf)+len(unit) <= size {
+		buf = append(buf, unit...)
+	}
+	return buf
+}
+
+func TestCountPagesHostileStartxrefScan(t *testing.T) {
+	pdf := buildHostileStartxrefPDF()
+	start := time.Now()
+	got, err := CountPages(pdf)
+	elapsed := time.Since(start)
+	if !errors.Is(err, ErrUnreadable) {
+		t.Errorf("CountPages() = (%d, %v), want ErrUnreadable", got, err)
+	}
+	const maxElapsed = 2 * time.Second
+	if elapsed > maxElapsed {
+		t.Errorf("CountPages() took %v, want under %v", elapsed, maxElapsed)
+	}
+}
+
+func TestParseNumberDoesNotCopyLongToken(t *testing.T) {
+	const tokenLen = 4 << 20
+	data := bytes.Repeat([]byte("9"), tokenLen)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if _, _, ok := parseSignedInt(data, 0); ok {
+		t.Error("parseSignedInt() accepted an oversized number")
+	}
+	if _, _, err := parseNumberOrRef(data, 0); err == nil {
+		t.Error("parseNumberOrRef() accepted an oversized number")
+	}
+	runtime.ReadMemStats(&after)
+	const maxAlloc = 2 << 20
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > maxAlloc {
+		t.Errorf("parsing a long number allocated %d bytes, want at most %d", allocated, maxAlloc)
+	}
+}

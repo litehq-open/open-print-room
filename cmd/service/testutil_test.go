@@ -24,12 +24,31 @@ import (
 )
 
 const (
-	testPassSecret     = "test-pass-secret"
+	testPassSecret     = "test-pass-secret-for-unit-tests-0123456789"
 	testConnectedToken = "connected-test-token"
 	testPCFrontToken   = "pc-front-test-token"
 	testPCCopyToken    = "pc-copy-test-token"
 	testAdminPassword  = "admin-test-password"
 )
+
+var (
+	testAdminHashOnce  sync.Once
+	testAdminHashValue string
+	testAdminHashErr   error
+)
+
+// cachedTestAdminHash hashes the test password once so the suite does not
+// repeat the 600,000 PBKDF2 rounds for every test environment.
+func cachedTestAdminHash(t *testing.T) string {
+	t.Helper()
+	testAdminHashOnce.Do(func() {
+		testAdminHashValue, testAdminHashErr = hashPassword(testAdminPassword)
+	})
+	if testAdminHashErr != nil {
+		t.Fatalf("hashPassword() error = %v", testAdminHashErr)
+	}
+	return testAdminHashValue
+}
 
 type syncBuffer struct {
 	mu  sync.Mutex
@@ -62,10 +81,7 @@ type testEnv struct {
 
 func testConfig(t *testing.T, dir string) Config {
 	t.Helper()
-	hash, err := hashPassword(testAdminPassword)
-	if err != nil {
-		t.Fatalf("hashPassword() error = %v", err)
-	}
+	hash := cachedTestAdminHash(t)
 	return Config{
 		Listen:                     "127.0.0.1:0",
 		Cert:                       filepath.Join("testdata", "cert.pem"),
@@ -244,6 +260,16 @@ func (e *testEnv) memberCookieAt(person string, now time.Time, printers ...strin
 }
 
 var csrfFieldRE = regexp.MustCompile(`name="csrf" value="([^"]+)"`)
+var uploadIDFieldRE = regexp.MustCompile(`name="upload_id" value="([^"]+)"`)
+
+func extractUploadID(t *testing.T, body []byte) string {
+	t.Helper()
+	m := uploadIDFieldRE.FindSubmatch(body)
+	if len(m) != 2 || len(m[1]) == 0 {
+		t.Fatalf("no upload_id field in page: %s", body)
+	}
+	return string(m[1])
+}
 
 func extractCSRF(t *testing.T, body []byte) string {
 	t.Helper()
@@ -292,6 +318,7 @@ type uploadOpts struct {
 	paper    string
 	pdf      []byte
 	filename string
+	uploadID string
 }
 
 func (e *testEnv) upload(memberCookie string, o uploadOpts) (*http.Response, []byte) {
@@ -314,8 +341,16 @@ func (e *testEnv) upload(memberCookie string, o uploadOpts) (*http.Response, []b
 	if o.filename == "" {
 		o.filename = "document.pdf"
 	}
+	if o.uploadID == "" {
+		n, err := randomHex(16)
+		if err != nil {
+			e.t.Fatalf("randomHex() error = %v", err)
+		}
+		o.uploadID = n
+	}
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("upload_id", o.uploadID)
 	_ = mw.WriteField("printer", o.printer)
 	_ = mw.WriteField("copies", o.copies)
 	_ = mw.WriteField("color", o.color)
@@ -337,8 +372,11 @@ func (e *testEnv) upload(memberCookie string, o uploadOpts) (*http.Response, []b
 func (e *testEnv) uploadOK(memberCookie string, o uploadOpts) {
 	e.t.Helper()
 	resp, body := e.upload(memberCookie, o)
-	if resp.StatusCode != http.StatusCreated {
-		e.t.Fatalf("upload status = %d, want 201 (body %s)", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusSeeOther {
+		e.t.Fatalf("upload status = %d, want 303 (body %s)", resp.StatusCode, body)
+	}
+	if loc := resp.Header.Get("Location"); loc != "/" {
+		e.t.Fatalf("upload Location = %q, want /", loc)
 	}
 }
 

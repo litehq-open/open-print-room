@@ -24,6 +24,7 @@ type JobRecord struct {
 	CreatedAt    time.Time        `json:"created_at"`
 	ExpiresAt    time.Time        `json:"expires_at"`
 	OfferedTo    string           `json:"offered_to,omitempty"`
+	OfferedAt    *time.Time       `json:"offered_at,omitempty"`
 	FileID       string           `json:"file_id"`
 	Size         int64            `json:"size"`
 	SHA256       string           `json:"sha256"`

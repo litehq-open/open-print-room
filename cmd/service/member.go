@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -11,9 +12,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/litehq-open/open-print-room/internal/protocol"
 )
+
+const uploadTimeLimit = 5 * time.Minute
 
 func (s *Service) handleEnter(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -30,12 +34,12 @@ func (s *Service) handleEnter(w http.ResponseWriter, r *http.Request) {
 		writePlain(w, http.StatusForbidden, "That pass is not valid.")
 		return
 	}
-	person, printers, ok := s.acceptPass(pass)
+	person, printers, linkID, ok := s.acceptPass(pass)
 	if !ok {
 		writePlain(w, http.StatusForbidden, "That pass is not valid.")
 		return
 	}
-	value, err := s.newMemberSession(person, printers)
+	value, err := s.newMemberSession(person, printers, linkID)
 	if err != nil {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.")
 		return
@@ -47,24 +51,25 @@ func (s *Service) handleEnter(w http.ResponseWriter, r *http.Request) {
 
 // acceptPass checks a signed pass or a personal link token. Every failure is
 // the same: the caller answers 403 with one plain message and no cookie.
-func (s *Service) acceptPass(pass string) (string, []string, bool) {
+// It returns the personal link id when the pass came from a link.
+func (s *Service) acceptPass(pass string) (string, []string, string, bool) {
 	now := s.now()
 	if strings.Contains(pass, ".") {
 		payload, err := protocol.VerifyPass([]byte(s.cfg.PassSecret), pass, now)
 		if err != nil {
-			return "", nil, false
+			return "", nil, "", false
 		}
 		if payload.Exp <= now.Unix() || payload.Exp > now.Add(passMaxAhead).Unix() {
-			return "", nil, false
+			return "", nil, "", false
 		}
 		if !s.peopleSet[payload.Person] {
-			return "", nil, false
+			return "", nil, "", false
 		}
 		printers := make([]string, 0, len(payload.Printers))
 		seen := make(map[string]bool)
 		for _, id := range payload.Printers {
 			if _, ok := s.printersByID[id]; !ok {
-				return "", nil, false
+				return "", nil, "", false
 			}
 			if !seen[id] {
 				seen[id] = true
@@ -72,19 +77,19 @@ func (s *Service) acceptPass(pass string) (string, []string, bool) {
 			}
 		}
 		if len(printers) == 0 {
-			return "", nil, false
+			return "", nil, "", false
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if _, used := s.usedJTI[payload.JTI]; used {
-			return "", nil, false
+			return "", nil, "", false
 		}
 		s.usedJTI[payload.JTI] = payload.Exp
 		if err := s.saveUsedJTILocked(); err != nil {
 			delete(s.usedJTI, payload.JTI)
-			return "", nil, false
+			return "", nil, "", false
 		}
-		return payload.Person, printers, true
+		return payload.Person, printers, "", true
 	}
 
 	hash := protocol.HashToken(pass)
@@ -92,22 +97,26 @@ func (s *Service) acceptPass(pass string) (string, []string, bool) {
 	defer s.mu.Unlock()
 	link := s.linksByHash[hash]
 	if link == nil || link.Withdrawn {
-		return "", nil, false
+		return "", nil, "", false
 	}
 	if !s.peopleSet[link.Person] {
-		return "", nil, false
+		return "", nil, "", false
 	}
 	printers := make([]string, 0, len(link.Printers))
+	seen := make(map[string]bool)
 	for _, id := range link.Printers {
 		if _, ok := s.printersByID[id]; !ok {
-			return "", nil, false
+			return "", nil, "", false
 		}
-		printers = append(printers, id)
+		if !seen[id] {
+			seen[id] = true
+			printers = append(printers, id)
+		}
 	}
 	if len(printers) == 0 {
-		return "", nil, false
+		return "", nil, "", false
 	}
-	return link.Person, printers, true
+	return link.Person, printers, link.ID, true
 }
 
 func (s *Service) handleLinkPage(w http.ResponseWriter, r *http.Request) {
@@ -126,6 +135,9 @@ func (s *Service) handleLinkPage(w http.ResponseWriter, r *http.Request) {
   var token = window.location.hash ? window.location.hash.slice(1) : "";
   if (token) {
     document.getElementById("pass").value = token;
+    if (window.history && window.history.replaceState) {
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
     document.getElementById("enter-form").submit();
   }
 })();
@@ -137,7 +149,7 @@ func (s *Service) handleLinkPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleMemberPage(w http.ResponseWriter, r *http.Request) {
-	ms, ok := s.readMemberSession(r)
+	ms, ok := s.readMemberSession(w, r)
 	if !ok {
 		writePlain(w, http.StatusUnauthorized, "Please enter with a pass.")
 		return
@@ -173,9 +185,14 @@ func (s *Service) renderMemberPage(ms memberSession) string {
 <body>
 <h1>Open Print Room</h1>
 `)
+	uploadNumber, err := randomHex(16)
+	if err != nil {
+		uploadNumber = ""
+	}
 	b.WriteString("<p>Your printed pages: " + strconv.Itoa(printedPages) + "</p>\n")
 	b.WriteString(`<h2>Upload a PDF</h2>
 <form method="post" action="/jobs" enctype="multipart/form-data">
+<input type="hidden" name="upload_id" value="` + html.EscapeString(uploadNumber) + `">
 <p><label>Printer <select name="printer">`)
 	for _, id := range ms.Printers {
 		printer, ok := s.printersByID[id]
@@ -187,7 +204,7 @@ func (s *Service) renderMemberPage(ms memberSession) string {
 	b.WriteString(`</select></label></p>
 <p><label>PDF <input type="file" name="file" accept="application/pdf"></label></p>
 <p><label>Copies <input type="number" name="copies" value="1" min="1" max="99"></label></p>
-<p><label>Colour <select name="color"><option value="true">yes</option><option value="false">no</option></select></label></p>
+<p><label>Color <select name="color"><option value="false" selected>no</option><option value="true">yes</option></select></label></p>
 <p><label>Duplex <select name="duplex"><option value="false">no</option><option value="true">yes</option></select></label></p>
 <p><label>Paper <select name="paper"><option value="A4">A4</option><option value="A3">A3</option></select></label></p>
 <p><button type="submit">Upload</button></p>
@@ -224,11 +241,18 @@ func (s *Service) renderMemberPage(ms memberSession) string {
 }
 
 func (s *Service) handleUpload(w http.ResponseWriter, r *http.Request) {
-	ms, ok := s.readMemberSession(r)
+	ms, ok := s.readMemberSession(w, r)
 	if !ok {
 		writePlain(w, http.StatusUnauthorized, "Please enter with a pass.")
 		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), uploadTimeLimit)
+	defer cancel()
+	r = r.WithContext(ctx)
+	rc := http.NewResponseController(w)
+	deadline := time.Now().Add(uploadTimeLimit)
+	_ = rc.SetReadDeadline(deadline)
+	_ = rc.SetWriteDeadline(deadline)
 	limit := s.maxPDFSize + maxFormOverhead
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	if err := r.ParseMultipartForm(8 << 20); err != nil {
@@ -242,6 +266,11 @@ func (s *Service) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.MultipartForm != nil {
 		defer r.MultipartForm.RemoveAll()
+	}
+	uploadNumber := r.FormValue("upload_id")
+	if len(uploadNumber) > 128 {
+		writePlain(w, http.StatusBadRequest, "The upload could not be read.")
+		return
 	}
 
 	printerID := r.FormValue("printer")
@@ -268,10 +297,14 @@ func (s *Service) handleUpload(w http.ResponseWriter, r *http.Request) {
 		writePlain(w, http.StatusBadRequest, "Copies must be a whole number.")
 		return
 	}
-	color, ok := parseStrictBool(r.FormValue("color"))
-	if !ok {
-		writePlain(w, http.StatusBadRequest, "Color must be true or false.")
-		return
+	color := false
+	if value := r.FormValue("color"); value != "" {
+		parsed, ok := parseStrictBool(value)
+		if !ok {
+			writePlain(w, http.StatusBadRequest, "Color must be true or false.")
+			return
+		}
+		color = parsed
 	}
 	duplex, ok := parseStrictBool(r.FormValue("duplex"))
 	if !ok {
@@ -317,26 +350,37 @@ func (s *Service) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if _, err := s.createJob(ms.Person, printerID, opts, pages, pdf); err != nil {
+	if _, _, err := s.createJob(ms.Person, ms.Sid, uploadNumber, printerID, opts, pages, pdf); err != nil {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.")
 		return
 	}
-	writeHTML(w, http.StatusCreated, s.renderMemberPage(ms))
+	w.Header().Set("Location", "/")
+	w.WriteHeader(http.StatusSeeOther)
 }
 
-func (s *Service) createJob(person, printerID string, opts protocol.Options, pages int, pdf []byte) (*JobRecord, error) {
+// createJob stores a new job. If the same member session sends the same
+// upload number again within a short time, it creates no second job and
+// reports duplicate as true.
+func (s *Service) createJob(person, sessionID, uploadNumber, printerID string, opts protocol.Options, pages int, pdf []byte) (*JobRecord, bool, error) {
 	sum := sha256.Sum256(pdf)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := s.now()
+	uploadKey := ""
+	if uploadNumber != "" {
+		uploadKey = sessionID + "\x00" + uploadNumber
+		if rec, ok := s.uploads[uploadKey]; ok && rec.Person == person && now.Before(rec.Exp) {
+			return nil, true, nil
+		}
+	}
 	jobID, err := s.generateJobIDLocked()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	fileID, err := randomHex(16)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	now := s.now()
 	j := &JobRecord{
 		ID:         jobID,
 		Person:     person,
@@ -352,16 +396,19 @@ func (s *Service) createJob(person, printerID string, opts protocol.Options, pag
 		SHA256:     hex.EncodeToString(sum[:]),
 	}
 	if err := atomicWriteFile(s.blobPath(fileID), pdf); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := s.saveJobLocked(j); err != nil {
 		s.removeBlobLocked(fileID)
-		return nil, err
+		return nil, false, err
 	}
 	s.jobs[jobID] = j
+	if uploadKey != "" {
+		s.uploads[uploadKey] = uploadRecord{JobID: jobID, Person: person, Exp: now.Add(uploadNumberTTL)}
+	}
 	s.signalLocked()
 	s.logger.Printf("job %s queued", jobID)
-	return j, nil
+	return j, false, nil
 }
 
 func (s *Service) handleJobPath(w http.ResponseWriter, r *http.Request) {
@@ -375,7 +422,7 @@ func (s *Service) handleJobPath(w http.ResponseWriter, r *http.Request) {
 		writePlain(w, http.StatusMethodNotAllowed, "That method is not allowed here.")
 		return
 	}
-	ms, ok := s.readMemberSession(r)
+	ms, ok := s.readMemberSession(w, r)
 	if !ok {
 		writePlain(w, http.StatusUnauthorized, "Please enter with a pass.")
 		return
@@ -400,11 +447,17 @@ func (s *Service) handleJobPath(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !now.Before(old.ExpiresAt) {
-		old.State = protocol.StateExpired
-		s.removeBlobLocked(old.FileID)
-		if err := s.saveJobLocked(old); err != nil {
-			s.logger.Printf("a job record could not be saved")
+		updated := *old
+		updated.State = protocol.StateExpired
+		deleteFileID := updated.FileID
+		updated.FileID = ""
+		if err := s.saveJobLocked(&updated); err != nil {
+			s.mu.Unlock()
+			writePlain(w, http.StatusInternalServerError, "Something went wrong.")
+			return
 		}
+		*old = updated
+		s.removeBlobLocked(deleteFileID)
 		s.mu.Unlock()
 		writePlain(w, http.StatusGone, "The file for that job has expired.")
 		return
@@ -457,7 +510,17 @@ func (s *Service) handleJobPath(w http.ResponseWriter, r *http.Request) {
 	s.jobs[newJobID] = nj
 	// The member has acted: the old unknown job keeps its state, but its
 	// file is no longer needed now that the new job has its own copy.
-	s.removeBlobLocked(old.FileID)
+	if old.FileID != "" {
+		oldUpdated := *old
+		oldFileID := oldUpdated.FileID
+		oldUpdated.FileID = ""
+		if err := s.saveJobLocked(&oldUpdated); err != nil {
+			s.logger.Printf("a job record could not be saved")
+		} else {
+			*old = oldUpdated
+			s.removeBlobLocked(oldFileID)
+		}
+	}
 	s.signalLocked()
 	s.logger.Printf("job %s queued again from %s", newJobID, old.ID)
 	s.mu.Unlock()

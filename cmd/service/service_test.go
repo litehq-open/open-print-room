@@ -48,12 +48,19 @@ func TestStateMachineAndPrintAgain(t *testing.T) {
 		printer: "harbour-front", copies: "2", color: "true", duplex: "true", paper: "A4",
 		pdf: pdf, filename: "report.pdf",
 	})
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("upload status = %d, want 201 (body %s)", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("upload status = %d, want 303 (body %s)", resp.StatusCode, body)
+	}
+	if loc := resp.Header.Get("Location"); loc != "/" {
+		t.Errorf("upload Location = %q, want /", loc)
+	}
+	resp, body = env.do(http.MethodGet, "/", memberCookie, nil, nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("member page after upload status = %d, want 200", resp.StatusCode)
 	}
 	text := string(body)
 	if !strings.Contains(text, "Pages: 2") || !strings.Contains(text, "Total pages: 4") || !strings.Contains(text, "State: queued") {
-		t.Errorf("upload page does not show pages, total pages and queued state: %s", text)
+		t.Errorf("member page does not show pages, total pages and queued state: %s", text)
 	}
 	jobs := env.jobsFor("member-001")
 	if len(jobs) != 1 {
@@ -484,11 +491,15 @@ func TestUploadValidationAndCounting(t *testing.T) {
 		printer: "harbour-front", copies: "4", color: "true", duplex: "true", paper: "A3",
 		pdf: makeTestPDF(3), filename: "any-name.pdf",
 	})
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("upload status = %d, want 201 (body %s)", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("upload status = %d, want 303 (body %s)", resp.StatusCode, body)
+	}
+	resp, body = env.do(http.MethodGet, "/", memberCookie, nil, nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("member page after upload status = %d, want 200", resp.StatusCode)
 	}
 	if !strings.Contains(string(body), "Pages: 3") || !strings.Contains(string(body), "Total pages: 12") {
-		t.Errorf("upload response does not show pages 3 and total pages 12")
+		t.Errorf("member page does not show pages 3 and total pages 12")
 	}
 	jobs := env.jobsFor("member-001")
 	if len(jobs) != 1 || jobs[0].Pages != 3 || jobs[0].TotalPages != 12 || jobs[0].State != protocol.StateQueued {

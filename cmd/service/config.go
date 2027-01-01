@@ -24,11 +24,43 @@ const (
 	defaultSweepInterval   = time.Minute
 	defaultPublicURL       = "https://prints.harbour-house.example"
 
-	passwordHashScheme = "pbkdf2-sha256"
-	passwordIterations = 100000
-	passwordSaltBytes  = 16
-	passwordKeyBytes   = 32
+	passwordHashScheme  = "pbkdf2-sha256"
+	passwordIterations  = 600000
+	passwordSaltBytes   = 16
+	passwordKeyBytes    = 32
+	minPassSecretLength = 32
 )
+
+// Values that were once published in this public repository's example
+// settings. They are public, so a service must never start with one of them.
+var samplePassSecrets = map[string]bool{
+	"replace-with-the-shared-pass-signing-secret": true,
+}
+
+var sampleTokenHashes = map[string]bool{
+	"9dcd971cea69d952e9d2eb31f8faaab76d535fe12099d4db409682f001aabd13": true,
+}
+
+var sampleAdminHashes = map[string]bool{
+	"pbkdf2-sha256$100000$c2FtcGxlLXNhbHQtMTZieQ$dBvEFxZdee6Of3KPKm/SSqzO6t5ivhwyoiOqTcnSZS4": true,
+}
+
+// isPlaceholderValue reports whether s is a clear placeholder left in an
+// example settings file rather than a real generated value.
+func isPlaceholderValue(s string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(s))
+	return strings.HasPrefix(upper, "REPLACE-WITH") || strings.HasPrefix(upper, "CHANGE-ME")
+}
+
+// generateSecret returns a fresh random pass secret: 32 random bytes in
+// unpadded base64url (43 characters).
+func generateSecret() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", errors.New("a secret could not be made")
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
 
 // Config is the JSON settings file for the service. Tokens are stored hashed
 // (lowercase SHA-256 hex); the raw bearer tokens never appear in the file.
@@ -44,6 +76,7 @@ type Config struct {
 	SessionLifetime            string             `json:"session_lifetime"`
 	Retention                  string             `json:"retention"`
 	SweepInterval              string             `json:"sweep_interval"`
+	StuckAfterMinutes          int                `json:"stuck_after_minutes"`
 	PrintPCs                   []PrintPCConfig    `json:"print_pcs"`
 	People                     []string           `json:"people"`
 	Printers                   []protocol.Printer `json:"printers"`

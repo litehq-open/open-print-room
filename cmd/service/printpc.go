@@ -112,13 +112,17 @@ func (s *Service) handleClaim(w http.ResponseWriter, r *http.Request, pc PrintPC
 			}
 		}
 		if found != nil {
-			found.State = protocol.StatePrinting
-			found.OfferedTo = pc.ID
-			if err := s.saveJobLocked(found); err != nil {
+			updated := *found
+			updated.State = protocol.StatePrinting
+			updated.OfferedTo = pc.ID
+			offeredAt := now
+			updated.OfferedAt = &offeredAt
+			if err := s.saveJobLocked(&updated); err != nil {
 				s.mu.Unlock()
 				writeError(w, http.StatusInternalServerError, protocol.CodeInternalError, "Something went wrong.")
 				return
 			}
+			*found = updated
 			resp := protocol.Job{
 				JobID:     found.ID,
 				PrinterID: found.Printer,
@@ -256,44 +260,52 @@ func (s *Service) handleReport(w http.ResponseWriter, r *http.Request, pc PrintP
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
-	if j.State == protocol.StateExpired {
-		s.mu.Unlock()
-		writeError(w, http.StatusConflict, protocol.CodeConflict, "The job has expired.")
-		return
-	}
-	if j.State != protocol.StatePrinting && j.State != protocol.StateOffered {
+	if j.State != protocol.StatePrinting && j.State != protocol.StateOffered &&
+		j.State != protocol.StateUnknown && j.State != protocol.StateExpired {
 		s.mu.Unlock()
 		writeError(w, http.StatusConflict, protocol.CodeConflict, "The job is not being printed.")
 		return
 	}
-	mismatch := rep.EventPages != nil && *rep.EventPages != rep.PagesPrinted
-	j.Reported = true
-	j.Result = rep.Result
-	j.PagesPrinted = rep.PagesPrinted
+	updated := *j
+	expectedPages := updated.Pages * updated.Options.Copies
+	mismatch := rep.PagesPrinted != expectedPages
+	if rep.EventPages != nil && *rep.EventPages != rep.PagesPrinted {
+		mismatch = true
+	}
+	updated.Reported = true
+	updated.Result = rep.Result
+	updated.PagesPrinted = rep.PagesPrinted
 	if rep.EventPages != nil {
 		v := *rep.EventPages
-		j.EventPages = &v
+		updated.EventPages = &v
 	} else {
-		j.EventPages = nil
+		updated.EventPages = nil
 	}
-	j.Mismatch = mismatch
-	j.Detail = rep.Detail
+	updated.Mismatch = mismatch
+	updated.Detail = rep.Detail
+	deleteFileID := ""
 	switch rep.Result {
 	case protocol.ResultPrinted:
-		j.State = protocol.StatePrinted
+		updated.State = protocol.StatePrinted
 		t := s.now().UTC()
-		j.PrintedAt = &t
-		s.removeBlobLocked(j.FileID)
+		updated.PrintedAt = &t
+		deleteFileID = updated.FileID
+		updated.FileID = ""
 	case protocol.ResultFailed:
-		j.State = protocol.StateFailed
-		s.removeBlobLocked(j.FileID)
+		updated.State = protocol.StateFailed
+		deleteFileID = updated.FileID
+		updated.FileID = ""
 	case protocol.ResultUnknown:
-		j.State = protocol.StateUnknown
+		updated.State = protocol.StateUnknown
 	}
-	if err := s.saveJobLocked(j); err != nil {
+	if err := s.saveJobLocked(&updated); err != nil {
 		s.mu.Unlock()
 		writeError(w, http.StatusInternalServerError, protocol.CodeInternalError, "Something went wrong.")
 		return
+	}
+	*j = updated
+	if deleteFileID != "" {
+		s.removeBlobLocked(deleteFileID)
 	}
 	resp := protocol.ReportResult{
 		JobID:        j.ID,

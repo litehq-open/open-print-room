@@ -4,17 +4,18 @@
   "key": "key.pem",
   "data_dir": "data",
   "public_url": "https://prints.harbour-house.example",
-  "connected_system_token_sha256": "9dcd971cea69d952e9d2eb31f8faaab76d535fe12099d4db409682f001aabd13",
-  "pass_secret": "replace-with-the-shared-pass-signing-secret",
-  "admin_password_hash": "pbkdf2-sha256$100000$c2FtcGxlLXNhbHQtMTZieQ$dBvEFxZdee6Of3KPKm/SSqzO6t5ivhwyoiOqTcnSZS4",
+  "connected_system_token_sha256": "REPLACE-WITH-SHA256-HEX-OF-CONNECTED-SYSTEM-TOKEN",
+  "pass_secret": "REPLACE-WITH-RANDOM-PASS-SECRET",
+  "admin_password_hash": "REPLACE-WITH-PBKDF2-SHA256-ADMIN-PASSWORD-HASH",
   "session_lifetime": "8h",
   "retention": "24h",
   "sweep_interval": "1m",
+  "stuck_after_minutes": 30,
   "print_pcs": [
     {
       "id": "harbour-front-pc",
       "printer": "harbour-front",
-      "token_sha256": "9dcd971cea69d952e9d2eb31f8faaab76d535fe12099d4db409682f001aabd13"
+      "token_sha256": "REPLACE-WITH-SHA256-HEX-OF-PRINT-PC-TOKEN"
     }
   ],
   "people": [

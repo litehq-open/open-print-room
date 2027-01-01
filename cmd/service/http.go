@@ -74,6 +74,8 @@ func (s *Service) Handler() http.Handler {
 }
 
 func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	path := r.URL.Path
 	switch {
 	case path == "/enter":

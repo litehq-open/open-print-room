@@ -64,20 +64,25 @@ func TestExpirySweepsJobsAndDeletesFiles(t *testing.T) {
 		t.Errorf("files on disk after unknown job expiry = %d, want 0", len(files))
 	}
 
-	// A job that expired before it was reported cannot be reported.
+	// A later first report from the same print PC is accepted from expired,
+	// so printed pages always count.
 	env.svc.now = func() time.Time { return base }
 	env.uploadOK(memberCookie, uploadOpts{printer: "harbour-front", pdf: makeTestPDF(1)})
 	unreported := env.claimOK(testPCFrontToken, "harbour-front-pc")
 	env.svc.now = func() time.Time { return base.Add(25 * time.Hour) }
 	env.svc.Sweep()
 	resp, data = env.report(testPCFrontToken, unreported.JobID, protocol.Report{
-		Result: protocol.ResultPrinted, PagesPrinted: 1,
+		Result: protocol.ResultPrinted, PagesPrinted: 1, EventPages: intPtr(1),
 	})
-	if resp.StatusCode != http.StatusConflict {
-		t.Errorf("report on expired job status = %d, want 409 (body %s)", resp.StatusCode, data)
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("report on expired job status = %d, want 200 (body %s)", resp.StatusCode, data)
 	}
-	if e := decodeAPIError(t, data); e.Error.Code != protocol.CodeConflict {
-		t.Errorf("report on expired job code = %q, want conflict", e.Error.Code)
+	resp, st, _ = env.state(testPCFrontToken, unreported.JobID)
+	if resp.StatusCode != http.StatusOK || st.State != protocol.StatePrinted {
+		t.Errorf("state after report on expired job = %+v status %d, want printed", st, resp.StatusCode)
+	}
+	if files := env.jobFiles(); len(files) != 0 {
+		t.Errorf("files on disk after expired report = %d, want 0", len(files))
 	}
 }
 

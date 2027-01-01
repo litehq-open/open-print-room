@@ -6,8 +6,12 @@ PDFs in files named by random ids. Standard library only, no database.
 
 ## Settings file
 
-Copy `config.example.json` and fill it in. Tokens are never written in the
-clear: the settings file holds their SHA-256 hex hashes.
+Copy `config.example.json` and replace every `REPLACE-WITH-...` placeholder.
+The service refuses to start with a placeholder, with a sample value that was
+once published in this repository, with a `pass_secret` shorter than 32
+characters, or with the same token hash used twice (connected system and a
+print PC, or two print PCs). Tokens are never written in the clear: the
+settings file holds their SHA-256 hex hashes.
 
 | Field | Meaning |
 |---|---|
@@ -16,24 +20,31 @@ clear: the settings file holds their SHA-256 hex hashes.
 | `data_dir` | folder for jobs, uploaded files, links, used passes and the session key |
 | `public_url` | base URL shown in personal links |
 | `connected_system_token_sha256` | SHA-256 hex hash of the connected-system bearer token |
-| `pass_secret` | shared secret the connected system uses to sign member passes |
-| `admin_password_hash` | salted PBKDF2-HMAC-SHA256 hash of the admin password |
+| `pass_secret` | shared secret the connected system uses to sign member passes, at least 32 characters |
+| `admin_password_hash` | salted PBKDF2-HMAC-SHA256 hash of the admin password (600,000 rounds) |
 | `session_lifetime` | member and admin session lifetime, a Go duration such as `8h` |
 | `retention` | how long a job and its file live before expiry, such as `24h` |
 | `sweep_interval` | how often the sweeper runs, such as `1m` |
+| `stuck_after_minutes` | minutes a job may stay in `printing` without a report before it becomes `unknown`, default 30 |
 | `print_pcs` | print PC id, its one printer id and `token_sha256` |
 | `people` | person numbers only, never names or emails |
 | `printers` | printer id, name, `paper` list, `color`, `duplex`, `pdf_direct` |
 
-Make the hashes with the same program:
+Make fresh values and hashes with the same program:
 
 ```sh
+go run ./cmd/service -gen-secret
+go run ./cmd/service -gen-token
 printf '%s' 'the-bearer-token' | go run ./cmd/service -hash-token
 printf '%s' 'the-admin-password' | go run ./cmd/service -hash-password
+printf '%s' 'the-admin-password' | go run ./cmd/service -gen-hash
 ```
 
-The password hash format is `pbkdf2-sha256$<iterations>$<salt>$<key>`, with
-the salt and key in unpadded standard base64.
+`-gen-secret` prints a fresh 32-byte `pass_secret`; `-gen-token` prints a fresh
+32-byte bearer or link token; `-hash-token` prints its SHA-256 hex hash;
+`-hash-password` and `-gen-hash` print a salted admin password hash. The
+password hash format is `pbkdf2-sha256$<iterations>$<salt>$<key>`, with the
+salt and key in unpadded standard base64, 600,000 rounds for new hashes.
 
 ## Running
 
@@ -44,7 +55,21 @@ go run ./cmd/service -config config.json
 The service sweeps expired jobs once on start and then on `sweep_interval`.
 Uploaded files are deleted when a job is `printed`, `failed` for good or
 `expired`, and the member's "print again" makes a new job id from the kept
-file of an `unknown` job.
+file of an `unknown` job. When a file is deleted its `file_id` is cleared from
+the job record. A job left in `printing` for `stuck_after_minutes` becomes
+`unknown`, and a late first report from the same print PC is still accepted
+from `unknown` and `expired`.
+
+Member sessions remember the personal link they came from. Every member
+request checks that the person still exists, that the link is not withdrawn
+and that each printer is still allowed; otherwise the session cookie is
+cleared and access is refused. A successful upload answers `303 See Other` to
+`/`, and the upload form carries a one-time `upload_id` so a reload or double
+press does not make a second job. Uploads have a 5 minute limit.
+
+All pages send `Content-Security-Policy` with `frame-ancestors 'none'` and
+`Referrer-Policy: no-referrer`. Admin sign-in accepts at most 5 wrong
+passwords in 15 minutes for the whole service.
 
 ## Tests
 

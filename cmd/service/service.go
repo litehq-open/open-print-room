@@ -31,6 +31,11 @@ const (
 	cookieAdmin       = "opr_admin"
 	cookieAdminLogin  = "opr_admin_pending"
 	loginCookieTTL    = 10 * time.Minute
+	uploadNumberTTL   = 10 * time.Minute
+
+	adminMaxFailures   = 5
+	adminFailureWindow = 15 * time.Minute
+	defaultStuckAfter  = 30 * time.Minute
 )
 
 type memberSession struct {
@@ -38,7 +43,14 @@ type memberSession struct {
 	Sid      string   `json:"sid"`
 	Person   string   `json:"person"`
 	Printers []string `json:"printers"`
+	LinkID   string   `json:"link_id,omitempty"`
 	Exp      int64    `json:"exp"`
+}
+
+type uploadRecord struct {
+	JobID  string    `json:"job_id"`
+	Person string    `json:"person"`
+	Exp    time.Time `json:"exp"`
 }
 
 type adminSession struct {
@@ -58,6 +70,7 @@ type Service struct {
 	sessionTTL time.Duration
 	retention  time.Duration
 	sweepEvery time.Duration
+	stuckAfter time.Duration
 	publicURL  string
 	maxPDFSize int64
 
@@ -69,13 +82,18 @@ type Service struct {
 	connectedHash string
 	adminHash     string
 
-	mu            sync.Mutex
-	jobs          map[string]*JobRecord
-	links         map[string]*LinkRecord
-	linksByHash   map[string]*LinkRecord
-	usedJTI       map[string]int64
-	adminSessions map[string]int64
-	notify        chan struct{}
+	mu               sync.Mutex
+	jobs             map[string]*JobRecord
+	links            map[string]*LinkRecord
+	linksByHash      map[string]*LinkRecord
+	usedJTI          map[string]int64
+	uploads          map[string]uploadRecord
+	adminSessions    map[string]int64
+	adminFailCount   int
+	adminFailStart   time.Time
+	notify           chan struct{}
+	saveJobHook      func(*JobRecord) error
+	saveLinksHook    func() error
 
 	sweepStop chan struct{}
 	sweepDone chan struct{}
@@ -102,12 +120,37 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	stuckAfter := defaultStuckAfter
+	if cfg.StuckAfterMinutes < 0 {
+		return nil, errors.New("stuck_after_minutes must not be negative")
+	}
+	if cfg.StuckAfterMinutes > 0 {
+		stuckAfter = time.Duration(cfg.StuckAfterMinutes) * time.Minute
+	}
+	if isPlaceholderValue(cfg.AdminPasswordHash) || sampleAdminHashes[cfg.AdminPasswordHash] {
+		return nil, errors.New("admin_password_hash must be a freshly made hash, not a sample or placeholder; use -hash-password")
+	}
 	if _, _, _, err := parsePasswordHash(cfg.AdminPasswordHash); err != nil {
 		return nil, err
 	}
+	if isPlaceholderValue(cfg.PassSecret) || samplePassSecrets[strings.ToLower(cfg.PassSecret)] {
+		return nil, errors.New("pass_secret must be a fresh secret, not a sample or placeholder; use -gen-secret")
+	}
+	if len(cfg.PassSecret) < minPassSecretLength {
+		return nil, errors.New("pass_secret must be at least 32 characters")
+	}
 	connectedHash := strings.ToLower(cfg.ConnectedSystemTokenSHA256)
-	if connectedHash != "" && !isHex64(connectedHash) {
-		return nil, errors.New("connected_system_token_sha256 must be a SHA-256 hex hash")
+	if connectedHash != "" {
+		if isPlaceholderValue(connectedHash) || sampleTokenHashes[connectedHash] {
+			return nil, errors.New("connected_system_token_sha256 must be a fresh token hash, not a sample or placeholder; use -gen-token and -hash-token")
+		}
+		if !isHex64(connectedHash) {
+			return nil, errors.New("connected_system_token_sha256 must be a SHA-256 hex hash")
+		}
+	}
+	seenTokenHashes := make(map[string]bool)
+	if connectedHash != "" {
+		seenTokenHashes[connectedHash] = true
 	}
 
 	printersByID := make(map[string]protocol.Printer)
@@ -158,9 +201,16 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 			return nil, errors.New("every print PC needs a known printer")
 		}
 		pc.TokenSHA256 = strings.ToLower(pc.TokenSHA256)
+		if isPlaceholderValue(pc.TokenSHA256) || sampleTokenHashes[pc.TokenSHA256] {
+			return nil, errors.New("every print PC needs a fresh token_sha256 hash, not a sample or placeholder; use -gen-token and -hash-token")
+		}
 		if !isHex64(pc.TokenSHA256) {
 			return nil, errors.New("every print PC needs a token_sha256 hash")
 		}
+		if seenTokenHashes[pc.TokenSHA256] {
+			return nil, errors.New("token hashes must be different for the connected system and every print PC")
+		}
+		seenTokenHashes[pc.TokenSHA256] = true
 		printPCs = append(printPCs, pc)
 	}
 
@@ -190,6 +240,7 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 		sessionTTL:    sessionTTL,
 		retention:     retention,
 		sweepEvery:    sweepEvery,
+		stuckAfter:    stuckAfter,
 		publicURL:     publicURL,
 		maxPDFSize:    maxPDFSize,
 		printersByID:  printersByID,
@@ -203,6 +254,7 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 		links:         make(map[string]*LinkRecord),
 		linksByHash:   make(map[string]*LinkRecord),
 		usedJTI:       make(map[string]int64),
+		uploads:       make(map[string]uploadRecord),
 		adminSessions: make(map[string]int64),
 		notify:        make(chan struct{}),
 	}
@@ -274,21 +326,46 @@ func (s *Service) Sweep() {
 func (s *Service) sweepLocked(now time.Time) {
 	expiredNow := 0
 	for _, j := range s.jobs {
+		updated := *j
 		changed := false
-		switch j.State {
+		expired := false
+		switch updated.State {
 		case protocol.StateQueued, protocol.StateOffered, protocol.StatePrinting, protocol.StateUnknown:
-			if !now.Before(j.ExpiresAt) {
-				j.State = protocol.StateExpired
+			if !now.Before(updated.ExpiresAt) {
+				updated.State = protocol.StateExpired
 				changed = true
-				expiredNow++
+				expired = true
+			} else if (updated.State == protocol.StatePrinting || updated.State == protocol.StateOffered) &&
+				!updated.Reported && s.stuckAfter > 0 {
+				start := updated.CreatedAt
+				if updated.OfferedAt != nil {
+					start = *updated.OfferedAt
+				}
+				if !now.Before(start.Add(s.stuckAfter)) {
+					updated.State = protocol.StateUnknown
+					changed = true
+				}
 			}
 		}
-		if j.State == protocol.StateExpired || j.State == protocol.StatePrinted || j.State == protocol.StateFailed {
-			s.removeBlobLocked(j.FileID)
+		deleteFileID := ""
+		if updated.State == protocol.StateExpired || updated.State == protocol.StatePrinted || updated.State == protocol.StateFailed {
+			if updated.FileID != "" {
+				deleteFileID = updated.FileID
+				updated.FileID = ""
+				changed = true
+			}
 		}
 		if changed {
-			if err := s.saveJobLocked(j); err != nil {
+			if err := s.saveJobLocked(&updated); err != nil {
 				s.logger.Printf("a job record could not be saved")
+				continue
+			}
+			*j = updated
+			if deleteFileID != "" {
+				s.removeBlobLocked(deleteFileID)
+			}
+			if expired {
+				expiredNow++
 			}
 		}
 	}
@@ -325,12 +402,26 @@ func (s *Service) sweepLocked(now time.Time) {
 			delete(s.adminSessions, sid)
 		}
 	}
+	for key, rec := range s.uploads {
+		if !now.Before(rec.Exp) {
+			delete(s.uploads, key)
+		}
+	}
+	if s.adminFailCount > 0 && now.Sub(s.adminFailStart) >= adminFailureWindow {
+		s.adminFailCount = 0
+		s.adminFailStart = time.Time{}
+	}
 	if expiredNow > 0 {
 		s.logger.Printf("sweeper expired %d jobs", expiredNow)
 	}
 }
 
 func (s *Service) saveJobLocked(j *JobRecord) error {
+	if s.saveJobHook != nil {
+		if err := s.saveJobHook(j); err != nil {
+			return err
+		}
+	}
 	data, err := json.MarshalIndent(j, "", "  ")
 	if err != nil {
 		return err
@@ -339,6 +430,11 @@ func (s *Service) saveJobLocked(j *JobRecord) error {
 }
 
 func (s *Service) saveLinksLocked() error {
+	if s.saveLinksHook != nil {
+		if err := s.saveLinksHook(); err != nil {
+			return err
+		}
+	}
 	list := make([]*LinkRecord, 0, len(s.links))
 	for _, l := range s.links {
 		list = append(list, l)
@@ -439,7 +535,7 @@ func (s *Service) verifyValue(purpose, value string, v any) bool {
 	return dec.Decode(v) == nil
 }
 
-func (s *Service) newMemberSession(person string, printers []string) (string, error) {
+func (s *Service) newMemberSession(person string, printers []string, linkID string) (string, error) {
 	sid, err := randomHex(16)
 	if err != nil {
 		return "", err
@@ -449,22 +545,56 @@ func (s *Service) newMemberSession(person string, printers []string) (string, er
 		Sid:      sid,
 		Person:   person,
 		Printers: append([]string(nil), printers...),
+		LinkID:   linkID,
 		Exp:      s.now().Add(s.sessionTTL).Unix(),
 	}
 	return s.signValue("member", ms)
 }
 
-func (s *Service) readMemberSession(r *http.Request) (memberSession, bool) {
+// memberSessionAllowed checks that the person, the personal link (if the
+// session came from one) and every printer in the session are still allowed.
+func (s *Service) memberSessionAllowed(ms memberSession) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.peopleSet[ms.Person] {
+		return false
+	}
+	if ms.LinkID != "" {
+		link := s.links[ms.LinkID]
+		if link == nil || link.Withdrawn || link.Person != ms.Person {
+			return false
+		}
+		for _, id := range ms.Printers {
+			if !containsString(link.Printers, id) {
+				return false
+			}
+		}
+	}
+	for _, id := range ms.Printers {
+		if _, ok := s.printersByID[id]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) readMemberSession(w http.ResponseWriter, r *http.Request) (memberSession, bool) {
 	var ms memberSession
 	c, err := r.Cookie(cookieMember)
 	if err != nil || c.Value == "" {
 		return ms, false
 	}
 	if !s.verifyValue("member", c.Value, &ms) {
+		clearCookie(w, cookieMember, s.now())
 		return ms, false
 	}
 	if ms.Kind != "member" || ms.Person == "" || len(ms.Printers) == 0 || ms.Exp <= s.now().Unix() {
+		clearCookie(w, cookieMember, s.now())
 		return ms, false
+	}
+	if !s.memberSessionAllowed(ms) {
+		clearCookie(w, cookieMember, s.now())
+		return memberSession{}, false
 	}
 	return ms, true
 }

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/litehq-open/open-print-room/internal/protocol"
 )
@@ -62,10 +63,37 @@ func (s *Service) adminLoginSubmit(w http.ResponseWriter, r *http.Request) {
 		writePlain(w, http.StatusForbidden, "That sign-in was not accepted.")
 		return
 	}
-	if !verifyPassword(s.adminHash, r.PostForm.Get("password")) {
+	now := s.now()
+	s.mu.Lock()
+	if s.adminFailCount > 0 && now.Sub(s.adminFailStart) >= adminFailureWindow {
+		s.adminFailCount = 0
+		s.adminFailStart = time.Time{}
+	}
+	if s.adminFailCount >= adminMaxFailures {
+		s.mu.Unlock()
 		writePlain(w, http.StatusForbidden, "That sign-in was not accepted.")
 		return
 	}
+	s.mu.Unlock()
+	if !verifyPassword(s.adminHash, r.PostForm.Get("password")) {
+		s.mu.Lock()
+		now = s.now()
+		if s.adminFailCount > 0 && now.Sub(s.adminFailStart) >= adminFailureWindow {
+			s.adminFailCount = 0
+			s.adminFailStart = time.Time{}
+		}
+		if s.adminFailCount == 0 {
+			s.adminFailStart = now
+		}
+		s.adminFailCount++
+		s.mu.Unlock()
+		writePlain(w, http.StatusForbidden, "That sign-in was not accepted.")
+		return
+	}
+	s.mu.Lock()
+	s.adminFailCount = 0
+	s.adminFailStart = time.Time{}
+	s.mu.Unlock()
 	_, value, err := s.newAdminSession()
 	if err != nil {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.")
@@ -317,8 +345,10 @@ func (s *Service) handleAdminPeoplePath(w http.ResponseWriter, r *http.Request) 
 		writePlain(w, http.StatusNotFound, "That link was not found.")
 		return
 	}
+	wasWithdrawn := link.Withdrawn
 	link.Withdrawn = true
 	if err := s.saveLinksLocked(); err != nil {
+		link.Withdrawn = wasWithdrawn
 		s.mu.Unlock()
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.")
 		return

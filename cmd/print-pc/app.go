@@ -39,14 +39,39 @@ func runApp(ctx context.Context, configPath string) error {
 
 	logger.Info(fmt.Sprintf("starting print-pc %s print_pc=%s printer=%s", programVersion, cfg.PrintPCID, cfg.PrinterID))
 
+	events := winEventLog{}
+	enablePrintLog(ctx, events, logger)
+
+	printer := &JobPrinter{
+		Client:  client,
+		Logger:  logger,
+		Queue:   cfg.Queue,
+		TempDir: cfg.TempDir,
+		Driver:  winDriverVersion{},
+		Spooler: winSpooler{},
+		Events:  events,
+	}
+
 	p := &Poller{
 		Client:      client,
 		Logger:      logger,
 		WaitSeconds: cfg.PollSeconds,
 		BackoffBase: time.Second,
 		BackoffMax:  60 * time.Second,
+		Handle:      printer.ProcessJob,
 	}
 	err = p.Run(ctx)
 	logger.Info("print-pc stopped")
 	return err
+}
+
+// enablePrintLog switches on the print service event log at service start.
+// A failure is logged and does not stop printing; event_pages then stays null.
+func enablePrintLog(ctx context.Context, events eventLog, logger *Logger) {
+	if events == nil {
+		return
+	}
+	if err := events.Enable(ctx); err != nil && logger != nil {
+		logger.Warn("print service event log could not be switched on: " + err.Error())
+	}
 }

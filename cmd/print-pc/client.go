@@ -124,6 +124,53 @@ func (c *Client) Claim(ctx context.Context, waitSeconds int) (*protocol.Job, err
 	return &job, nil
 }
 
+// DownloadFile streams the claimed job's PDF into dst. The bearer token is
+// sent in the Authorization header and never in the URL or an error message.
+func (c *Client) DownloadFile(ctx context.Context, jobID string, dst io.Writer) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		c.baseURL+"/print-pc/v1/jobs/"+url.PathEscape(jobID)+"/file", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Accept", "application/pdf")
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return apiError(resp.StatusCode, body)
+	}
+	if _, err := io.Copy(dst, resp.Body); err != nil {
+		return fmt.Errorf("download file: %w", err)
+	}
+	return nil
+}
+
+// Report sends the one report for a job. Retrying a lost report is the next
+// ticket; this method sends it once.
+func (c *Client) Report(ctx context.Context, jobID string, report protocol.Report) error {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	var out protocol.ReportResult
+	status, err := c.do(ctx, "/print-pc/v1/jobs/"+url.PathEscape(jobID)+"/report", report, &out)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return fmt.Errorf("report returned status %d", status)
+	}
+	return nil
+}
+
 // Heartbeat tells the service this print PC is alive.
 func (c *Client) Heartbeat(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)

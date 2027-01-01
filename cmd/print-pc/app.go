@@ -1,0 +1,52 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"time"
+)
+
+const (
+	logMaxBytes = 1 << 20
+	logMaxFiles = 3
+)
+
+// runApp loads the config, opens the log and runs the poll loop until ctx is
+// cancelled.
+func runApp(ctx context.Context, configPath string) error {
+	if err := CheckTokenFileACL(configPath); err != nil {
+		return err
+	}
+	cfg, err := LoadConfig(configPath)
+	if err != nil {
+		return err
+	}
+
+	logPath := filepath.Join(filepath.Dir(configPath), "logs", "print-pc.log")
+	logger, err := NewLogger(logPath, logMaxBytes, logMaxFiles, cfg.Token)
+	if err != nil {
+		return err
+	}
+	defer logger.Close()
+
+	client, err := NewClient(cfg)
+	if err != nil {
+		logger.Error("configuration error: " + err.Error())
+		return err
+	}
+	defer client.Close()
+
+	logger.Info(fmt.Sprintf("starting print-pc %s print_pc=%s printer=%s", programVersion, cfg.PrintPCID, cfg.PrinterID))
+
+	p := &Poller{
+		Client:      client,
+		Logger:      logger,
+		WaitSeconds: cfg.PollSeconds,
+		BackoffBase: time.Second,
+		BackoffMax:  60 * time.Second,
+	}
+	err = p.Run(ctx)
+	logger.Info("print-pc stopped")
+	return err
+}

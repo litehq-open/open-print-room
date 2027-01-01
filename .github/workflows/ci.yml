@@ -46,3 +46,43 @@ jobs:
       - name: Skip when there is no go.mod yet
         if: hashFiles('go.mod') == ''
         run: echo "No go.mod at the root yet; skipping go vet and go test."
+
+  print-pc-windows:
+    name: print-pc Windows build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+          cache: false
+      - name: Build print-pc.exe for Windows
+        if: hashFiles('go.mod') != ''
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+        run: go build -trimpath -o dist/print-pc.exe ./cmd/print-pc
+      - name: Write checksum
+        if: hashFiles('go.mod') != ''
+        run: |
+          cd dist
+          sha256sum print-pc.exe > print-pc.exe.sha256
+          cat print-pc.exe.sha256
+      - name: Print commit SHA and checksum
+        if: hashFiles('go.mod') != ''
+        run: |
+          echo "commit: $GITHUB_SHA"
+          cat dist/print-pc.exe.sha256
+      - name: Upload print-pc.exe artifact
+        if: hashFiles('go.mod') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: print-pc-windows-amd64
+          path: |
+            dist/print-pc.exe
+            dist/print-pc.exe.sha256
+          if-no-files-found: error
+      - name: Skip when there is no go.mod yet
+        if: hashFiles('go.mod') == ''
+        run: echo "No go.mod at the root yet; skipping the Windows print-pc build."

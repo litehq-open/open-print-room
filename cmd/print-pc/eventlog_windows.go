@@ -1,0 +1,77 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os/exec"
+	"strings"
+	"time"
+)
+
+// winEventLog switches on the print service operational log and reads event
+// 307 through the built-in wevtutil.
+type winEventLog struct{}
+
+// Enable switches Microsoft-Windows-PrintService/Operational on when it is
+// off. If the current state cannot be read it still tries to switch it on;
+// switching an already enabled log on is harmless.
+func (winEventLog) Enable(ctx context.Context) error {
+	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	out, err := exec.CommandContext(checkCtx, "wevtutil", "gl", printServiceLog).CombinedOutput()
+	cancel()
+	if err == nil && strings.Contains(strings.ToLower(string(out)), "enabled: true") {
+		return nil
+	}
+
+	setCtx, cancelSet := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelSet()
+	if _, err := exec.CommandContext(setCtx, "wevtutil", "sl", printServiceLog, "/e:true").CombinedOutput(); err != nil {
+		return fmt.Errorf("switch on print service log: %w", err)
+	}
+	return nil
+}
+
+// PagesForJob returns the page count of the newest event 307 for docName, or
+// nil when the log or event is not readable. It checks a bounded number of
+// times because the spooler can write the event a moment after EndDocPrinter.
+func (winEventLog) PagesForJob(ctx context.Context, docName string) (*int, error) {
+	for attempt := 0; attempt < 5; attempt++ {
+		pages, found, err := queryEvent307(ctx, docName)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			return &pages, nil
+		}
+		if attempt == 4 {
+			break
+		}
+		timer := time.NewTimer(200 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil, nil
+}
+
+func queryEvent307(ctx context.Context, docName string) (int, bool, error) {
+	qctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(qctx, "wevtutil", "qe", printServiceLog,
+		"/q:*[System[(EventID=307)]]", "/f:xml", "/c:20", "/rd:true")
+	out, err := cmd.Output()
+	if err != nil {
+		return 0, false, errors.New("read print service events failed")
+	}
+	pages, ok := parseEvent307XML(out, docName)
+	if !ok {
+		return 0, false, nil
+	}
+	return pages, true, nil
+}

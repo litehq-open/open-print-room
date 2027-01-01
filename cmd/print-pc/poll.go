@@ -19,6 +19,9 @@ type Poller struct {
 	// OnJob is called for each claimed job. It is used by tests to observe
 	// claims without reading the log.
 	OnJob func(protocol.Job)
+	// Handle prints a claimed job. When nil, the poller only records the
+	// claim, which keeps the poll tests independent of printing.
+	Handle func(context.Context, protocol.Job)
 }
 
 // Run polls until ctx is cancelled. A cancelled context is a clean stop and
@@ -68,15 +71,15 @@ func (p *Poller) cycle(ctx context.Context) error {
 		return fmt.Errorf("claim: %w", err)
 	}
 	if job != nil {
-		p.handleJob(*job)
+		p.handleJob(ctx, *job)
 	}
 	return nil
 }
 
-// handleJob records the claim. Printing and downloading the file arrive in a
-// later ticket. The log line carries the opaque job id and counts only, never
-// a file name or file contents.
-func (p *Poller) handleJob(job protocol.Job) {
+// handleJob records the claim and hands the job to the printer when one is
+// wired. The log line carries the opaque job id and counts only, never a file
+// name or file contents.
+func (p *Poller) handleJob(ctx context.Context, job protocol.Job) {
 	if p.Logger != nil {
 		p.Logger.Info(fmt.Sprintf(
 			"job claimed job_id=%s printer_id=%s pages=%d copies=%d",
@@ -85,6 +88,9 @@ func (p *Poller) handleJob(job protocol.Job) {
 	}
 	if p.OnJob != nil {
 		p.OnJob(job)
+	}
+	if p.Handle != nil {
+		p.Handle(ctx, job)
 	}
 }
 

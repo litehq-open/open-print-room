@@ -20,6 +20,7 @@ type Config struct {
 	PrinterID      string `json:"printer_id"`
 	CAFile         string `json:"ca_file,omitempty"`
 	TempDir        string `json:"temp_dir"`
+	JournalPath    string `json:"journal_path,omitempty"`
 	TimeoutMinutes int    `json:"timeout_minutes"`
 	PollSeconds    int    `json:"poll_seconds"`
 }

@@ -17,16 +17,26 @@ import (
 )
 
 type fakeJobService struct {
-	pdf         []byte
-	downloadErr error
-	reportErr   error
-	downloads   int
-	reports     []protocol.Report
-	reportIDs   []string
+	pdf            []byte
+	downloadErr    error
+	downloadHang   bool
+	reportErr      error
+	reportFailures int
+	stored         *protocol.Report
+	state          protocol.State
+	stateErr       error
+	stateCalls     int
+	downloads      int
+	reports        []protocol.Report
+	reportIDs      []string
 }
 
 func (f *fakeJobService) DownloadFile(ctx context.Context, jobID string, dst io.Writer) error {
 	f.downloads++
+	if f.downloadHang {
+		<-ctx.Done()
+		return ctx.Err()
+	}
 	if f.downloadErr != nil {
 		return f.downloadErr
 	}
@@ -37,7 +47,45 @@ func (f *fakeJobService) DownloadFile(ctx context.Context, jobID string, dst io.
 func (f *fakeJobService) Report(ctx context.Context, jobID string, report protocol.Report) error {
 	f.reports = append(f.reports, report)
 	f.reportIDs = append(f.reportIDs, jobID)
-	return f.reportErr
+	if f.reportErr != nil {
+		return f.reportErr
+	}
+	if f.reportFailures > 0 {
+		f.reportFailures--
+		f.storeFirst(report)
+		return errors.New("temporary report failure")
+	}
+	f.storeFirst(report)
+	return nil
+}
+
+// storeFirst records the first report only, like the service: a repeated
+// report returns the stored first result and changes nothing.
+func (f *fakeJobService) storeFirst(report protocol.Report) {
+	if f.stored != nil {
+		return
+	}
+	cp := report
+	f.stored = &cp
+	switch report.Result {
+	case protocol.ResultPrinted:
+		f.state = protocol.StatePrinted
+	case protocol.ResultFailed:
+		f.state = protocol.StateFailed
+	case protocol.ResultUnknown:
+		f.state = protocol.StateUnknown
+	}
+}
+
+func (f *fakeJobService) JobState(ctx context.Context, jobID string) (protocol.State, error) {
+	f.stateCalls++
+	if f.stateErr != nil {
+		return "", f.stateErr
+	}
+	if f.state == "" {
+		return protocol.StatePrinting, nil
+	}
+	return f.state, nil
 }
 
 type fakeDriverVersion struct {
@@ -77,21 +125,34 @@ func (f *fakeSpooler) Spool(queue, docName, dataType string, data []byte) error 
 type fakeEventLog struct {
 	enableCalls int
 	enableErr   error
+	alreadyOn   bool
 	pages       *int
 	err         error
+	hang        bool
 	xmlData     []byte
 	docName     string
 	queries     int
 }
 
-func (f *fakeEventLog) Enable(ctx context.Context) error {
+func (f *fakeEventLog) Enable(ctx context.Context) (bool, error) {
 	f.enableCalls++
-	return f.enableErr
+	if f.enableErr != nil {
+		return false, f.enableErr
+	}
+	if f.alreadyOn {
+		return false, nil
+	}
+	f.alreadyOn = true
+	return true, nil
 }
 
 func (f *fakeEventLog) PagesForJob(ctx context.Context, docName string) (*int, error) {
 	f.queries++
 	f.docName = docName
+	if f.hang {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -117,6 +178,7 @@ func newTestPrinter(svc *fakeJobService, dir string, drv *fakeDriverVersion, sp 
 		Driver:  drv,
 		Spooler: sp,
 		Events:  ev,
+		Journal: NewJournal(filepath.Join(dir, "journal.json")),
 	}
 }
 
@@ -636,4 +698,46 @@ func TestEnablePrintLog(t *testing.T) {
 	if okEv.enableCalls != 1 {
 		t.Errorf("enable calls = %d, want 1", okEv.enableCalls)
 	}
+}
+
+func TestEnablePrintLogRecordsSwitchOnOnce(t *testing.T) {
+	const switchedLine = "print service operational log was off; switched it on"
+
+	t.Run("was off", func(t *testing.T) {
+		dir := t.TempDir()
+		logger, logPath := testLogger(t, dir, recoveryTestToken)
+
+		probe := &fakeEventLog{}
+		switchedOn, err := probe.Enable(context.Background())
+		if err != nil || !switchedOn {
+			t.Fatalf("Enable() on an off log = (%v, %v), want switched on", switchedOn, err)
+		}
+
+		ev := &fakeEventLog{}
+		enablePrintLog(context.Background(), ev, logger)
+		logger.Close()
+		logText := readLogFile(t, logPath)
+		if got := strings.Count(logText, switchedLine); got != 1 {
+			t.Errorf("switched-on lines = %d, want 1:\n%s", got, logText)
+		}
+		assertLogNoSecrets(t, logPath, recoveryTestToken, "opr-", ".tmp", dir)
+	})
+
+	t.Run("already on", func(t *testing.T) {
+		dir := t.TempDir()
+		logger, logPath := testLogger(t, dir, recoveryTestToken)
+
+		probe := &fakeEventLog{alreadyOn: true}
+		switchedOn, err := probe.Enable(context.Background())
+		if err != nil || switchedOn {
+			t.Fatalf("Enable() on an on log = (%v, %v), want (false, nil)", switchedOn, err)
+		}
+
+		ev := &fakeEventLog{alreadyOn: true}
+		enablePrintLog(context.Background(), ev, logger)
+		logger.Close()
+		if logText := readLogFile(t, logPath); strings.Contains(logText, "switched it on") {
+			t.Errorf("log records a switch-on when the log was already on:\n%s", logText)
+		}
+	})
 }

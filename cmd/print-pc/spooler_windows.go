@@ -95,10 +95,12 @@ func (winSpooler) Spool(queue, docName, dataType string, data []byte) error {
 	}
 
 	if r1, _, e1 = procWinspoolEndPagePrinter.Call(uintptr(h)); r1 == 0 {
+		pageStarted = false
 		return winspoolError("end page", e1)
 	}
 	pageStarted = false
 	if r1, _, e1 = procWinspoolEndDocPrinter.Call(uintptr(h)); r1 == 0 {
+		docStarted = false
 		return winspoolError("end document", e1)
 	}
 	docStarted = false

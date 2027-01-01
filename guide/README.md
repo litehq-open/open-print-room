@@ -1,0 +1,61 @@
+# Open Print Room connection guide
+
+This folder is the contract between the print service, the print PC, a connected system and the member's browser. It is written before the code so that every side is built from the same words. This folder is markdown only.
+
+## Who talks to whom
+
+| Who | What it is | How it reaches the service |
+|---|---|---|
+| Print PC | the Windows PC beside the printer | outbound HTTPS only, never listens |
+| Connected system | the office software that knows who may print | HTTPS to `/connected/v1/...` |
+| Member | the person printing, in a browser | HTTPS pages at `/`, `/enter`, `/jobs` |
+| Admin | the person who runs the service, in a browser | HTTPS pages at `/admin/...` |
+
+The service never calls the print PC or the connected system. The print PC makes the calls, so nothing outside needs a way into the building.
+
+## The rules in one place
+
+- HTTPS only, certificate checking on.
+- One bearer token per print PC and one per connected system. Stored hashed at rest, compared in constant time, never in a URL, never in a log.
+- A file is private: the service never logs its name or its contents. The file is deleted once it has printed, failed for good or run out of time.
+- Never print twice: after a lost connection the print PC asks the service what happened before doing anything else. Only the member's "print again" makes a new job id.
+- PDF up to 50 MB. A locked or unreadable PDF is refused at upload in plain words.
+- Errors use `{"error":{"code":"...","message":"..."}}` with plain-word messages.
+- Every API path carries the `v1` prefix.
+
+## Sample names
+
+Samples use Harbour House:
+
+| Sample | Meaning |
+|---|---|
+| `member-001` | a person number, never a name or email |
+| `harbour-front` | a printer id: A4 and A3, colour, duplex, takes PDF directly |
+| `harbour-copy` | a printer id: A4, mono, single-sided, takes PDF directly |
+| `harbour-legacy` | a printer id that does not take PDF directly (`pdf_direct` false) |
+| `harbour-front-pc` | a print PC id |
+| `https://prints.harbour-house.example` | the service address in samples (a reserved `.example` name, not a real host) |
+
+## How a member gets in
+
+There are two ways in, both through `POST /enter` with the credential in the form field `pass`:
+
+1. **Signed pass** from a connected system. The connected system signs a short pass (5 minutes, single use) and opens the print page with it.
+2. **Personal link** in standalone mode. The admin makes a link per person; it can be reused until the admin withdraws it.
+
+Either way the service sets a member session cookie and sends the member to `GET /`. A pass is never accepted from a URL.
+
+## How a job runs
+
+1. The member uploads a PDF with options at `POST /jobs`. The service counts the pages at once and shows pages and total pages = pages x copies.
+2. The job is `queued` for the printer the member chose.
+3. The print PC for that printer long-polls `POST /print-pc/v1/claim`. The job is offered to one print PC only.
+4. The print PC downloads the PDF at `GET /print-pc/v1/jobs/{job_id}/file`, prints it, and reports at `POST /print-pc/v1/jobs/{job_id}/report`.
+5. If the connection is lost, the print PC asks `GET /print-pc/v1/jobs/{job_id}/state` before doing anything else. If it cannot tell whether the page came out, it reports `unknown` and never prints again by itself. The member sees "We are not sure this printed. Please look at the printer." and may press print again, which makes a new job id.
+
+## Files in this folder
+
+- `README.md` (this file): who talks to whom, the rules in short, and the sample names.
+- `protocol.md`: every message, its exact shape, the states, and the summary table.
+
+`protocol.md` is the contract for the code. If the code and the guide disagree, the guide is fixed first.

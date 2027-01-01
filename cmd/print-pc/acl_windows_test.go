@@ -236,9 +236,14 @@ func TestCheckTokenFileACL(t *testing.T) {
 		if err != nil {
 			t.Fatalf("user.Current() error = %v", err)
 		}
-		if current.Uid == "S-1-5-18" || current.Uid == "S-1-5-32-544" {
-			runICACLS(t, path, "/setowner", "*S-1-5-32-545")
+		// An elevated account creates files owned by BUILTIN\Administrators, so
+		// set the owner to the current user (or Users if running as SYSTEM or
+		// Administrators) to get a non-admin owner.
+		owner := currentPrincipal(t)
+		if current.Uid == "" || current.Uid == "S-1-5-18" || current.Uid == "S-1-5-32-544" {
+			owner = "*S-1-5-32-545"
 		}
+		setOwner(t, path, owner)
 
 		err = CheckTokenFileACL(path)
 		if err == nil {

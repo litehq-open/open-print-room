@@ -145,7 +145,7 @@ Standalone mode works without a connected system. The admin makes one personal l
   - the member's own queue, only their own jobs;
   - the member's own page total, which is pages x copies of their own `printed` jobs, never another member's;
   - the upload form for `POST /jobs`, offering only the printers allowed in the session;
-  - for each job: job id, printer, options, pages, total pages = pages x copies, and state.
+  - for each job: job id, printer, options (`color` and `paper`), pages, total pages = pages x copies, and state.
 - States shown to the member: `queued`, `printing`, `printed`, `failed`, `unknown`, `expired`. A job the service holds as `offered` is shown as `printing`.
 - For a job in `unknown` the page shows exactly: "We are not sure this printed. Please look at the printer." and a button to print again (`POST /jobs/{job_id}/again`).
 - Never shows another member's queue, total or job.
@@ -171,6 +171,7 @@ Standalone mode works without a connected system. The admin makes one personal l
 - Bad field values: `400` plain message. PDF over 50 MB: `413` plain message.
 - Success: `201 Created`, an HTML member page showing the new job, `pages`, and total pages = pages x copies before anything is printed. The job starts in `queued`.
 - The uploaded file name is not shown and not logged. The job id is opaque and random.
+- The option names are always `color` and `paper`, in lower case as written, in the upload form, the job, the printer offer and the page-counts split. `color` `true` is colour and `false` is black and white.
 
 ### 3.3 POST /jobs/{job_id}/again
 
@@ -347,16 +348,24 @@ Returns `200`:
 Query: `?from=2027-01-01&to=2027-01-31`.
 
 - `from` and `to` are ISO dates `YYYY-MM-DD`, both inclusive, and `from` is not after `to`. Missing or invalid: `400` with code `bad_request` and a plain message.
+- The dates are local calendar dates in the building's time zone, an IANA time zone name in the admin settings (for example `Pacific/Auckland`), default `UTC` (section 6.3).
+- A job belongs to the local date it reached `printed` in that zone.
 - Returns `200`:
 
 ```json
-[{"person":"member-001","pages":42,"jobs":7}]
+[{"person":"member-001","pages":42,"jobs":7,"split":[{"color":true,"paper":"A4","pages":30,"jobs":5},{"color":false,"paper":"A4","pages":8,"jobs":1},{"color":false,"paper":"A3","pages":4,"jobs":1}]}]
 ```
 
 - `pages` = pages x copies of that person's `printed` jobs in the period. `jobs` = number of `printed` jobs in the period.
-- A job belongs to the date it reached `printed`.
-- Only printed jobs count. Queued, failed, unknown and expired jobs are not counted.
+- `split` has one entry per `color`/`paper` combination with at least one printed page in the period. Each entry has `color`, `paper`, `pages` and `jobs`.
+- `color` `true` is colour and `false` is black and white. `paper` is `A4` or `A3`.
+- For each split entry, `pages` = pages x copies of that person's `printed` jobs in the period with those options, and `jobs` = number of those printed jobs.
+- The sum of `split[].pages` equals `pages`, and the sum of `split[].jobs` equals `jobs`.
+- Options come from the job's stored options (`color`, `paper`). Copies are already included in pages x copies.
+- Only printed jobs count. Queued, failed, unknown and expired jobs are never counted.
 - People with no printed jobs in the period are omitted.
+
+Time zone example: in `Pacific/Auckland` (UTC+13 in January) a job printed at `2026-12-31T20:00:00Z` is `2027-01-01 09:00` local and belongs to January 2027. In `UTC` the same job belongs to December 2026. A New Zealand month starts 13 hours before UTC, so `?from=2027-01-01&to=2027-01-31` in `Pacific/Auckland` starts at `2026-12-31T11:00:00Z` and ends at `2027-01-31T11:00:00Z` (exclusive).
 
 ## 6. Admin messages
 
@@ -377,7 +386,9 @@ The admin runs the settings page. The admin session cookie is `opr_admin`, separ
 ### 6.3 GET /admin
 
 - Auth: `opr_admin` session cookie. Without a valid session: `401`, a plain message, no settings data.
-- Returns the HTML settings page: people, printers, print PCs, connected system, and personal links.
+- Returns the HTML settings page: people, printers, print PCs, connected system, personal links, and the building time zone.
+- The building time zone is an admin setting: an IANA time zone name, for example `Pacific/Auckland`. The default is `UTC`. Page counts use it to decide which local date a job belongs to and which local dates `from` and `to` cover (section 5.3).
+- An invalid time zone name is refused in the settings with a plain message and the setting is not changed. An unknown zone is refused, never guessed.
 
 ### 6.4 POST /admin/logout
 
@@ -410,7 +421,7 @@ Paths are relative to the service address. Every API path has the `v1` prefix.
 | POST | `/jobs/{job_id}/again` | Member's browser | `opr_member` session cookie, own job | `303` to `/` with a new job id for an `unknown` job; or plain refusal |
 | GET | `/admin/login` | Admin's browser | None | Admin sign-in form with CSRF token |
 | POST | `/admin/login` | Admin's browser | Password and CSRF token | `303` to `/admin` with `opr_admin` session cookie; or `403` plain message, no cookie |
-| GET | `/admin` | Admin's browser | `opr_admin` session cookie | Admin settings page |
+| GET | `/admin` | Admin's browser | `opr_admin` session cookie | Admin settings page, including the building time zone (default `UTC`) |
 | POST | `/admin/logout` | Admin's browser | `opr_admin` session cookie and CSRF token | `303` to `/admin/login`, admin session cleared |
 | POST | `/admin/people/{person}/links` | Admin's browser | `opr_admin` session cookie and CSRF token | `201` personal link shown once |
 | POST | `/admin/people/{person}/links/{link_id}/withdraw` | Admin's browser | `opr_admin` session cookie and CSRF token | `303` to `/admin`, link withdrawn |
@@ -421,4 +432,4 @@ Paths are relative to the service address. Every API path has the `v1` prefix.
 | POST | `/print-pc/v1/heartbeat` | Print PC | Bearer print PC token | `200` `{"print_pc":"...","ok":true}` |
 | GET | `/connected/v1/people` | Connected system | Bearer connected-system token | `200` list of person numbers only |
 | GET | `/connected/v1/printers` | Connected system | Bearer connected-system token | `200` list of printers with `paper`, `color`, `duplex` and `pdf_direct` |
-| GET | `/connected/v1/page-counts` | Connected system | Bearer connected-system token | `200` list of `person`, `pages` (pages x copies of printed jobs) and `jobs` |
+| GET | `/connected/v1/page-counts` | Connected system | Bearer connected-system token | `200` list of `person`, `pages` (pages x copies of printed jobs in the period), `jobs`, and `split` per `color`/`paper` combination; dates are local to the building time zone |

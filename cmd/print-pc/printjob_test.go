@@ -125,6 +125,7 @@ func (f *fakeSpooler) Spool(queue, docName, dataType string, data []byte) error 
 type fakeEventLog struct {
 	enableCalls int
 	enableErr   error
+	alreadyOn   bool
 	pages       *int
 	err         error
 	hang        bool
@@ -133,9 +134,16 @@ type fakeEventLog struct {
 	queries     int
 }
 
-func (f *fakeEventLog) Enable(ctx context.Context) error {
+func (f *fakeEventLog) Enable(ctx context.Context) (bool, error) {
 	f.enableCalls++
-	return f.enableErr
+	if f.enableErr != nil {
+		return false, f.enableErr
+	}
+	if f.alreadyOn {
+		return false, nil
+	}
+	f.alreadyOn = true
+	return true, nil
 }
 
 func (f *fakeEventLog) PagesForJob(ctx context.Context, docName string) (*int, error) {
@@ -690,4 +698,46 @@ func TestEnablePrintLog(t *testing.T) {
 	if okEv.enableCalls != 1 {
 		t.Errorf("enable calls = %d, want 1", okEv.enableCalls)
 	}
+}
+
+func TestEnablePrintLogRecordsSwitchOnOnce(t *testing.T) {
+	const switchedLine = "print service operational log was off; switched it on"
+
+	t.Run("was off", func(t *testing.T) {
+		dir := t.TempDir()
+		logger, logPath := testLogger(t, dir, recoveryTestToken)
+
+		probe := &fakeEventLog{}
+		switchedOn, err := probe.Enable(context.Background())
+		if err != nil || !switchedOn {
+			t.Fatalf("Enable() on an off log = (%v, %v), want switched on", switchedOn, err)
+		}
+
+		ev := &fakeEventLog{}
+		enablePrintLog(context.Background(), ev, logger)
+		logger.Close()
+		logText := readLogFile(t, logPath)
+		if got := strings.Count(logText, switchedLine); got != 1 {
+			t.Errorf("switched-on lines = %d, want 1:\n%s", got, logText)
+		}
+		assertLogNoSecrets(t, logPath, recoveryTestToken, "opr-", ".tmp", dir)
+	})
+
+	t.Run("already on", func(t *testing.T) {
+		dir := t.TempDir()
+		logger, logPath := testLogger(t, dir, recoveryTestToken)
+
+		probe := &fakeEventLog{alreadyOn: true}
+		switchedOn, err := probe.Enable(context.Background())
+		if err != nil || switchedOn {
+			t.Fatalf("Enable() on an on log = (%v, %v), want (false, nil)", switchedOn, err)
+		}
+
+		ev := &fakeEventLog{alreadyOn: true}
+		enablePrintLog(context.Background(), ev, logger)
+		logger.Close()
+		if logText := readLogFile(t, logPath); strings.Contains(logText, "switched it on") {
+			t.Errorf("log records a switch-on when the log was already on:\n%s", logText)
+		}
+	})
 }

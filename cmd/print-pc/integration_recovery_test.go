@@ -96,7 +96,7 @@ func (s *crashOnReportErrorService) Report(ctx context.Context, jobID string, re
 	return err
 }
 
-func TestPretendDropReportRestartDoesNotRespoll(t *testing.T) {
+func TestPretendDropReportRestartDoesNotRespool(t *testing.T) {
 	bin := buildPretendSystem(t)
 	certPath, keyPath, pool := writeTestCert(t)
 	addr := freeAddr(t)

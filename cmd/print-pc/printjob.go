@@ -41,7 +41,9 @@ type spooler interface {
 
 // eventLog reads page counts from the Windows print service event log.
 type eventLog interface {
-	Enable(ctx context.Context) error
+	// Enable switches the print service operational log on and reports
+	// whether it actually switched it on (false when it was already on).
+	Enable(ctx context.Context) (bool, error)
 	PagesForJob(ctx context.Context, docName string) (*int, error)
 }
 
@@ -163,21 +165,21 @@ func (p *JobPrinter) ensureJournal() *Journal {
 
 // Recover cleans orphan job files and handles every unfinished job in the
 // journal before the poller starts. Before acting on a job it asks the service
-// for the job state.
+// for the job state. A damaged journal is kept and no job is acted on until an
+// administrator fixes or removes it.
 func (p *JobPrinter) Recover(ctx context.Context) {
 	journal := p.ensureJournal()
 	if journal == nil {
 		return
 	}
-	corrupt, err := journal.Load()
-	if err != nil {
+	if _, err := journal.Load(); err != nil {
 		p.logWarn("journal could not be read")
 	}
-	if corrupt {
-		p.logWarn("journal was not valid and was cleared")
+	if journal.Damaged() {
+		p.logWarn("journal file is damaged; not printing until an administrator looks at it")
 	}
 	p.cleanupOrphans()
-	if p.Client == nil {
+	if journal.Damaged() || p.Client == nil {
 		return
 	}
 	for _, entry := range journal.Entries() {
@@ -212,10 +214,13 @@ func (p *JobPrinter) ProcessJob(ctx context.Context, job protocol.Job) {
 		p.logWarn("job could not be recorded job_id=" + job.JobID)
 		return
 	}
-	if corrupt, err := journal.EnsureLoaded(); err != nil {
+	if _, err := journal.EnsureLoaded(); err != nil {
 		p.logWarn("journal could not be read job_id=" + job.JobID)
-	} else if corrupt {
-		p.logWarn("journal was not valid and was cleared job_id=" + job.JobID)
+	}
+	if journal.Damaged() {
+		p.logWarn("journal file is damaged; not printing until an administrator looks at it")
+		p.reportJournalDamaged(ctx, job.JobID)
+		return
 	}
 	entry, ok := journal.Lookup(job.JobID)
 	if !ok {
@@ -504,7 +509,9 @@ func (p *JobPrinter) printAndReport(jobCtx, parentCtx context.Context, job proto
 }
 
 // finishReport records the one report, sends it with retry until the service
-// confirms it, and only then deletes the job file and the journal entry.
+// confirms it, and only then deletes the job file and the journal entry. If
+// the report is not confirmed, the journal entry is kept as reported so a
+// later offer resends the same report instead of spooling the job again.
 func (p *JobPrinter) finishReport(parentCtx context.Context, jobID, tempBase string, report protocol.Report) {
 	journal := p.ensureJournal()
 	if journal != nil {
@@ -525,18 +532,12 @@ func (p *JobPrinter) finishReport(parentCtx context.Context, jobID, tempBase str
 
 	err := p.reportWithRetry(parentCtx, jobID, report)
 	if err != nil {
+		p.removeTemp(tempBase)
 		if parentCtx.Err() != nil {
-			p.removeTemp(tempBase)
 			p.logWarn("report was not confirmed before stop job_id=" + jobID)
 			return
 		}
 		p.logWarn("report was refused job_id=" + jobID + ": " + err.Error())
-		p.removeTemp(tempBase)
-		if journal != nil {
-			if err := journal.RemoveJob(jobID); err != nil {
-				p.logWarn("journal could not be cleared job_id=" + jobID)
-			}
-		}
 		return
 	}
 
@@ -581,6 +582,25 @@ func (p *JobPrinter) reportWithoutJournal(ctx context.Context, jobID, detail str
 	}
 }
 
+// reportJournalDamaged tells the service that an offered job's outcome is
+// unknown because the local journal is damaged, so the job is never printed
+// twice.
+func (p *JobPrinter) reportJournalDamaged(ctx context.Context, jobID string) {
+	if p.Client == nil {
+		p.logWarn("report was not sent job_id=" + jobID)
+		return
+	}
+	report := protocol.Report{
+		Result:       protocol.ResultUnknown,
+		PagesPrinted: 0,
+		EventPages:   nil,
+		Detail:       "The print PC could not read its job record and cannot tell whether the page came out.",
+	}
+	if err := p.reportWithRetry(ctx, jobID, report); err != nil {
+		p.logWarn("report was not confirmed job_id=" + jobID + ": " + err.Error())
+	}
+}
+
 func (p *JobPrinter) reportUnknown(parentCtx context.Context, jobID string, entry journalEntry) {
 	p.reportUnknownWithDetail(parentCtx, jobID, entry, "The print PC cannot tell whether the page came out.")
 }
@@ -615,15 +635,15 @@ func (p *JobPrinter) resendReport(ctx context.Context, jobID string, entry journ
 	}
 	err := p.reportWithRetry(ctx, jobID, report)
 	if err != nil {
+		p.removeTemp(entry.TempFile)
 		if ctx.Err() != nil {
-			p.removeTemp(entry.TempFile)
 			p.logWarn("report was not confirmed before stop job_id=" + jobID)
 			return
 		}
 		p.logWarn("report was refused job_id=" + jobID + ": " + err.Error())
-	} else {
-		p.logFinished(jobID, report)
+		return
 	}
+	p.logFinished(jobID, report)
 	p.removeTemp(entry.TempFile)
 	if journal := p.ensureJournal(); journal != nil {
 		if err := journal.RemoveJob(jobID); err != nil {

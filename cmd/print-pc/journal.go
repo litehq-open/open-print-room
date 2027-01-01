@@ -44,12 +44,15 @@ type journalFile struct {
 }
 
 // Journal is the local record of jobs the print PC has claimed, keyed by job
-// id and attempt number.
+// id and attempt number. A journal that cannot be read in full is marked
+// damaged: its file is kept untouched and nothing may be printed until an
+// administrator fixes or removes it.
 type Journal struct {
 	mu      sync.Mutex
 	path    string
 	entries map[string]journalEntry
 	loaded  bool
+	damaged bool
 }
 
 // NewJournal returns an empty journal that reads and writes path.
@@ -105,12 +108,19 @@ func validJournalEntry(e journalEntry) bool {
 }
 
 // Load reads the journal file into memory. A missing file is an empty journal.
-// A file that cannot be parsed is reported as corrupt and cleared so that no
-// job is spooled from an unreadable record.
+// A file that cannot be parsed, or that holds an entry that cannot be
+// understood, is reported as damaged. A damaged journal is never cleared or
+// rewritten: the file is kept and no job may be spooled until an administrator
+// fixes or removes it.
 func (j *Journal) Load() (bool, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	return j.loadLocked()
+}
+
+func (j *Journal) loadLocked() (bool, error) {
 	j.loaded = true
+	j.damaged = false
 
 	data, err := os.ReadFile(j.path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -119,13 +129,14 @@ func (j *Journal) Load() (bool, error) {
 	}
 	if err != nil {
 		j.entries = make(map[string]journalEntry)
-		return false, err
+		j.damaged = true
+		return true, err
 	}
 
 	var file journalFile
 	if err := json.Unmarshal(data, &file); err != nil {
 		j.entries = make(map[string]journalEntry)
-		_ = j.saveLocked()
+		j.damaged = true
 		return true, nil
 	}
 
@@ -137,27 +148,53 @@ func (j *Journal) Load() (bool, error) {
 			continue
 		}
 		key := journalKey(e.JobID, e.Attempt)
-		if old, ok := entries[key]; ok && old.Attempt > e.Attempt {
+		if old, ok := entries[key]; ok && journalStateRank(old.State) >= journalStateRank(e.State) {
 			continue
 		}
 		entries[key] = e
 	}
 	j.entries = entries
 	if skipped {
-		_ = j.saveLocked()
+		j.damaged = true
 	}
 	return false, nil
 }
 
+// journalStateRank orders journal states so that a duplicate key in the file
+// keeps the most advanced state: never_sent < about_to_send < sent < reported.
+func journalStateRank(state string) int {
+	switch state {
+	case journalStateNeverSent:
+		return 1
+	case journalStateAboutToSend:
+		return 2
+	case journalStateSent:
+		return 3
+	case journalStateReported:
+		return 4
+	default:
+		return 0
+	}
+}
+
+// Damaged reports whether the last load found the journal file unreadable or
+// partial. While damaged, no job may be spooled and the file is not rewritten.
+func (j *Journal) Damaged() bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.damaged
+}
+
 // EnsureLoaded reads the journal once when the caller has not loaded it yet.
+// A damaged journal is read again on every call so that an administrator can
+// fix or remove the file while the service is running.
 func (j *Journal) EnsureLoaded() (bool, error) {
 	j.mu.Lock()
-	loaded := j.loaded
-	j.mu.Unlock()
-	if loaded {
+	defer j.mu.Unlock()
+	if j.loaded && !j.damaged {
 		return false, nil
 	}
-	return j.Load()
+	return j.loadLocked()
 }
 
 // Lookup returns the newest attempt recorded for jobID.
@@ -178,10 +215,15 @@ func (j *Journal) Lookup(jobID string) (journalEntry, bool) {
 	return best, found
 }
 
-// Put stores entry and writes the journal with fsync and an atomic rename.
+// Put stores entry and writes the journal with fsync and an atomic rename. It
+// refuses to write a damaged journal so the damaged file is kept for an
+// administrator.
 func (j *Journal) Put(entry journalEntry) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if j.damaged {
+		return errors.New("journal file is damaged")
+	}
 	if entry.Attempt <= 0 {
 		entry.Attempt = 1
 	}
@@ -199,10 +241,14 @@ func (j *Journal) Put(entry journalEntry) error {
 	return nil
 }
 
-// RemoveJob deletes every attempt for jobID and writes the journal.
+// RemoveJob deletes every attempt for jobID and writes the journal. It refuses
+// to write a damaged journal so the damaged file is kept for an administrator.
 func (j *Journal) RemoveJob(jobID string) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if j.damaged {
+		return errors.New("journal file is damaged")
+	}
 	removed := make(map[string]journalEntry)
 	for key, e := range j.entries {
 		if e.JobID == jobID {

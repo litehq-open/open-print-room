@@ -31,22 +31,23 @@ func wevtutilPath() string {
 type winEventLog struct{}
 
 // Enable switches Microsoft-Windows-PrintService/Operational on when it is
-// off. If the current state cannot be read it still tries to switch it on;
-// switching an already enabled log on is harmless.
-func (winEventLog) Enable(ctx context.Context) error {
+// off. It reports whether it actually switched the log on, so the caller can
+// record that once. If the current state cannot be read it still tries to
+// switch it on; switching an already enabled log on is harmless.
+func (winEventLog) Enable(ctx context.Context) (bool, error) {
 	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	out, err := exec.CommandContext(checkCtx, wevtutilPath(), "gl", printServiceLog).CombinedOutput()
 	cancel()
 	if err == nil && strings.Contains(strings.ToLower(string(out)), "enabled: true") {
-		return nil
+		return false, nil
 	}
 
 	setCtx, cancelSet := context.WithTimeout(ctx, 15*time.Second)
 	defer cancelSet()
 	if _, err := exec.CommandContext(setCtx, wevtutilPath(), "sl", printServiceLog, "/e:true").CombinedOutput(); err != nil {
-		return fmt.Errorf("switch on print service log: %w", err)
+		return false, fmt.Errorf("switch on print service log: %w", err)
 	}
-	return nil
+	return true, nil
 }
 
 // PagesForJob returns the page count of the newest event 307 for docName, or

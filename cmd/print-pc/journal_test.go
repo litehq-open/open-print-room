@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -131,10 +132,11 @@ func TestJournalKeyedByJobAndAttempt(t *testing.T) {
 	}
 }
 
-func TestJournalCorruptFileIsClearedSafely(t *testing.T) {
+func TestJournalCorruptFileIsKeptAndDamaged(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "journal.json")
-	if err := os.WriteFile(path, []byte(`{"entries":[{"job_id":"job-x","state":"abo`), 0o600); err != nil {
+	corruptData := []byte(`{"entries":[{"job_id":"job-x","state":"abo`)
+	if err := os.WriteFile(path, corruptData, 0o600); err != nil {
 		t.Fatalf("write corrupt journal: %v", err)
 	}
 	j := NewJournal(path)
@@ -145,19 +147,39 @@ func TestJournalCorruptFileIsClearedSafely(t *testing.T) {
 	if !corrupt {
 		t.Error("Load() corrupt = false, want true")
 	}
+	if !j.Damaged() {
+		t.Error("Damaged() = false, want true after a corrupt journal")
+	}
 	if len(j.Entries()) != 0 {
 		t.Errorf("entries = %d, want 0 after a corrupt journal", len(j.Entries()))
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("read cleared journal: %v", err)
+		t.Fatalf("corrupt journal was removed: %v", err)
 	}
-	var file journalFile
-	if err := json.Unmarshal(data, &file); err != nil {
-		t.Fatalf("cleared journal is not valid JSON: %v", err)
+	if !bytes.Equal(data, corruptData) {
+		t.Errorf("corrupt journal was changed:\n got %q\nwant %q", data, corruptData)
 	}
-	if len(file.Entries) != 0 {
-		t.Errorf("cleared journal has %d entries, want 0", len(file.Entries))
+	if err := j.Put(journalEntry{JobID: "job-new", Attempt: 1, State: journalStateAboutToSend}); err == nil {
+		t.Error("Put() on a damaged journal succeeded, want an error")
+	}
+	if err := j.RemoveJob("job-new"); err == nil {
+		t.Error("RemoveJob() on a damaged journal succeeded, want an error")
+	}
+	if data, err = os.ReadFile(path); err != nil || !bytes.Equal(data, corruptData) {
+		t.Errorf("damaged journal changed after refused writes: %q (err = %v)", data, err)
+	}
+
+	// Once an administrator removes the file, a fresh journal loads cleanly.
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("remove corrupt journal: %v", err)
+	}
+	fresh := NewJournal(path)
+	if corrupt, err := fresh.Load(); err != nil || corrupt {
+		t.Errorf("fresh Load() = (%v, %v), want false, nil", corrupt, err)
+	}
+	if fresh.Damaged() {
+		t.Error("fresh journal is damaged after the corrupt file was removed")
 	}
 }
 
@@ -173,11 +195,18 @@ func TestJournalSkipsPartialEntries(t *testing.T) {
 		{JobID: "", Attempt: 1, State: journalStateAboutToSend},
 		{JobID: "job-zero-attempt", Attempt: 0, State: journalStateAboutToSend},
 	}})
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read journal: %v", err)
+	}
 
 	j := NewJournal(path)
 	corrupt, err := j.Load()
 	if err != nil || corrupt {
 		t.Fatalf("Load() = (%v, %v), want false, nil", corrupt, err)
+	}
+	if !j.Damaged() {
+		t.Error("Damaged() = false after partial entries, want true")
 	}
 	if len(j.Entries()) != 1 {
 		t.Fatalf("entries = %d, want only the valid entry", len(j.Entries()))
@@ -189,5 +218,50 @@ func TestJournalSkipsPartialEntries(t *testing.T) {
 		if _, ok := j.Lookup(bad); ok {
 			t.Errorf("invalid entry %q was kept", bad)
 		}
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read journal after Load: %v", err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Errorf("partial journal was rewritten:\n got %s\nwant %s", after, before)
+	}
+}
+
+func TestJournalDuplicateKeyKeepsAdvancedState(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "journal.json")
+	job := journalTestJob("job-4f2a")
+	writeJournalJSON(t, path, journalFile{Entries: []journalEntry{
+		{JobID: job.JobID, Attempt: 1, State: journalStateAboutToSend},
+		{JobID: job.JobID, Attempt: 1, State: journalStateNeverSent, Job: &job},
+		{JobID: job.JobID, Attempt: 2, State: journalStateNeverSent, Job: &job},
+		{JobID: job.JobID, Attempt: 2, State: journalStateSent},
+		{JobID: job.JobID, Attempt: 3, State: journalStateSent},
+		{JobID: job.JobID, Attempt: 3, State: journalStateReported, Result: protocol.ResultPrinted},
+	}})
+
+	j := NewJournal(path)
+	corrupt, err := j.Load()
+	if err != nil || corrupt {
+		t.Fatalf("Load() = (%v, %v), want false, nil", corrupt, err)
+	}
+	want := map[int]string{
+		1: journalStateAboutToSend,
+		2: journalStateSent,
+		3: journalStateReported,
+	}
+	entries := j.Entries()
+	if len(entries) != len(want) {
+		t.Fatalf("entries = %d, want %d", len(entries), len(want))
+	}
+	for _, e := range entries {
+		if state, ok := want[e.Attempt]; !ok || e.State != state {
+			t.Errorf("attempt %d state = %q, want %q", e.Attempt, e.State, state)
+		}
+	}
+	got, ok := j.Lookup(job.JobID)
+	if !ok || got.Attempt != 3 || got.State != journalStateReported {
+		t.Errorf("Lookup() = (%+v, %v), want attempt 3 state reported", got, ok)
 	}
 }

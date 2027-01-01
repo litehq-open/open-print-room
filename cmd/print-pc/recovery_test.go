@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -348,7 +350,7 @@ func TestReportRetriedWithSamePayload(t *testing.T) {
 
 	t.Run("permanent refusal is not retried", func(t *testing.T) {
 		dir := t.TempDir()
-		svc := &fakeJobService{pdf: pdf, reportErr: &apiStatusError{status: 409, code: protocol.CodeConflict}}
+		svc := &fakeJobService{pdf: pdf, reportErr: &apiStatusError{status: 401}}
 		drv := &fakeDriverVersion{version: 3}
 		sp := &fakeSpooler{}
 		ev := &fakeEventLog{}
@@ -367,12 +369,90 @@ func TestReportRetriedWithSamePayload(t *testing.T) {
 			t.Errorf("reports = %d, want 1 (a permanent refusal is not retried)", len(svc.reports))
 		}
 		assertNoTempFiles(t, dir)
-		if _, ok := printer.Journal.Lookup(job.JobID); ok {
-			t.Error("journal entry was left behind")
+		entry, ok := printer.Journal.Lookup(job.JobID)
+		if !ok {
+			t.Fatal("journal entry was removed after a permanent report refusal")
+		}
+		if entry.State != journalStateReported || entry.Result != protocol.ResultPrinted {
+			t.Errorf("journal entry = %+v, want state reported result printed", entry)
 		}
 		logger.Close()
 		assertLogNoSecrets(t, logPath, recoveryTestToken, "opr-", ".tmp", dir)
 	})
+}
+
+func TestRefusedReportKeepsJournalAndNeverSpoolsAgain(t *testing.T) {
+	pdf := readFixture(t, "one-page-classic.pdf")
+	opts := protocol.Options{Copies: 1, Color: true, Duplex: true, Paper: protocol.PaperA4}
+	dir := t.TempDir()
+	svc := &fakeJobService{pdf: pdf, reportErr: &apiStatusError{status: 401}}
+	drv := &fakeDriverVersion{version: 3}
+	sp := &fakeSpooler{}
+	ev := &fakeEventLog{}
+	logger, logPath := testLogger(t, dir, recoveryTestToken)
+	printer := newTestPrinter(svc, dir, drv, sp, ev)
+	printer.Logger = logger
+	printer.ReportRetryBase = time.Millisecond
+	printer.ReportRetryMax = 5 * time.Millisecond
+	job := makeTestJob(pdf, "job-4f2a", opts)
+
+	// The report is refused for good (for example after a token rotation).
+	printer.ProcessJob(context.Background(), job)
+	if sp.calls != 1 {
+		t.Fatalf("spooler calls = %d, want 1", sp.calls)
+	}
+	if len(svc.reports) != 1 {
+		t.Fatalf("reports = %d, want 1", len(svc.reports))
+	}
+	first := svc.reports[0]
+	if first.Result != protocol.ResultPrinted {
+		t.Fatalf("first report result = %q, want printed", first.Result)
+	}
+	entry, ok := printer.Journal.Lookup(job.JobID)
+	if !ok {
+		t.Fatal("journal entry was removed after a permanent report refusal")
+	}
+	if entry.State != journalStateReported || entry.Result != first.Result ||
+		entry.PagesPrinted != first.PagesPrinted || entry.Detail != first.Detail {
+		t.Errorf("journal entry = %+v, want the refused printed report kept as reported", entry)
+	}
+	assertNoTempFiles(t, dir)
+
+	// The same job is offered again while the service still says printing.
+	// The stored report is sent again, never the page.
+	svc.state = protocol.StatePrinting
+	printer.ProcessJob(context.Background(), job)
+	if sp.calls != 1 {
+		t.Errorf("spooler calls after refused duplicate offer = %d, want 1", sp.calls)
+	}
+	if len(svc.reports) != 2 {
+		t.Fatalf("reports = %d, want 2", len(svc.reports))
+	}
+	if _, ok := printer.Journal.Lookup(job.JobID); !ok {
+		t.Error("journal entry was removed after the report was refused again")
+	}
+
+	// The token works again: the next offer resends the same report and only
+	// then clears the journal entry.
+	svc.reportErr = nil
+	printer.ProcessJob(context.Background(), job)
+	if sp.calls != 1 {
+		t.Errorf("spooler calls after confirmed resend = %d, want 1", sp.calls)
+	}
+	if len(svc.reports) != 3 {
+		t.Fatalf("reports = %d, want 3", len(svc.reports))
+	}
+	resent := svc.reports[2]
+	if resent.Result != first.Result || resent.PagesPrinted != first.PagesPrinted ||
+		resent.Detail != first.Detail || resent.EventPages != nil {
+		t.Errorf("resent report = %+v, want the stored report %+v", resent, first)
+	}
+	if _, ok := printer.Journal.Lookup(job.JobID); ok {
+		t.Error("journal entry was left behind after the confirmed resend")
+	}
+	assertNoTempFiles(t, dir)
+	logger.Close()
+	assertLogNoSecrets(t, logPath, recoveryTestToken, "opr-", ".tmp", dir)
 }
 
 func TestTimeoutDeletesFileAndReports(t *testing.T) {
@@ -499,7 +579,8 @@ func TestCorruptAndPartialJournalSafe(t *testing.T) {
 	t.Run("corrupt file", func(t *testing.T) {
 		dir := t.TempDir()
 		journalPath := filepath.Join(dir, "journal.json")
-		if err := os.WriteFile(journalPath, []byte(`{"entries":[{"job_id":"job-x","state":"abo`), 0o600); err != nil {
+		corruptData := []byte(`{"entries":[{"job_id":"job-x","state":"abo`)
+		if err := os.WriteFile(journalPath, corruptData, 0o600); err != nil {
 			t.Fatalf("write corrupt journal: %v", err)
 		}
 		orphan := filepath.Join(dir, "opr-part-1.tmp")
@@ -519,12 +600,22 @@ func TestCorruptAndPartialJournalSafe(t *testing.T) {
 		if _, err := os.Stat(orphan); !os.IsNotExist(err) {
 			t.Errorf("orphan job file still exists (err = %v)", err)
 		}
+		kept, err := os.ReadFile(journalPath)
+		if err != nil {
+			t.Fatalf("corrupt journal was removed: %v", err)
+		}
+		if !bytes.Equal(kept, corruptData) {
+			t.Errorf("corrupt journal was changed:\n got %q\nwant %q", kept, corruptData)
+		}
 		reloaded := NewJournal(journalPath)
-		if corrupt, err := reloaded.Load(); err != nil || corrupt {
-			t.Errorf("cleared journal Load() = (%v, %v), want false, nil", corrupt, err)
+		if corrupt, err := reloaded.Load(); err != nil || !corrupt {
+			t.Errorf("kept journal Load() = (%v, %v), want true, nil", corrupt, err)
+		}
+		if !reloaded.Damaged() {
+			t.Error("reloaded journal Damaged() = false, want true")
 		}
 		if len(reloaded.Entries()) != 0 {
-			t.Errorf("cleared journal has %d entries, want 0", len(reloaded.Entries()))
+			t.Errorf("corrupt journal has %d entries, want 0", len(reloaded.Entries()))
 		}
 		logger.Close()
 		assertLogNoSecrets(t, logPath, recoveryTestToken, "opr-part-1.tmp", "private content", dir)
@@ -537,6 +628,10 @@ func TestCorruptAndPartialJournalSafe(t *testing.T) {
 			{JobID: "job-part", Attempt: 1, State: journalStateNeverSent},
 			{JobID: "job-mystery", Attempt: 1, State: "mystery"},
 		}})
+		before, err := os.ReadFile(journalPath)
+		if err != nil {
+			t.Fatalf("read journal: %v", err)
+		}
 		orphan := filepath.Join(dir, "opr-part-2.tmp")
 		if err := os.WriteFile(orphan, []byte("private content"), 0o600); err != nil {
 			t.Fatalf("write orphan: %v", err)
@@ -554,8 +649,18 @@ func TestCorruptAndPartialJournalSafe(t *testing.T) {
 		if _, err := os.Stat(orphan); !os.IsNotExist(err) {
 			t.Errorf("orphan job file still exists (err = %v)", err)
 		}
+		if !printer.Journal.Damaged() {
+			t.Error("journal Damaged() = false after partial entries, want true")
+		}
 		if len(printer.Journal.Entries()) != 0 {
 			t.Errorf("journal has %d entries after Load(), want 0", len(printer.Journal.Entries()))
+		}
+		after, err := os.ReadFile(journalPath)
+		if err != nil {
+			t.Fatalf("partial journal was removed: %v", err)
+		}
+		if !bytes.Equal(before, after) {
+			t.Errorf("partial journal was rewritten:\n got %s\nwant %s", after, before)
 		}
 		logger.Close()
 		assertLogNoSecrets(t, logPath, recoveryTestToken, "opr-part-2.tmp", "private content", dir)
@@ -597,4 +702,137 @@ func TestCorruptAndPartialJournalSafe(t *testing.T) {
 		logger.Close()
 		assertLogNoSecrets(t, logPath, recoveryTestToken, "opr-part-3.tmp", "private content", dir)
 	})
+}
+
+func TestRecoveryReportedJournalResendsReport(t *testing.T) {
+	pdf := readFixture(t, "one-page-classic.pdf")
+	opts := protocol.Options{Copies: 1, Color: true, Duplex: true, Paper: protocol.PaperA4}
+	dir := t.TempDir()
+	job := makeTestJob(pdf, "job-4f2a", opts)
+	eventPages := 2
+	const detail = "Printed, but the printer reported a different page count."
+	j := NewJournal(filepath.Join(dir, "journal.json"))
+	if err := j.Put(journalEntry{
+		JobID:        job.JobID,
+		Attempt:      1,
+		State:        journalStateReported,
+		Job:          &job,
+		PagesPrinted: 2,
+		EventPages:   &eventPages,
+		Result:       protocol.ResultPrinted,
+		Detail:       detail,
+	}); err != nil {
+		t.Fatalf("Put() error = %v", err)
+	}
+
+	svc := &fakeJobService{pdf: pdf, state: protocol.StatePrinting}
+	drv := &fakeDriverVersion{version: 3}
+	sp := &fakeSpooler{}
+	ev := &fakeEventLog{}
+	logger, logPath := testLogger(t, dir, recoveryTestToken)
+	printer := newTestPrinter(svc, dir, drv, sp, ev)
+	printer.Logger = logger
+	printer.Recover(context.Background())
+
+	if sp.calls != 0 {
+		t.Errorf("spooler calls = %d, want 0", sp.calls)
+	}
+	if len(svc.reports) != 1 {
+		t.Fatalf("reports = %d, want 1", len(svc.reports))
+	}
+	rep := svc.reports[0]
+	if rep.Result != protocol.ResultPrinted || rep.PagesPrinted != 2 || rep.Detail != detail {
+		t.Errorf("resent report = %+v, want the stored printed report", rep)
+	}
+	if rep.EventPages == nil || *rep.EventPages != eventPages {
+		t.Errorf("resent report event_pages = %v, want %d", rep.EventPages, eventPages)
+	}
+	assertNoTempFiles(t, dir)
+	if _, ok := printer.Journal.Lookup(job.JobID); ok {
+		t.Error("journal entry was left behind after the confirmed resend")
+	}
+	logger.Close()
+	assertLogNoSecrets(t, logPath, recoveryTestToken, "opr-", ".tmp", dir)
+}
+
+func TestDamagedJournalBlocksProcessJob(t *testing.T) {
+	pdf := readFixture(t, "one-page-classic.pdf")
+	opts := protocol.Options{Copies: 1, Color: true, Duplex: true, Paper: protocol.PaperA4}
+	job := makeTestJob(pdf, "job-4f2a", opts)
+	partial, err := json.Marshal(journalFile{Entries: []journalEntry{
+		{JobID: job.JobID, Attempt: 1, State: journalStateNeverSent, Job: &job},
+		{JobID: "job-mystery", Attempt: 1, State: "mystery"},
+	}})
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+	const damagedLine = "journal file is damaged; not printing until an administrator looks at it"
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{"corrupt json", []byte(`{"entries":[{"job_id":"job-4f2a","attempt":1,"state":"abo`)},
+		{"partial entries", partial},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			journalPath := filepath.Join(dir, "journal.json")
+			if err := os.WriteFile(journalPath, tc.data, 0o600); err != nil {
+				t.Fatalf("write damaged journal: %v", err)
+			}
+			svc := &fakeJobService{pdf: pdf, state: protocol.StatePrinting}
+			drv := &fakeDriverVersion{version: 3}
+			sp := &fakeSpooler{}
+			ev := &fakeEventLog{}
+			logger, logPath := testLogger(t, dir, recoveryTestToken)
+			printer := newTestPrinter(svc, dir, drv, sp, ev)
+			printer.Logger = logger
+			printer.ReportRetryBase = time.Millisecond
+			printer.ReportRetryMax = 5 * time.Millisecond
+
+			printer.ProcessJob(context.Background(), job)
+
+			if sp.calls != 0 {
+				t.Errorf("spooler calls = %d, want 0 while the journal is damaged", sp.calls)
+			}
+			if len(svc.reports) != 1 || svc.reports[0].Result != protocol.ResultUnknown {
+				t.Errorf("reports = %+v, want one unknown report", svc.reports)
+			}
+			kept, err := os.ReadFile(journalPath)
+			if err != nil {
+				t.Fatalf("damaged journal was removed: %v", err)
+			}
+			if !bytes.Equal(kept, tc.data) {
+				t.Errorf("damaged journal was changed:\n got %q\nwant %q", kept, tc.data)
+			}
+			logText := readLogFile(t, logPath)
+			if !strings.Contains(logText, damagedLine) {
+				t.Errorf("log does not record the damaged journal:\n%s", logText)
+			}
+			assertLogNoSecrets(t, logPath, recoveryTestToken, "opr-", ".tmp", dir)
+
+			// The administrator removes the damaged file; the next offer works.
+			if err := os.Remove(journalPath); err != nil {
+				t.Fatalf("remove damaged journal: %v", err)
+			}
+			svc.state = protocol.StatePrinting
+			svc.stored = nil
+			svc.reports = nil
+			svc.reportIDs = nil
+			printer.ProcessJob(context.Background(), job)
+
+			if sp.calls != 1 {
+				t.Errorf("spooler calls after the journal was cleared = %d, want 1", sp.calls)
+			}
+			if len(svc.reports) != 1 || svc.reports[0].Result != protocol.ResultPrinted {
+				t.Errorf("reports after the journal was cleared = %+v, want one printed report", svc.reports)
+			}
+			assertNoTempFiles(t, dir)
+			if _, ok := printer.Journal.Lookup(job.JobID); ok {
+				t.Error("journal entry was left behind after the job printed")
+			}
+			logger.Close()
+		})
+	}
 }

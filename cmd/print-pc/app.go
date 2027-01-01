@@ -77,11 +77,19 @@ func runApp(ctx context.Context, configPath string) error {
 
 // enablePrintLog switches on the print service event log at service start.
 // A failure is logged and does not stop printing; event_pages then stays null.
+// When the log was actually switched on, one plain line records that fact.
 func enablePrintLog(ctx context.Context, events eventLog, logger *Logger) {
 	if events == nil {
 		return
 	}
-	if err := events.Enable(ctx); err != nil && logger != nil {
-		logger.Warn("print service event log could not be switched on: " + err.Error())
+	switchedOn, err := events.Enable(ctx)
+	if err != nil {
+		if logger != nil {
+			logger.Warn("print service event log could not be switched on: " + err.Error())
+		}
+		return
+	}
+	if switchedOn && logger != nil {
+		logger.Info("print service operational log was off; switched it on")
 	}
 }

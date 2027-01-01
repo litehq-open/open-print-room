@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Events>
+  <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+    <System>
+      <Provider Name="Microsoft-Windows-PrintService" Guid="{747ef6fd-e535-4d16-b510-42c90f6873a1}"/>
+      <EventID>307</EventID>
+      <Version>0</Version>
+      <Level>4</Level>
+      <Task>12</Task>
+      <Opcode>0</Opcode>
+      <Keywords>0x8000000000000800</Keywords>
+      <TimeCreated SystemTime="2027-01-02T10:00:00.000000000Z"/>
+      <EventRecordID>123</EventRecordID>
+      <Correlation/>
+      <Execution ProcessID="1234" ThreadID="5678"/>
+      <Channel>Microsoft-Windows-PrintService/Operational</Channel>
+      <Computer>HARBOUR-PC</Computer>
+      <Security UserID="S-1-5-18"/>
+    </System>
+    <EventData>
+      <Data Name="JobId">5</Data>
+      <Data Name="JobName">job-4f2a</Data>
+      <Data Name="PrinterName">Harbour Front</Data>
+      <Data Name="PortName">USB001</Data>
+      <Data Name="Size">1234</Data>
+      <Data Name="Pages">4</Data>
+    </EventData>
+  </Event>
+  <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+    <System>
+      <Provider Name="Microsoft-Windows-PrintService"/>
+      <EventID>307</EventID>
+      <Channel>Microsoft-Windows-PrintService/Operational</Channel>
+    </System>
+    <EventData>
+      <Data Name="JobId">4</Data>
+      <Data Name="JobName">job-older</Data>
+      <Data Name="Pages">99</Data>
+    </EventData>
+  </Event>
+</Events>

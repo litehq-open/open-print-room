@@ -3,6 +3,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,14 @@ func runICACLS(t *testing.T, args ...string) {
 	if err != nil {
 		t.Fatalf("icacls %v: %v: %s", args, err, out)
 	}
+}
+
+func icaclsListing(path string) string {
+	out, err := exec.Command("icacls", path).CombinedOutput()
+	if err != nil {
+		return fmt.Sprintf("icacls %s: %v: %s", path, err, out)
+	}
+	return string(out)
 }
 
 func TestIsAllowedReadSID(t *testing.T) {
@@ -60,7 +69,7 @@ func TestCheckTokenFileACL(t *testing.T) {
 	// Only SYSTEM and Administrators is accepted.
 	runICACLS(t, path, "/inheritance:r", "/remove:g", "*S-1-1-0", "/grant:r", "*S-1-5-18:(R)", "*S-1-5-32-544:(R)")
 	if err := CheckTokenFileACL(path); err != nil {
-		t.Errorf("CheckTokenFileACL(SYSTEM and Administrators only) = %v, want nil", err)
+		t.Errorf("CheckTokenFileACL(SYSTEM and Administrators only) = %v, want nil\n%s", err, icaclsListing(path))
 	}
 
 	// A missing file cannot be checked.

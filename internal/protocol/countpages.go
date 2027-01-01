@@ -577,7 +577,8 @@ func (p *pdfParser) loadXref(start int64) error {
 }
 
 // mergeXrefStream reads the hybrid /XRefStm entries without following /Prev.
-// Classic table entries already added win.
+// Classic table entries already added win unless they are free entries, which
+// is how a classic table marks objects that live in an object stream.
 func (p *pdfParser) mergeXrefStream(offset int64) error {
 	if offset < 0 || offset >= int64(len(p.data)) {
 		return ErrUnreadable
@@ -602,7 +603,13 @@ func (p *pdfParser) mergeXrefStream(offset int64) error {
 		return err
 	}
 	for num, e := range entries {
-		p.addXrefEntry(num, e)
+		if num < 0 || num > maxPDFObjects {
+			continue
+		}
+		if old, exists := p.xref[num]; exists && old.typ != 0 {
+			continue
+		}
+		p.xref[num] = e
 	}
 	return nil
 }
@@ -668,7 +675,7 @@ func (p *pdfParser) parseClassicXref(pos int) (map[int]xrefEntry, pdfDict, error
 }
 
 func (p *pdfParser) decodeXrefStream(stm pdfStream) (map[int]xrefEntry, error) {
-	data, err := decodePDFStream(stm)
+	data, err := p.decodePDFStream(stm)
 	if err != nil {
 		return nil, err
 	}
@@ -767,16 +774,23 @@ func (p *pdfParser) decodeXrefStream(stm pdfStream) (map[int]xrefEntry, error) {
 	return entries, nil
 }
 
-func decodePDFStream(stm pdfStream) ([]byte, error) {
-	filterVal, hasFilter := stm.dict["Filter"]
+func (p *pdfParser) decodePDFStream(stm pdfStream) ([]byte, error) {
 	var filters []string
-	if hasFilter {
-		switch f := filterVal.(type) {
+	if filterVal, hasFilter := stm.dict["Filter"]; hasFilter {
+		resolved, err := p.resolve(filterVal)
+		if err != nil {
+			return nil, err
+		}
+		switch f := resolved.(type) {
 		case pdfName:
 			filters = []string{string(f)}
 		case pdfArray:
 			for _, v := range f {
-				name, ok := v.(pdfName)
+				ev, err := p.resolve(v)
+				if err != nil {
+					return nil, err
+				}
+				name, ok := ev.(pdfName)
 				if !ok {
 					return nil, ErrUnreadable
 				}
@@ -788,11 +802,22 @@ func decodePDFStream(stm pdfStream) ([]byte, error) {
 	}
 	var params pdfDict
 	if dp, ok := stm.dict["DecodeParms"]; ok {
-		if d, ok := dp.(pdfDict); ok {
+		resolved, err := p.resolve(dp)
+		if err != nil {
+			return nil, err
+		}
+		switch d := resolved.(type) {
+		case pdfDict:
 			params = d
-		} else if arr, ok := dp.(pdfArray); ok && len(arr) > 0 {
-			if d, ok := arr[0].(pdfDict); ok {
-				params = d
+		case pdfArray:
+			if len(d) > 0 {
+				pv, err := p.resolve(d[0])
+				if err != nil {
+					return nil, err
+				}
+				if pd, ok := pv.(pdfDict); ok {
+					params = pd
+				}
 			}
 		}
 	}
@@ -1104,7 +1129,7 @@ func (p *pdfParser) loadObjStm(stmNum int) ([]byte, error) {
 	if !ok {
 		return nil, ErrUnreadable
 	}
-	data, err := decodePDFStream(stm)
+	data, err := p.decodePDFStream(stm)
 	if err != nil {
 		return nil, err
 	}
@@ -1116,8 +1141,16 @@ func (p *pdfParser) loadObjStm(stmNum int) ([]byte, error) {
 	if !ok || first < 0 || first > len(data) {
 		return nil, ErrUnreadable
 	}
-	offsets := make(map[int]int, nVal)
-	indexes := make([]int, 0, nVal)
+	// Reject a header that cannot fit in the stream before allocating
+	// anything from the untrusted /N hint.
+	if nVal > len(data)/2 {
+		return nil, ErrUnreadable
+	}
+	if first > 0 && nVal*3 > first {
+		return nil, ErrUnreadable
+	}
+	offsets := make(map[int]int)
+	indexes := make([]int, 0)
 	pos := 0
 	for i := 0; i < nVal; i++ {
 		objNum, npos, ok := parseSignedInt(data, pos)

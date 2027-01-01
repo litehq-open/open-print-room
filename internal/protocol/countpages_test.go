@@ -193,6 +193,205 @@ func buildXrefStreamPDF(t *testing.T, pages int, predictor, encrypt bool) []byte
 	return buf.Bytes()
 }
 
+// buildHybridXrefPDF builds a PDF 1.5 hybrid-reference file: the classic
+// xref table lists the compressed catalog, page tree and page objects as free
+// entries, and the /XRefStm xref stream points them at an object stream.
+func buildHybridXrefPDF(t *testing.T, pages int) []byte {
+	t.Helper()
+	if pages < 1 {
+		t.Fatal("pages must be positive")
+	}
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.5\n%\xE2\xE3\xCF\xD3\n")
+	objStmNum := pages + 3
+	xrefNum := pages + 4
+
+	kids := make([]string, 0, pages)
+	for i := 0; i < pages; i++ {
+		kids = append(kids, fmt.Sprintf("%d 0 R", i+3))
+	}
+	type objDef struct {
+		num  int
+		body string
+	}
+	objs := []objDef{
+		{1, "<< /Type /Catalog /Pages 2 0 R >>"},
+		{2, fmt.Sprintf("<< /Type /Pages /Kids [%s] /Count %d >>", strings.Join(kids, " "), pages)},
+	}
+	for i := 0; i < pages; i++ {
+		objs = append(objs, objDef{i + 3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>"})
+	}
+	var header bytes.Buffer
+	var bodies bytes.Buffer
+	for i, o := range objs {
+		if i > 0 {
+			header.WriteByte(' ')
+		}
+		fmt.Fprintf(&header, "%d %d", o.num, bodies.Len())
+		bodies.WriteString(o.body)
+		bodies.WriteByte('\n')
+	}
+	first := header.Len() + 1
+	var rawObjStm bytes.Buffer
+	rawObjStm.Write(header.Bytes())
+	rawObjStm.WriteByte(' ')
+	rawObjStm.Write(bodies.Bytes())
+	objStmData := zlibBytes(t, rawObjStm.Bytes())
+
+	writeObj := func(num int, body []byte) int {
+		off := buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj\n", num)
+		buf.Write(body)
+		buf.WriteString("\nendobj\n")
+		return off
+	}
+	stmBody := append([]byte(fmt.Sprintf("<< /Type /ObjStm /N %d /First %d /Length %d /Filter /FlateDecode >>\nstream\n", len(objs), first, len(objStmData))), objStmData...)
+	stmBody = append(stmBody, []byte("\nendstream")...)
+	objStmOff := writeObj(objStmNum, stmBody)
+
+	xrefOff := buf.Len()
+	total := xrefNum + 1
+	const rowLen = 7
+	rows := make([]byte, 0, total*rowLen)
+	appendRow := func(typ byte, f2, f3 uint32) {
+		rows = append(rows, typ,
+			byte(f2>>24), byte(f2>>16), byte(f2>>8), byte(f2),
+			byte(f3>>8), byte(f3))
+	}
+	appendRow(0, 0, 65535)
+	for i := range objs {
+		appendRow(2, uint32(objStmNum), uint32(i))
+	}
+	appendRow(1, uint32(objStmOff), 0)
+	appendRow(1, uint32(xrefOff), 0)
+	dict := fmt.Sprintf("<< /Type /XRef /Size %d /W [1 4 2] /Root 1 0 R /Length %d >>", total, len(rows))
+	xrefBody := append([]byte(dict+"\nstream\n"), rows...)
+	xrefBody = append(xrefBody, []byte("\nendstream")...)
+	if off := writeObj(xrefNum, xrefBody); off != xrefOff {
+		t.Fatalf("xref stream offset = %d, want %d", off, xrefOff)
+	}
+
+	classicOff := buf.Len()
+	fmt.Fprintf(&buf, "xref\n0 %d\n", total)
+	buf.WriteString("0000000000 65535 f \n")
+	for i := range objs {
+		buf.WriteString("0000000000 65535 f \n") // compressed object marked free in classic table
+	}
+	fmt.Fprintf(&buf, "%010d 00000 n \n", objStmOff)
+	fmt.Fprintf(&buf, "%010d 00000 n \n", xrefOff)
+	fmt.Fprintf(&buf, "trailer\n<< /Size %d /Root 1 0 R /XRefStm %d >>\n", total, xrefOff)
+	fmt.Fprintf(&buf, "startxref\n%d\n", classicOff)
+	buf.WriteString("%%EOF\n")
+	return buf.Bytes()
+}
+
+// buildHostileObjStmPDF builds a tiny PDF whose /Root is a compressed object
+// in an object stream claiming /N 16777216 with no header or data.
+func buildHostileObjStmPDF(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.5\n%\xE2\xE3\xCF\xD3\n")
+	objStmOff := buf.Len()
+	buf.WriteString("2 0 obj\n<< /Type /ObjStm /N 16777216 /First 0 /Length 0 >>\nstream\n\nendstream\nendobj\n")
+	xrefOff := buf.Len()
+	rows := []byte{
+		0, 0, 0, 0, 0, 255, 255, // object 0: free
+		2, 0, 0, 0, 2, 0, 0, // object 1: in object stream 2, index 0
+		1, byte(objStmOff >> 24), byte(objStmOff >> 16), byte(objStmOff >> 8), byte(objStmOff), 0, 0, // object 2: at offset
+	}
+	dict := fmt.Sprintf("<< /Type /XRef /Size 3 /W [1 4 2] /Root 1 0 R /Length %d >>", len(rows))
+	xrefBody := append([]byte(dict+"\nstream\n"), rows...)
+	xrefBody = append(xrefBody, []byte("\nendstream")...)
+	buf.WriteString("3 0 obj\n")
+	buf.Write(xrefBody)
+	buf.WriteString("\nendobj\n")
+	fmt.Fprintf(&buf, "startxref\n%d\n", xrefOff)
+	buf.WriteString("%%EOF\n")
+	return buf.Bytes()
+}
+
+// buildIndirectDecodeParmsPDF builds a PDF 1.5 file whose object stream uses
+// an indirect /DecodeParms object holding a PNG Up predictor.
+func buildIndirectDecodeParmsPDF(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.5\n%\xE2\xE3\xCF\xD3\n")
+	const (
+		objStmNum = 4
+		xrefNum   = 5
+		paramsNum = 6
+	)
+	type objDef struct {
+		num  int
+		body string
+	}
+	objs := []objDef{
+		{1, "<< /Type /Catalog /Pages 2 0 R >>"},
+		{2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"},
+		{3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>"},
+	}
+	var header bytes.Buffer
+	var bodies bytes.Buffer
+	for i, o := range objs {
+		if i > 0 {
+			header.WriteByte(' ')
+		}
+		fmt.Fprintf(&header, "%d %d", o.num, bodies.Len())
+		bodies.WriteString(o.body)
+		bodies.WriteByte('\n')
+	}
+	first := header.Len() + 1
+	var raw bytes.Buffer
+	raw.Write(header.Bytes())
+	raw.WriteByte(' ')
+	raw.Write(bodies.Bytes())
+	rawData := raw.Bytes()
+	columns := len(rawData)
+	encoded := make([]byte, 0, len(rawData)+1)
+	encoded = append(encoded, 2) // PNG Up, previous row is all zeros
+	encoded = append(encoded, rawData...)
+	compressed := zlibBytes(t, encoded)
+
+	writeObj := func(num int, body []byte) int {
+		off := buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj\n", num)
+		buf.Write(body)
+		buf.WriteString("\nendobj\n")
+		return off
+	}
+	stmDict := fmt.Sprintf("<< /Type /ObjStm /N %d /First %d /Length %d /Filter /FlateDecode /DecodeParms %d 0 R >>", len(objs), first, len(compressed), paramsNum)
+	stmBody := append([]byte(stmDict+"\nstream\n"), compressed...)
+	stmBody = append(stmBody, []byte("\nendstream")...)
+	objStmOff := writeObj(objStmNum, stmBody)
+	paramsOff := writeObj(paramsNum, []byte(fmt.Sprintf("<< /Predictor 12 /Columns %d >>", columns)))
+
+	xrefOff := buf.Len()
+	total := paramsNum + 1
+	const rowLen = 7
+	rows := make([]byte, 0, total*rowLen)
+	appendRow := func(typ byte, f2, f3 uint32) {
+		rows = append(rows, typ,
+			byte(f2>>24), byte(f2>>16), byte(f2>>8), byte(f2),
+			byte(f3>>8), byte(f3))
+	}
+	appendRow(0, 0, 65535)
+	for i := range objs {
+		appendRow(2, uint32(objStmNum), uint32(i))
+	}
+	appendRow(1, uint32(objStmOff), 0)
+	appendRow(1, uint32(xrefOff), 0)
+	appendRow(1, uint32(paramsOff), 0)
+	dict := fmt.Sprintf("<< /Type /XRef /Size %d /W [1 4 2] /Root 1 0 R /Length %d >>", total, len(rows))
+	xrefBody := append([]byte(dict+"\nstream\n"), rows...)
+	xrefBody = append(xrefBody, []byte("\nendstream")...)
+	if off := writeObj(xrefNum, xrefBody); off != xrefOff {
+		t.Fatalf("xref stream offset = %d, want %d", off, xrefOff)
+	}
+	fmt.Fprintf(&buf, "startxref\n%d\n", xrefOff)
+	buf.WriteString("%%EOF\n")
+	return buf.Bytes()
+}
+
 func TestCountPagesClassicXref(t *testing.T) {
 	for _, pages := range []int{1, 2, 13} {
 		for _, compress := range []bool{false, true} {
@@ -263,6 +462,40 @@ func TestCountPagesUnreadable(t *testing.T) {
 				t.Errorf("CountPages() = (%d, %v), want ErrUnreadable", got, err)
 			}
 		})
+	}
+}
+
+func TestCountPagesHybridXrefStream(t *testing.T) {
+	for _, pages := range []int{1, 2, 13} {
+		t.Run(fmt.Sprintf("pages=%d", pages), func(t *testing.T) {
+			pdf := buildHybridXrefPDF(t, pages)
+			got, err := CountPages(pdf)
+			if err != nil {
+				t.Fatalf("CountPages() error = %v", err)
+			}
+			if got != pages {
+				t.Errorf("CountPages() = %d, want %d", got, pages)
+			}
+		})
+	}
+}
+
+func TestCountPagesHostileObjectStreamCount(t *testing.T) {
+	pdf := buildHostileObjStmPDF(t)
+	got, err := CountPages(pdf)
+	if !errors.Is(err, ErrUnreadable) {
+		t.Errorf("CountPages() = (%d, %v), want ErrUnreadable", got, err)
+	}
+}
+
+func TestCountPagesIndirectDecodeParms(t *testing.T) {
+	pdf := buildIndirectDecodeParmsPDF(t)
+	got, err := CountPages(pdf)
+	if err != nil {
+		t.Fatalf("CountPages() error = %v", err)
+	}
+	if got != 1 {
+		t.Errorf("CountPages() = %d, want 1", got)
 	}
 }
 

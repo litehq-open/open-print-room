@@ -117,6 +117,22 @@ func (c *connectedSystem) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// parseISODate accepts only YYYY-MM-DD, as the guide requires.
+func parseISODate(s string) (time.Time, error) {
+	if len(s) != 10 || s[4] != '-' || s[7] != '-' {
+		return time.Time{}, errors.New("not an ISO date")
+	}
+	for i := 0; i < len(s); i++ {
+		if i == 4 || i == 7 {
+			continue
+		}
+		if s[i] < '0' || s[i] > '9' {
+			return time.Time{}, errors.New("not an ISO date")
+		}
+	}
+	return time.Parse("2006-01-02", s)
+}
+
 func (c *connectedSystem) handlePageCounts(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	fromStr := q.Get("from")
@@ -125,12 +141,12 @@ func (c *connectedSystem) handlePageCounts(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, protocol.CodeBadRequest, "Both from and to dates are required.")
 		return
 	}
-	from, err := time.Parse("2006-01-02", fromStr)
+	from, err := parseISODate(fromStr)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, protocol.CodeBadRequest, "The from date is not a valid date.")
 		return
 	}
-	to, err := time.Parse("2006-01-02", toStr)
+	to, err := parseISODate(toStr)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, protocol.CodeBadRequest, "The to date is not a valid date.")
 		return

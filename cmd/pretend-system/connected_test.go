@@ -194,6 +194,9 @@ func TestConnectedPageCounts(t *testing.T) {
 		"/connected/v1/page-counts?to=2027-01-31",
 		"/connected/v1/page-counts?from=2027-13-01&to=2027-01-31",
 		"/connected/v1/page-counts?from=2027-01-01&to=not-a-date",
+		"/connected/v1/page-counts?from=2027-1-1&to=2027-01-31",
+		"/connected/v1/page-counts?from=2027-01-01&to=2027-1-31",
+		"/connected/v1/page-counts?from=2027/01/01&to=2027-01-31",
 		"/connected/v1/page-counts?from=2027-02-01&to=2027-01-01",
 	}
 	for _, path := range bad {

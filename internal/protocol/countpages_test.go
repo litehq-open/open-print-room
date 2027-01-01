@@ -274,7 +274,7 @@ func buildHybridXrefPDF(t *testing.T, pages int) []byte {
 	classicOff := buf.Len()
 	fmt.Fprintf(&buf, "xref\n0 %d\n", total)
 	buf.WriteString("0000000000 65535 f \n")
-	for i := range objs {
+	for range objs {
 		buf.WriteString("0000000000 65535 f \n") // compressed object marked free in classic table
 	}
 	fmt.Fprintf(&buf, "%010d 00000 n \n", objStmOff)

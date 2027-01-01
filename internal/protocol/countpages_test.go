@@ -910,17 +910,60 @@ func buildHostileStartxrefPDF() []byte {
 	return buf
 }
 
+// buildLongCommentPDF builds a one-page classic PDF with a comment longer than
+// 4096 bytes inside the page tree dictionary, before the /Kids entry.
+func buildLongCommentPDF(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.4\n")
+	offsets := make(map[int]int)
+	writeObj := func(num int, body string) {
+		offsets[num] = buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj\n%s\nendobj\n", num, body)
+	}
+	comment := "%" + strings.Repeat("a", 8192) + "\n"
+	writeObj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+	writeObj(2, "<< /Type /Pages "+comment+"/Kids [3 0 R] /Count 1 >>")
+	writeObj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>")
+	xrefOff := buf.Len()
+	fmt.Fprintf(&buf, "xref\n0 4\n")
+	buf.WriteString("0000000000 65535 f \n")
+	for num := 1; num <= 3; num++ {
+		fmt.Fprintf(&buf, "%010d 00000 n \n", offsets[num])
+	}
+	fmt.Fprintf(&buf, "trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", xrefOff)
+	return buf.Bytes()
+}
+
+func TestCountPagesLongComment(t *testing.T) {
+	pdf := buildLongCommentPDF(t)
+	got, err := CountPages(pdf)
+	if err != nil {
+		t.Fatalf("CountPages() error = %v", err)
+	}
+	if got != 1 {
+		t.Errorf("CountPages() = %d, want 1", got)
+	}
+}
+
 func TestCountPagesHostileStartxrefScan(t *testing.T) {
 	pdf := buildHostileStartxrefPDF()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
 	start := time.Now()
 	got, err := CountPages(pdf)
 	elapsed := time.Since(start)
+	runtime.ReadMemStats(&after)
 	if !errors.Is(err, ErrUnreadable) {
 		t.Errorf("CountPages() = (%d, %v), want ErrUnreadable", got, err)
 	}
 	const maxElapsed = 2 * time.Second
 	if elapsed > maxElapsed {
 		t.Errorf("CountPages() took %v, want under %v", elapsed, maxElapsed)
+	}
+	const maxAlloc = 32 << 20
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > maxAlloc {
+		t.Errorf("CountPages() allocated %d bytes for the hostile PDF, want at most %d", allocated, maxAlloc)
 	}
 }
 
@@ -929,10 +972,10 @@ func TestParseNumberDoesNotCopyLongToken(t *testing.T) {
 	data := bytes.Repeat([]byte("9"), tokenLen)
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	if _, _, ok := parseSignedInt(data, 0); ok {
+	if _, _, ok := parseSignedInt(nil, data, 0); ok {
 		t.Error("parseSignedInt() accepted an oversized number")
 	}
-	if _, _, err := parseNumberOrRef(data, 0); err == nil {
+	if _, _, err := parseNumberOrRef(nil, data, 0); err == nil {
 		t.Error("parseNumberOrRef() accepted an oversized number")
 	}
 	runtime.ReadMemStats(&after)

@@ -187,13 +187,16 @@ func isPDFDelimiter(b byte) bool {
 	return false
 }
 
-// maxPDFCommentBytes bounds how far skipWS scans for the end of a comment.
-// A hostile file can put '%' near many positions; scanning to the end of the
-// data from each one is quadratic. A comment longer than this is treated as
-// running to the end of the data without scanning it.
-const maxPDFCommentBytes = 4096
+// maxPDFCommentChunk bounds each step of a comment scan. A comment runs to the
+// next CR or LF, or to the end of the data (ISO 32000-1 7.2.3); scanning in
+// chunks keeps a long comment linear and lets the call deadline be checked.
+const maxPDFCommentChunk = 64 << 10
 
-func skipWS(data []byte, pos int) int {
+// skipWS skips PDF whitespace and comments. p may be nil when no deadline
+// applies. A comment longer than maxPDFCommentChunk is scanned to its real end
+// of line in bounded chunks; only a comment that reaches the end of the data
+// with no CR or LF consumes the rest of the input.
+func skipWS(data []byte, pos int, p *pdfParser) int {
 	for pos < len(data) {
 		b := data[pos]
 		if isPDFWhitespace(b) {
@@ -201,18 +204,29 @@ func skipWS(data []byte, pos int) int {
 			continue
 		}
 		if b == '%' {
-			limit := pos + maxPDFCommentBytes
-			if limit > len(data) {
-				limit = len(data)
+			for {
+				limit := pos + maxPDFCommentChunk
+				if limit > len(data) {
+					limit = len(data)
+				}
+				rel := bytes.IndexByte(data[pos:limit], '\n')
+				if cr := bytes.IndexByte(data[pos:limit], '\r'); cr >= 0 && (rel < 0 || cr < rel) {
+					rel = cr
+				}
+				if rel >= 0 {
+					pos += rel
+					break
+				}
+				pos = limit
+				if pos >= len(data) {
+					return len(data)
+				}
+				if p != nil {
+					if err := p.checkDeadline(); err != nil {
+						return len(data)
+					}
+				}
 			}
-			rel := bytes.IndexByte(data[pos:limit], '\n')
-			if cr := bytes.IndexByte(data[pos:limit], '\r'); cr >= 0 && (rel < 0 || cr < rel) {
-				rel = cr
-			}
-			if rel < 0 {
-				return len(data)
-			}
-			pos += rel
 			continue
 		}
 		break
@@ -236,8 +250,8 @@ func hexVal(b byte) int {
 // position just after it. The token must be followed by whitespace, a
 // delimiter or the end of the data. Digits are parsed in place, without
 // copying the token, so a long number cannot allocate.
-func parseSignedInt(data []byte, pos int) (int64, int, bool) {
-	pos = skipWS(data, pos)
+func parseSignedInt(p *pdfParser, data []byte, pos int) (int64, int, bool) {
+	pos = skipWS(data, pos, p)
 	start := pos
 	neg := false
 	if pos < len(data) && (data[pos] == '+' || data[pos] == '-') {
@@ -432,7 +446,7 @@ func (p *pdfParser) parsePDFValue(data []byte, pos int, depth int) (pdfValue, in
 	if err := p.charge(16); err != nil {
 		return nil, pos, err
 	}
-	pos = skipWS(data, pos)
+	pos = skipWS(data, pos, p)
 	if pos >= len(data) {
 		return nil, pos, ErrUnreadable
 	}
@@ -462,7 +476,7 @@ func (p *pdfParser) parsePDFValue(data []byte, pos int, depth int) (pdfValue, in
 	case c == '[':
 		return p.parseArray(data, pos+1, depth+1)
 	case c == '+', c == '-', c == '.', (c >= '0' && c <= '9'):
-		return parseNumberOrRef(data, pos)
+		return parseNumberOrRef(p, data, pos)
 	default:
 		start := pos
 		for pos < len(data) && !isPDFWhitespace(data[pos]) && !isPDFDelimiter(data[pos]) {
@@ -493,7 +507,7 @@ func (p *pdfParser) parseDict(data []byte, pos int, depth int) (pdfValue, int, e
 		if err := p.tick(); err != nil {
 			return nil, pos, err
 		}
-		pos = skipWS(data, pos)
+		pos = skipWS(data, pos, p)
 		if pos >= len(data) {
 			return nil, pos, ErrUnreadable
 		}
@@ -529,7 +543,7 @@ func (p *pdfParser) parseArray(data []byte, pos int, depth int) (pdfValue, int, 
 		if err := p.tick(); err != nil {
 			return nil, pos, err
 		}
-		pos = skipWS(data, pos)
+		pos = skipWS(data, pos, p)
 		if pos >= len(data) {
 			return nil, pos, ErrUnreadable
 		}
@@ -551,7 +565,7 @@ func (p *pdfParser) parseArray(data []byte, pos int, depth int) (pdfValue, int, 
 // parseNumberOrRef parses a number or "num gen R" reference. Integers are
 // parsed in place, without copying the token; a fractional token longer than
 // maxPDFNumberBytes is refused rather than copied.
-func parseNumberOrRef(data []byte, pos int) (pdfValue, int, error) {
+func parseNumberOrRef(p *pdfParser, data []byte, pos int) (pdfValue, int, error) {
 	start := pos
 	isInt := true
 	neg := false
@@ -606,10 +620,10 @@ func parseNumberOrRef(data []byte, pos int) (pdfValue, int, error) {
 			}
 			in = int64(n)
 		}
-		p2 := skipWS(data, pos)
-		gen, n2, ok := parseSignedInt(data, p2)
+		p2 := skipWS(data, pos, p)
+		gen, n2, ok := parseSignedInt(p, data, p2)
 		if ok && gen >= 0 {
-			p3 := skipWS(data, n2)
+			p3 := skipWS(data, n2, p)
 			if p3 < len(data) && data[p3] == 'R' &&
 				(p3+1 >= len(data) || isPDFWhitespace(data[p3+1]) || isPDFDelimiter(data[p3+1])) {
 				if in >= 0 && in <= maxPDFObjects {
@@ -667,13 +681,18 @@ func pdfInt64(v pdfValue) (int64, bool) {
 	return int64(f), true
 }
 
+// maxStartxrefCandidates bounds how many "startxref" markers are tried before
+// giving up. A hostile file can repeat the marker so that each candidate runs
+// a long comment scan; a cap keeps the whole search linear.
+const maxStartxrefCandidates = 64
+
 // findStartXref scans backwards for the last "startxref" that is followed by
 // an in-range offset. It checks the call deadline on every iteration so a
 // hostile file full of "startxref" markers cannot run past the time limit.
 func (p *pdfParser) findStartXref() (int64, error) {
 	data := p.data
 	searchEnd := len(data)
-	for {
+	for checked := 0; checked < maxStartxrefCandidates; checked++ {
 		if err := p.checkDeadline(); err != nil {
 			return 0, err
 		}
@@ -682,12 +701,13 @@ func (p *pdfParser) findStartXref() (int64, error) {
 			return 0, ErrUnreadable
 		}
 		pos := idx + len("startxref")
-		off, _, ok := parseSignedInt(data, pos)
+		off, _, ok := parseSignedInt(p, data, pos)
 		if ok && off >= 0 && off < int64(len(data)) {
 			return off, nil
 		}
 		searchEnd = idx
 	}
+	return 0, ErrUnreadable
 }
 
 func (p *pdfParser) addXrefEntry(num int, e xrefEntry) error {
@@ -717,7 +737,7 @@ func (p *pdfParser) loadXref(start int64) error {
 			return ErrUnreadable
 		}
 		p.xrefSeen[offset] = true
-		pos := skipWS(p.data, int(offset))
+		pos := skipWS(p.data, int(offset), p)
 		if pos+4 <= len(p.data) && bytes.Equal(p.data[pos:pos+4], []byte("xref")) &&
 			(pos+4 == len(p.data) || isPDFWhitespace(p.data[pos+4]) || isPDFDelimiter(p.data[pos+4])) {
 			entries, trailer, err := p.parseClassicXref(pos)
@@ -842,7 +862,7 @@ func (p *pdfParser) parseClassicXref(pos int) (map[int]xrefEntry, pdfDict, error
 		if err := p.tick(); err != nil {
 			return nil, nil, err
 		}
-		pos = skipWS(p.data, pos)
+		pos = skipWS(p.data, pos, p)
 		if pos >= len(p.data) {
 			return nil, nil, ErrUnreadable
 		}
@@ -861,11 +881,11 @@ func (p *pdfParser) parseClassicXref(pos int) (map[int]xrefEntry, pdfDict, error
 			}
 			return entries, d, nil
 		}
-		start, next, ok := parseSignedInt(p.data, pos)
+		start, next, ok := parseSignedInt(p, p.data, pos)
 		if !ok || start < 0 || start > maxPDFObjects {
 			return nil, nil, ErrUnreadable
 		}
-		count, next2, ok := parseSignedInt(p.data, next)
+		count, next2, ok := parseSignedInt(p, p.data, next)
 		if !ok || count < 0 || count > maxPDFObjects {
 			return nil, nil, ErrUnreadable
 		}
@@ -881,15 +901,15 @@ func (p *pdfParser) parseClassicXref(pos int) (map[int]xrefEntry, pdfDict, error
 			if err := p.tick(); err != nil {
 				return nil, nil, err
 			}
-			off, n1, ok := parseSignedInt(p.data, pos)
+			off, n1, ok := parseSignedInt(p, p.data, pos)
 			if !ok || off < 0 {
 				return nil, nil, ErrUnreadable
 			}
-			gen, n2, ok := parseSignedInt(p.data, n1)
+			gen, n2, ok := parseSignedInt(p, p.data, n1)
 			if !ok || gen < 0 || gen > 65535 {
 				return nil, nil, ErrUnreadable
 			}
-			pos = skipWS(p.data, n2)
+			pos = skipWS(p.data, n2, p)
 			if pos >= len(p.data) {
 				return nil, nil, ErrUnreadable
 			}
@@ -1320,16 +1340,16 @@ func (p *pdfParser) parseObjectAt(offset int64) (pdfValue, error) {
 	if offset < 0 || offset >= int64(len(p.data)) {
 		return nil, ErrUnreadable
 	}
-	pos := skipWS(p.data, int(offset))
-	num, npos, ok := parseSignedInt(p.data, pos)
+	pos := skipWS(p.data, int(offset), p)
+	num, npos, ok := parseSignedInt(p, p.data, pos)
 	if !ok || num < 0 || num > maxPDFObjects {
 		return nil, ErrUnreadable
 	}
-	gen, npos2, ok := parseSignedInt(p.data, npos)
+	gen, npos2, ok := parseSignedInt(p, p.data, npos)
 	if !ok || gen < 0 || gen > 65535 {
 		return nil, ErrUnreadable
 	}
-	pos = skipWS(p.data, npos2)
+	pos = skipWS(p.data, npos2, p)
 	if pos+3 > len(p.data) || !bytes.Equal(p.data[pos:pos+3], []byte("obj")) {
 		return nil, ErrUnreadable
 	}
@@ -1341,7 +1361,7 @@ func (p *pdfParser) parseObjectAt(offset int64) (pdfValue, error) {
 	if err != nil {
 		return nil, err
 	}
-	pos = skipWS(p.data, pos)
+	pos = skipWS(p.data, pos, p)
 	if d, ok := val.(pdfDict); ok && pos+6 <= len(p.data) && bytes.Equal(p.data[pos:pos+6], []byte("stream")) {
 		if pos+6 == len(p.data) || isPDFWhitespace(p.data[pos+6]) {
 			sdata, err := p.readStream(d, pos+6)
@@ -1519,11 +1539,11 @@ func (p *pdfParser) loadObjStm(stmNum int) ([]byte, error) {
 		if err := p.tick(); err != nil {
 			return nil, err
 		}
-		objNum, npos, ok := parseSignedInt(data, pos)
+		objNum, npos, ok := parseSignedInt(p, data, pos)
 		if !ok || objNum < 0 || objNum > maxPDFObjects {
 			return nil, ErrUnreadable
 		}
-		off, npos2, ok := parseSignedInt(data, npos)
+		off, npos2, ok := parseSignedInt(p, data, npos)
 		if !ok || off < 0 || off > int64(len(data)) {
 			return nil, ErrUnreadable
 		}

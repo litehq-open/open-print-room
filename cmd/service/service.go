@@ -75,6 +75,10 @@ type Service struct {
 	publicURL  string
 	maxPDFSize int64
 
+	// timeZoneName and location are the building time zone, protected by mu.
+	timeZoneName string
+	location     *time.Location
+
 	printersByID  map[string]protocol.Printer
 	printers      []protocol.Printer
 	peopleSet     map[string]bool
@@ -235,6 +239,21 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	storedSettings, err := loadSettings(cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
+	zoneName := cfg.BuildingTimeZone
+	if storedSettings.BuildingTimeZone != "" {
+		zoneName = storedSettings.BuildingTimeZone
+	}
+	if strings.TrimSpace(zoneName) == "" {
+		zoneName = defaultBuildingTimeZone
+	}
+	location, zoneName, err := validateTimeZoneName(zoneName)
+	if err != nil {
+		return nil, errors.New("building_time_zone is not a known time zone")
+	}
 
 	s := &Service{
 		cfg:                 cfg,
@@ -248,6 +267,8 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 		stuckAfter:          stuckAfter,
 		publicURL:           publicURL,
 		maxPDFSize:          maxPDFSize,
+		timeZoneName:        zoneName,
+		location:            location,
 		printersByID:        printersByID,
 		printers:            printers,
 		peopleSet:           peopleSet,
@@ -413,6 +434,9 @@ func (s *Service) sweepLocked(now time.Time) {
 	}
 	if s.trimUploadsLocked(now, maxUploadRecords) {
 		if err := s.saveUploadsLocked(); err != nil {
+			// The jobs themselves are stored separately, so only the
+			// one-time upload numbers (the dedupe records) are lost; a
+			// replay of a form could make a second job.
 			s.logger.Printf("upload records could not be saved")
 		}
 	}

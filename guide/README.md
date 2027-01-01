@@ -30,7 +30,7 @@ Samples use Harbour House:
 | Sample | Meaning |
 |---|---|
 | `member-001` | a person number, never a name or email |
-| `harbour-front` | a printer id: A4 and A3, colour, duplex, takes PDF directly |
+| `harbour-front` | a printer id: A4 and A3, color, duplex, takes PDF directly |
 | `harbour-copy` | a printer id: A4, mono, single-sided, takes PDF directly |
 | `harbour-legacy` | a printer id that does not take PDF directly (`pdf_direct` false) |
 | `harbour-front-pc` | a print PC id |

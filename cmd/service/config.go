@@ -77,6 +77,7 @@ type Config struct {
 	Retention                  string             `json:"retention"`
 	SweepInterval              string             `json:"sweep_interval"`
 	StuckAfterMinutes          int                `json:"stuck_after_minutes"`
+	BuildingTimeZone           string             `json:"building_time_zone"`
 	PrintPCs                   []PrintPCConfig    `json:"print_pcs"`
 	People                     []string           `json:"people"`
 	Printers                   []protocol.Printer `json:"printers"`

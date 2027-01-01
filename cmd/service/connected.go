@@ -58,6 +58,42 @@ func (s *Service) handleConnected(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+type pageSplitEntry struct {
+	Color bool   `json:"color"`
+	Paper string `json:"paper"`
+	Pages int    `json:"pages"`
+	Jobs  int    `json:"jobs"`
+}
+
+type pageCountEntry struct {
+	Person string           `json:"person"`
+	Pages  int              `json:"pages"`
+	Jobs   int              `json:"jobs"`
+	Split  []pageSplitEntry `json:"split"`
+
+	splitTotals map[splitKey]*splitTotal
+}
+
+type splitKey struct {
+	color bool
+	paper string
+}
+
+type splitTotal struct {
+	pages int
+	jobs  int
+}
+
+func paperOrder(paper string) int {
+	switch paper {
+	case protocol.PaperA4:
+		return 0
+	case protocol.PaperA3:
+		return 1
+	}
+	return 2
+}
+
 func (s *Service) handlePageCounts(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	fromStr := q.Get("from")
@@ -66,12 +102,20 @@ func (s *Service) handlePageCounts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, protocol.CodeBadRequest, "Both from and to dates are required.")
 		return
 	}
-	from, err := time.Parse("2006-01-02", fromStr)
+	s.mu.Lock()
+	loc := s.location
+	s.mu.Unlock()
+	if loc == nil {
+		loc = time.UTC
+	}
+	// from and to are local calendar dates in the building's time zone, both
+	// inclusive. The end of the period is the next local midnight, exclusive.
+	from, err := time.ParseInLocation("2006-01-02", fromStr, loc)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, protocol.CodeBadRequest, "The from date is not a valid date.")
 		return
 	}
-	to, err := time.Parse("2006-01-02", toStr)
+	to, err := time.ParseInLocation("2006-01-02", toStr, loc)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, protocol.CodeBadRequest, "The to date is not a valid date.")
 		return
@@ -80,28 +124,59 @@ func (s *Service) handlePageCounts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, protocol.CodeBadRequest, "The from date must not be after the to date.")
 		return
 	}
-	counts := make(map[string]*protocol.PageCount)
+	toExclusive := to.AddDate(0, 0, 1)
+
+	counts := make(map[string]*pageCountEntry)
 	s.mu.Lock()
 	for _, j := range s.jobs {
 		if j.State != protocol.StatePrinted || j.PrintedAt == nil {
 			continue
 		}
-		utc := j.PrintedAt.UTC()
-		day := time.Date(utc.Year(), utc.Month(), utc.Day(), 0, 0, 0, 0, time.UTC)
-		if day.Before(from) || day.After(to) {
+		local := j.PrintedAt.In(loc)
+		if local.Before(from) || !local.Before(toExclusive) {
 			continue
 		}
+		pages := j.Pages * j.Options.Copies
 		c := counts[j.Person]
 		if c == nil {
-			c = &protocol.PageCount{Person: j.Person}
+			c = &pageCountEntry{Person: j.Person, splitTotals: make(map[splitKey]*splitTotal)}
 			counts[j.Person] = c
 		}
-		c.Pages += j.Pages * j.Options.Copies
+		c.Pages += pages
 		c.Jobs++
+		key := splitKey{color: j.Options.Color, paper: j.Options.Paper}
+		total := c.splitTotals[key]
+		if total == nil {
+			total = &splitTotal{}
+			c.splitTotals[key] = total
+		}
+		total.pages += pages
+		total.jobs++
 	}
 	s.mu.Unlock()
-	out := make([]protocol.PageCount, 0, len(counts))
+
+	out := make([]pageCountEntry, 0, len(counts))
 	for _, c := range counts {
+		split := make([]pageSplitEntry, 0, len(c.splitTotals))
+		for key, total := range c.splitTotals {
+			if total.pages <= 0 {
+				continue
+			}
+			split = append(split, pageSplitEntry{
+				Color: key.color,
+				Paper: key.paper,
+				Pages: total.pages,
+				Jobs:  total.jobs,
+			})
+		}
+		sort.Slice(split, func(i, j int) bool {
+			if split[i].Color != split[j].Color {
+				return split[i].Color
+			}
+			return paperOrder(split[i].Paper) < paperOrder(split[j].Paper)
+		})
+		c.Split = split
+		c.splitTotals = nil
 		out = append(out, *c)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Person < out[j].Person })

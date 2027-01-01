@@ -11,6 +11,7 @@
   "retention": "24h",
   "sweep_interval": "1m",
   "stuck_after_minutes": 30,
+  "building_time_zone": "UTC",
   "print_pcs": [
     {
       "id": "harbour-front-pc",

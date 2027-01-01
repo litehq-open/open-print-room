@@ -116,6 +116,56 @@ func TestClientDownloadFileErrorHasNoToken(t *testing.T) {
 	}
 }
 
+func TestClientJobState(t *testing.T) {
+	rt := &recordingTransport{
+		status: http.StatusOK,
+		body:   `{"job_id":"job-4f2a","state":"printed"}`,
+	}
+	client := newRecordingClient(t, rt)
+	defer client.Close()
+
+	state, err := client.JobState(context.Background(), "job-4f2a")
+	if err != nil {
+		t.Fatalf("JobState() error = %v", err)
+	}
+	if state != protocol.StatePrinted {
+		t.Errorf("state = %q, want printed", state)
+	}
+	if len(rt.reqs) != 1 {
+		t.Fatalf("requests = %d, want 1", len(rt.reqs))
+	}
+	req := rt.reqs[0]
+	if req.Method != http.MethodGet {
+		t.Errorf("method = %q, want GET", req.Method)
+	}
+	if req.URL.Path != "/print-pc/v1/jobs/job-4f2a/state" {
+		t.Errorf("path = %q, want the job state path", req.URL.Path)
+	}
+	if req.Header.Get("Authorization") != "Bearer "+clientTestToken {
+		t.Errorf("Authorization header = %q, want the bearer token", req.Header.Get("Authorization"))
+	}
+}
+
+func TestClientJobStateErrorHasNoToken(t *testing.T) {
+	rt := &recordingTransport{
+		status: http.StatusNotFound,
+		body:   `{"error":{"code":"not_found","message":"Unknown job."}}`,
+	}
+	client := newRecordingClient(t, rt)
+	defer client.Close()
+
+	_, err := client.JobState(context.Background(), "job-4f2a")
+	if err == nil {
+		t.Fatal("JobState() error = nil, want an error")
+	}
+	if !strings.Contains(err.Error(), "404") || !strings.Contains(err.Error(), "not_found") {
+		t.Errorf("error = %q, want status 404 and code not_found", err)
+	}
+	if strings.Contains(err.Error(), clientTestToken) {
+		t.Errorf("error contains the bearer token: %q", err)
+	}
+}
+
 func TestClientReport(t *testing.T) {
 	rt := &recordingTransport{
 		status: http.StatusOK,

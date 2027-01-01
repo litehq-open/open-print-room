@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -42,6 +43,12 @@ func runApp(ctx context.Context, configPath string) error {
 	events := winEventLog{}
 	enablePrintLog(ctx, events, logger)
 
+	journalPath := strings.TrimSpace(cfg.JournalPath)
+	if journalPath == "" {
+		journalPath = filepath.Join(filepath.Dir(configPath), "journal.json")
+	}
+	journal := NewJournal(journalPath)
+
 	printer := &JobPrinter{
 		Client:  client,
 		Logger:  logger,
@@ -50,7 +57,10 @@ func runApp(ctx context.Context, configPath string) error {
 		Driver:  winDriverVersion{},
 		Spooler: winSpooler{},
 		Events:  events,
+		Journal: journal,
+		Timeout: time.Duration(cfg.TimeoutMinutes) * time.Minute,
 	}
+	printer.Recover(ctx)
 
 	p := &Poller{
 		Client:      client,

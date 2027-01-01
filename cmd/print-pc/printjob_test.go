@@ -17,16 +17,26 @@ import (
 )
 
 type fakeJobService struct {
-	pdf         []byte
-	downloadErr error
-	reportErr   error
-	downloads   int
-	reports     []protocol.Report
-	reportIDs   []string
+	pdf            []byte
+	downloadErr    error
+	downloadHang   bool
+	reportErr      error
+	reportFailures int
+	stored         *protocol.Report
+	state          protocol.State
+	stateErr       error
+	stateCalls     int
+	downloads      int
+	reports        []protocol.Report
+	reportIDs      []string
 }
 
 func (f *fakeJobService) DownloadFile(ctx context.Context, jobID string, dst io.Writer) error {
 	f.downloads++
+	if f.downloadHang {
+		<-ctx.Done()
+		return ctx.Err()
+	}
 	if f.downloadErr != nil {
 		return f.downloadErr
 	}
@@ -37,7 +47,45 @@ func (f *fakeJobService) DownloadFile(ctx context.Context, jobID string, dst io.
 func (f *fakeJobService) Report(ctx context.Context, jobID string, report protocol.Report) error {
 	f.reports = append(f.reports, report)
 	f.reportIDs = append(f.reportIDs, jobID)
-	return f.reportErr
+	if f.reportErr != nil {
+		return f.reportErr
+	}
+	if f.reportFailures > 0 {
+		f.reportFailures--
+		f.storeFirst(report)
+		return errors.New("temporary report failure")
+	}
+	f.storeFirst(report)
+	return nil
+}
+
+// storeFirst records the first report only, like the service: a repeated
+// report returns the stored first result and changes nothing.
+func (f *fakeJobService) storeFirst(report protocol.Report) {
+	if f.stored != nil {
+		return
+	}
+	cp := report
+	f.stored = &cp
+	switch report.Result {
+	case protocol.ResultPrinted:
+		f.state = protocol.StatePrinted
+	case protocol.ResultFailed:
+		f.state = protocol.StateFailed
+	case protocol.ResultUnknown:
+		f.state = protocol.StateUnknown
+	}
+}
+
+func (f *fakeJobService) JobState(ctx context.Context, jobID string) (protocol.State, error) {
+	f.stateCalls++
+	if f.stateErr != nil {
+		return "", f.stateErr
+	}
+	if f.state == "" {
+		return protocol.StatePrinting, nil
+	}
+	return f.state, nil
 }
 
 type fakeDriverVersion struct {
@@ -79,6 +127,7 @@ type fakeEventLog struct {
 	enableErr   error
 	pages       *int
 	err         error
+	hang        bool
 	xmlData     []byte
 	docName     string
 	queries     int
@@ -92,6 +141,10 @@ func (f *fakeEventLog) Enable(ctx context.Context) error {
 func (f *fakeEventLog) PagesForJob(ctx context.Context, docName string) (*int, error) {
 	f.queries++
 	f.docName = docName
+	if f.hang {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -117,6 +170,7 @@ func newTestPrinter(svc *fakeJobService, dir string, drv *fakeDriverVersion, sp 
 		Driver:  drv,
 		Spooler: sp,
 		Events:  ev,
+		Journal: NewJournal(filepath.Join(dir, "journal.json")),
 	}
 }
 

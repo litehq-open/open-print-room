@@ -152,7 +152,7 @@ func TestBuildingTimeZoneDST(t *testing.T) {
 	}{
 		{"April before change at local midnight", time.Date(2027, 4, 3, 11, 30, 0, 0, time.UTC), "2027-04-04 00:30 +1300", "2027-04-04"},
 		{"April just before change", time.Date(2027, 4, 3, 13, 30, 0, 0, time.UTC), "2027-04-04 02:30 +1300", "2027-04-04"},
-		{"April just after change", time.Date(2027, 4, 3, 14, 30, 0, 0, time.UTC), "2027-04-04 03:30 +1200", "2027-04-04"},
+		{"April just after change", time.Date(2027, 4, 3, 15, 30, 0, 0, time.UTC), "2027-04-04 03:30 +1200", "2027-04-04"},
 		{"April after change at local midnight", time.Date(2027, 4, 4, 11, 30, 0, 0, time.UTC), "2027-04-04 23:30 +1200", "2027-04-04"},
 		{"September before change at local midnight", time.Date(2026, 9, 26, 11, 30, 0, 0, time.UTC), "2026-09-26 23:30 +1200", "2026-09-26"},
 		{"September just before change", time.Date(2026, 9, 26, 13, 30, 0, 0, time.UTC), "2026-09-27 01:30 +1200", "2026-09-27"},

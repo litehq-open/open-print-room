@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -67,7 +68,15 @@ func TestCheckTokenFileACL(t *testing.T) {
 	}
 
 	// Only SYSTEM and Administrators is accepted.
-	runICACLS(t, path, "/inheritance:r", "/remove:g", "*S-1-1-0", "/grant:r", "*S-1-5-18:(R)", "*S-1-5-32-544:(R)")
+	current, err := user.Current()
+	if err != nil {
+		t.Fatalf("user.Current() error = %v", err)
+	}
+	principal := "*" + current.Uid
+	if current.Uid == "" {
+		principal = current.Username
+	}
+	runICACLS(t, path, "/inheritance:r", "/remove:g", principal, "/remove:g", "*S-1-1-0", "/grant:r", "*S-1-5-18:(R)", "*S-1-5-32-544:(R)")
 	if err := CheckTokenFileACL(path); err != nil {
 		t.Errorf("CheckTokenFileACL(SYSTEM and Administrators only) = %v, want nil\n%s", err, icaclsListing(path))
 	}

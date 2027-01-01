@@ -293,7 +293,10 @@ func TestStateMachineAndPrintAgain(t *testing.T) {
 	if newJob.ID == unknownJob.JobID {
 		t.Errorf("print again reused the old job id")
 	}
-	if newJob.Pages != unknownJob.Pages || newJob.Options != unknownJob.Options || newJob.TotalPages != unknownJob.TotalPages {
+	if newJob.Pages != unknownJob.Pages || newJob.Options.Paper != unknownJob.Paper ||
+		newJob.Options.Copies != unknownJob.Copies || newJob.Options.Color != unknownJob.Color ||
+		newJob.Options.Duplex != unknownJob.Duplex ||
+		newJob.TotalPages != unknownJob.Pages*unknownJob.Copies {
 		t.Errorf("print again job = %+v, want the same file and options", newJob)
 	}
 	oldJob := env.jobsFor("member-001")

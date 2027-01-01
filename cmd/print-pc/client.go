@@ -72,8 +72,26 @@ func NewClient(cfg Config) (*Client, error) {
 		token:     cfg.Token,
 		printPCID: cfg.PrintPCID,
 		version:   programVersion,
-		http:      &http.Client{Transport: transport},
+		http: &http.Client{
+			Transport:     transport,
+			CheckRedirect: checkSameHostHTTPS,
+		},
 	}, nil
+}
+
+// checkSameHostHTTPS refuses redirects that would send the bearer token to a
+// different host or over plain HTTP.
+func checkSameHostHTTPS(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("too many redirects")
+	}
+	if !strings.EqualFold(req.URL.Scheme, "https") {
+		return errors.New("refused a redirect to a non-https address")
+	}
+	if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+		return errors.New("refused a redirect to a different host")
+	}
+	return nil
 }
 
 // Close releases idle connections.

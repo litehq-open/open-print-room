@@ -10,22 +10,44 @@ import (
 )
 
 const (
-	seFileObject             = 1
-	daclSecurityInformation  = 0x00000004
-	aclSizeInformation       = 2
-	accessAllowedAceType     = 0
-	fileReadData             = 0x00000001
-	fileReadEA               = 0x00000008
-	fileReadAttributes       = 0x00000080
-	readControl              = 0x00020000
-	genericRead              = 0x80000000
-	genericAll               = 0x10000000
-	readAccessMask           = fileReadData | fileReadEA | fileReadAttributes | readControl | genericRead | genericAll
-	allowedSIDRevision       = 1
-	ntAuthority              = 5
-	systemRID                = 18
-	builtinDomainRID         = 32
-	administratorsRID        = 544
+	seFileObject                        = 1
+	ownerSecurityInformation            = 0x00000001
+	daclSecurityInformation             = 0x00000004
+	aclSizeInformation                  = 2
+	accessAllowedAceType                = 0
+	accessDeniedAceType                 = 1
+	systemAuditAceType                  = 2
+	systemAlarmAceType                  = 3
+	accessAllowedObjectAceType          = 5
+	accessDeniedObjectAceType           = 6
+	systemAuditObjectAceType            = 7
+	systemAlarmObjectAceType            = 8
+	accessAllowedCallbackAceType        = 9
+	accessDeniedCallbackAceType         = 10
+	accessAllowedCallbackObjectAceType  = 11
+	accessDeniedCallbackObjectAceType   = 12
+	systemAuditCallbackAceType          = 13
+	systemAlarmCallbackAceType          = 14
+	systemAuditCallbackObjectAceType    = 15
+	systemAlarmCallbackObjectAceType    = 16
+	systemMandatoryLabelAceType         = 17
+	systemResourceAttributeAceType      = 18
+	systemScopedPolicyIDAceType         = 19
+	aceObjectTypePresent                = 0x00000001
+	aceInheritedObjectTypePresent       = 0x00000002
+	fileReadData                        = 0x00000001
+	fileReadEA                          = 0x00000008
+	fileReadAttributes                  = 0x00000080
+	readControl                         = 0x00020000
+	genericRead                         = 0x80000000
+	genericAll                          = 0x10000000
+	readAccessMask                      = fileReadData | fileReadEA | fileReadAttributes | readControl | genericRead | genericAll
+	allowedSIDRevision                  = 1
+	maxSIDSubAuthorities                = 15
+	ntAuthority                         = 5
+	systemRID                           = 18
+	builtinDomainRID                    = 32
+	administratorsRID                   = 544
 )
 
 var (
@@ -39,7 +61,9 @@ var (
 )
 
 // CheckTokenFileACL refuses a config file that any account other than SYSTEM
-// and Administrators can read. The config file holds the print PC token.
+// and Administrators can read, or that is owned by any other account. The
+// owner can always rewrite the DACL, so the owner is checked too. The config
+// file holds the print PC token.
 func CheckTokenFileACL(path string) error {
 	pathPtr, err := syscall.UTF16PtrFromString(path)
 	if err != nil {
@@ -50,7 +74,7 @@ func CheckTokenFileACL(path string) error {
 	r1, _, e1 := procGetNamedSecurityInfoW.Call(
 		uintptr(unsafe.Pointer(pathPtr)),
 		uintptr(seFileObject),
-		uintptr(daclSecurityInformation),
+		uintptr(ownerSecurityInformation|daclSecurityInformation),
 		uintptr(unsafe.Pointer(&owner)),
 		uintptr(unsafe.Pointer(&group)),
 		uintptr(unsafe.Pointer(&dacl)),
@@ -65,6 +89,9 @@ func CheckTokenFileACL(path string) error {
 	}
 	if sd != nil {
 		defer procLocalFree.Call(uintptr(sd))
+	}
+	if !isAllowedReadSID(sidBytes(owner)) {
+		return aclOwnerRefusal(path)
 	}
 	if dacl == nil {
 		return aclRefusal(path)
@@ -99,34 +126,95 @@ func CheckTokenFileACL(path string) error {
 			return fmt.Errorf("cannot read the config file permissions entry: %w", e1)
 		}
 		if ace == nil {
-			continue
+			return aclRefusal(path)
 		}
 		header := unsafe.Slice((*byte)(ace), 4)
-		aceType := header[0]
 		aceSize := int(header[2]) | int(header[3])<<8
-		if aceType != accessAllowedAceType {
-			continue
-		}
-		if aceSize < 12 {
-			continue
+		if aceSize < 8 {
+			return aclRefusal(path)
 		}
 		raw := unsafe.Slice((*byte)(ace), aceSize)
-		mask := uint32(raw[4]) | uint32(raw[5])<<8 | uint32(raw[6])<<16 | uint32(raw[7])<<24
-		if mask&readAccessMask == 0 {
-			continue
-		}
-		if !isAllowedReadSID(raw[8:]) {
+		if disallowed, ok := aceDisallowedRead(raw); !ok || disallowed {
 			return aclRefusal(path)
 		}
 	}
 	return nil
 }
 
+// aceDisallowedRead reports whether a raw ACE grants read access to an account
+// other than SYSTEM or Administrators. ok is false for a malformed or unknown
+// ACE, which the caller refuses conservatively.
+func aceDisallowedRead(raw []byte) (disallowed bool, ok bool) {
+	if len(raw) < 8 {
+		return true, false
+	}
+	switch raw[0] {
+	case accessAllowedAceType, accessAllowedObjectAceType, accessAllowedCallbackAceType, accessAllowedCallbackObjectAceType:
+		sidOffset := 8
+		if raw[0] == accessAllowedObjectAceType || raw[0] == accessAllowedCallbackObjectAceType {
+			if len(raw) < 12 {
+				return true, false
+			}
+			flags := uint32(raw[8]) | uint32(raw[9])<<8 | uint32(raw[10])<<16 | uint32(raw[11])<<24
+			sidOffset = 12
+			if flags&aceObjectTypePresent != 0 {
+				sidOffset += 16
+			}
+			if flags&aceInheritedObjectTypePresent != 0 {
+				sidOffset += 16
+			}
+		}
+		if len(raw) < sidOffset+8 {
+			return true, false
+		}
+		mask := uint32(raw[4]) | uint32(raw[5])<<8 | uint32(raw[6])<<16 | uint32(raw[7])<<24
+		if mask&readAccessMask == 0 {
+			return false, true
+		}
+		if !isAllowedReadSID(raw[sidOffset:]) {
+			return true, true
+		}
+		return false, true
+	case accessDeniedAceType, accessDeniedObjectAceType, accessDeniedCallbackAceType, accessDeniedCallbackObjectAceType,
+		systemAuditAceType, systemAlarmAceType, systemAuditObjectAceType, systemAlarmObjectAceType,
+		systemAuditCallbackAceType, systemAlarmCallbackAceType, systemAuditCallbackObjectAceType, systemAlarmCallbackObjectAceType,
+		systemMandatoryLabelAceType, systemResourceAttributeAceType, systemScopedPolicyIDAceType:
+		// Deny, audit, label and attribute ACEs do not grant read access.
+		return false, true
+	default:
+		// An unknown ACE type is refused rather than assumed harmless.
+		return true, false
+	}
+}
+
 func aclRefusal(path string) error {
 	return fmt.Errorf(
-		"the config file is readable by an account other than SYSTEM or Administrators; fix it with: icacls \"%s\" /inheritance:r /grant:r \"SYSTEM:(R)\" \"Administrators:(R)\"",
+		"the config file is readable by an account other than SYSTEM or Administrators; fix it with: icacls \"%s\" /reset && icacls \"%s\" /inheritance:r /grant:r \"*S-1-5-18:(R)\" \"*S-1-5-32-544:(R)\"",
+		path, path,
+	)
+}
+
+func aclOwnerRefusal(path string) error {
+	return fmt.Errorf(
+		"the config file is owned by an account other than SYSTEM (*S-1-5-18) or Administrators (*S-1-5-32-544); fix it with: icacls \"%s\" /setowner \"*S-1-5-18\"",
 		path,
 	)
+}
+
+// sidBytes returns the raw bytes of a SID, or nil when the SID is malformed.
+func sidBytes(sid unsafe.Pointer) []byte {
+	if sid == nil {
+		return nil
+	}
+	header := unsafe.Slice((*byte)(sid), 8)
+	if header[0] != allowedSIDRevision {
+		return nil
+	}
+	count := int(header[1])
+	if count < 1 || count > maxSIDSubAuthorities {
+		return nil
+	}
+	return unsafe.Slice((*byte)(sid), 8+4*count)
 }
 
 // isAllowedReadSID reports whether sid is SYSTEM (S-1-5-18) or

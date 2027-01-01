@@ -1,0 +1,424 @@
+# Open Print Room protocol
+
+Every message the service and a connected system may exchange, for the print PC, the connected system and the member. Version 1, 2027-01-02. Markdown only, no code.
+
+## 1. Conventions
+
+### 1.1 Transport and versioning
+
+- HTTPS only. Certificate checking is on; there is no plain HTTP and no way to turn checking off.
+- The service address is written `https://prints.harbour-house.example` in samples.
+- Every API path carries the version prefix `v1`: `/print-pc/v1/...` and `/connected/v1/...`. The member and admin browser paths are the fixed paths listed in sections 3, 6 and 7.
+- The print PC only makes outbound connections. It has no listening port.
+
+### 1.2 Bodies, content types, size limit
+
+| Message kind | Content type |
+|---|---|
+| API request and response | `application/json` |
+| PDF upload (`POST /jobs`) | `multipart/form-data` |
+| PDF download (`GET /print-pc/v1/jobs/{job_id}/file`) | `application/pdf` |
+| Member and admin pages | `text/html` |
+| Member and admin forms | `application/x-www-form-urlencoded` |
+
+- PDF upload limit: 50 MB. A larger upload gets `413` with code `payload_too_large`.
+- JSON is UTF-8.
+
+### 1.3 Auth
+
+- Bearer tokens: one per print PC, one per connected system. Header `Authorization: Bearer <token>`.
+- Tokens are stored hashed at rest, compared in constant time, never in URLs and never in logs.
+- A print PC token is tied to one print PC id and the printer that print PC is configured for.
+- A member session cookie (`opr_member`) and an admin session cookie (`opr_admin`) are separate. Both are `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`. One is never accepted in place of the other.
+- A member session is set only after a valid pass or personal link, and is tied to the person number and the allowed printers.
+- An admin session is set only after admin sign-in, and every admin form carries a CSRF token.
+
+### 1.4 Errors
+
+API errors use this JSON shape:
+
+```json
+{"error":{"code":"bad_request","message":"The request could not be understood."}}
+```
+
+Messages are plain words. Browser pages show the message as plain text. Nothing in an error contains a stack trace, file name, file content, token, pass, password or session cookie.
+
+| Code | HTTP | When |
+|---|---|---|
+| `bad_request` | 400 | Missing or invalid field, bad JSON, bad date |
+| `unauthorized` | 401 | Missing or wrong bearer token, or no member or admin session |
+| `forbidden` | 403 | Token for another print PC, `print_pc` mismatch, bad or missing CSRF, bad pass or link |
+| `not_found` | 404 | Unknown job, or a job not offered to this print PC, or unknown person or link |
+| `method_not_allowed` | 405 | Wrong method for a known path |
+| `conflict` | 409 | The job is not in a state that allows this message |
+| `gone` | 410 | The file has expired and been deleted |
+| `payload_too_large` | 413 | PDF over 50 MB |
+| `unprocessable` | 422 | Locked or unreadable PDF, printer with `pdf_direct` false, bad job options |
+| `internal_error` | 500 | Unexpected failure |
+
+A wrong, expired, used, withdrawn or unknown pass or link gets `403`, a plain message and no cookie. The message does not say which check failed.
+
+### 1.5 Privacy and logging
+
+- Nothing logs a file name, file contents, a bearer token, a pass, a personal link token, a password or a session cookie.
+- A job has an opaque random job id. The service does not show or log the uploaded file name.
+- The PDF is deleted once the job is `printed`, has `failed` for good, or is `expired`. On `unknown` the file is kept until the member acts or it expires.
+
+### 1.6 Sample values
+
+Samples use Harbour House: person `member-001`; printers `harbour-front` (A4 and A3, colour, duplex, `pdf_direct` true), `harbour-copy` (A4, mono, single-sided, `pdf_direct` true) and `harbour-legacy` (`pdf_direct` false); print PC `harbour-front-pc`; job `job-4f2a`.
+
+## 2. Member pass and personal link
+
+### 2.1 Pass payload
+
+The connected system signs a short pass. The payload is JSON with these exact keys:
+
+```json
+{"v":1,"person":"member-001","printers":["harbour-front"],"exp":1798880400,"jti":"<random>"}
+```
+
+- `v`: integer, must be 1.
+- `person`: person number, for example `member-001`. Never a name or email.
+- `printers`: non-empty list of known printer ids.
+- `exp`: expiry as Unix seconds. Short, for example 5 minutes from issue.
+- `jti`: random id, unique per pass, at least 128 random bits, base64url.
+
+### 2.2 Pass string
+
+`base64url(payload)` + `.` + `base64url(HMAC-SHA256(secret, base64url(payload)))`
+
+- `base64url` is RFC 4648 URL-safe base64 without padding.
+- The signed bytes are the ASCII bytes of the first part, exactly as sent.
+- `secret` is the shared secret between the connected system and the service.
+- The pass is one string: `<payload-b64url>.<signature-b64url>`.
+- The pass travels in the POST form field `pass` to `POST /enter`. Never in a URL, never in a log, never in a referrer.
+
+### 2.3 Service checks
+
+On `POST /enter` the service checks the pass:
+
+1. Shape: exactly two base64url parts, and the payload parses as JSON with the keys above.
+2. `v` is 1.
+3. The signature matches HMAC-SHA256 over the first part with the shared secret, compared in constant time.
+4. `exp` is in the future by the service clock. Passes are short, for example 5 minutes.
+5. `jti` has never been used before. Used ids are remembered at least until `exp`.
+6. `person` exists.
+7. `printers` is a non-empty list of known printer ids.
+
+Any failure: no access, a plain message ("That pass is not valid."), no cookie, status 403. The pass is never logged.
+
+Success: set the `opr_member` session cookie for that person and allowed printers, then `303 See Other` to `/`.
+
+### 2.4 POST /enter
+
+- Who: the member's browser, opened by the connected system with the pass, or by the personal link page.
+- Auth: none; the form field `pass` is the credential.
+- Request: `application/x-www-form-urlencoded`, exactly one field `pass`. Never a query string, never a path segment.
+- Success: `303 See Other`, `Location: /`, and `Set-Cookie: opr_member=<session>; HttpOnly; Secure; SameSite=Lax; Path=/`.
+- Failure: `403`, a plain message page, no cookie. Wrong, expired, used, withdrawn and unknown all give the same plain message.
+
+### 2.5 Standalone personal link
+
+Standalone mode works without a connected system. The admin makes one personal link per person.
+
+- Token: a long random value, at least 32 random bytes, base64url. Stored hashed at rest as SHA-256 hex. Tied to the person number and the allowed printers chosen by the admin.
+- Link: `https://prints.harbour-house.example/link#<token>`. The token is in the URL fragment, which browsers do not send to the service.
+- `GET /link` serves a page that posts the token from the fragment to `POST /enter` as the form field `pass`. A paste box on the same page does the same. The token never travels in a URL request to the service and is never logged.
+- The link can be reused until the admin withdraws it. A withdrawn, wrong or unknown token gives no access, a plain message and no cookie, status 403.
+- The link gives the same session as a signed pass: the person number and the allowed printers tied to the link.
+
+### 2.6 Admin sign-in and CSRF
+
+- Admin sign-in is separate from member entry. The admin session cookie is `opr_admin`, never `opr_member`.
+- `GET /admin/login` shows a password form with a hidden field `csrf`.
+- `POST /admin/login` takes `password` and `csrf` as `application/x-www-form-urlencoded`. A wrong password or a bad CSRF token gives `403`, a plain message and no admin session.
+- Every admin form, including sign-in, logout, link creation and link withdrawal, carries a hidden field `csrf`. The token on the sign-in form is tied to the pending sign-in; after sign-in it is tied to the admin session. The service compares it in constant time. Missing or wrong: `403`, a plain message, and the action is not done.
+
+## 3. Member page messages
+
+### 3.1 GET /
+
+- Who: the member's browser.
+- Auth: `opr_member` session cookie. Without a valid session: `401`, a plain message, no member data.
+- Returns an HTML member page with:
+  - the member's own queue, only their own jobs;
+  - the member's own page total, which is pages x copies of their own `printed` jobs, never another member's;
+  - the upload form for `POST /jobs`, offering only the printers allowed in the session;
+  - for each job: job id, printer, options, pages, total pages = pages x copies, and state.
+- States shown to the member: `queued`, `printing`, `printed`, `failed`, `unknown`, `expired`. A job the service holds as `offered` is shown as `printing`.
+- For a job in `unknown` the page shows exactly: "We are not sure this printed. Please look at the printer." and a button to print again (`POST /jobs/{job_id}/again`).
+- Never shows another member's queue, total or job.
+
+### 3.2 POST /jobs
+
+- Who: the member's browser, upload form.
+- Auth: `opr_member` session cookie.
+- Content type: `multipart/form-data`.
+- Fields:
+
+| Field | Value |
+|---|---|
+| `file` | the PDF, up to 50 MB |
+| `printer` | a printer id in the session's allowed printers |
+| `copies` | integer 1 to 99 |
+| `color` | `true` or `false` |
+| `duplex` | `true` or `false` |
+| `paper` | `A4` or `A3` |
+
+- The service counts pages from the PDF at upload. A PDF that cannot be counted or is locked with a password is refused here in plain words (`422`), and no job is made.
+- A printer not in the session's allowed printers is refused (`422`). A printer with `pdf_direct` false is refused in plain words (`422`): it does not take PDF directly.
+- Bad field values: `400` plain message. PDF over 50 MB: `413` plain message.
+- Success: `201 Created`, an HTML member page showing the new job, `pages`, and total pages = pages x copies before anything is printed. The job starts in `queued`.
+- The uploaded file name is not shown and not logged. The job id is opaque and random.
+
+### 3.3 POST /jobs/{job_id}/again
+
+- Who: the member's browser, the "print again" button on an `unknown` job.
+- Auth: `opr_member` session cookie. The job must belong to the same member, otherwise `404`.
+- Only for a job in state `unknown` whose file has not expired. Otherwise `409` (wrong state) or `410` (file expired) with a plain message.
+- Creates a new job with a new job id from the same stored file and the same options, in state `queued`. The old job stays `unknown`. The old job id is never reused.
+- This is the only way a job is printed again. The print PC never prints again by itself.
+- Success: `303 See Other` to `/`. The member page shows the new job with its pages and total pages.
+
+### 3.4 GET /link
+
+- Who: the member's browser, opening a personal link.
+- Auth: none.
+- Returns an HTML page with no member data. It posts the token from the URL fragment to `POST /enter` in the field `pass`. The page also has a paste box that posts `pass` to `POST /enter`.
+- The token never reaches the service in a URL request.
+
+## 4. Print PC messages
+
+Base path `/print-pc/v1`. Every request carries `Authorization: Bearer <print PC token>`. A missing or wrong token gets `401` with code `unauthorized`, and the token is never logged. A token is tied to one print PC and the printer that print PC is configured for. The print PC only makes outbound HTTPS calls and has no listening port.
+
+### 4.1 POST /print-pc/v1/claim
+
+Long-poll for the next job for this print PC's printer.
+
+Request body:
+
+```json
+{"print_pc":"harbour-front-pc","wait_seconds":25}
+```
+
+- `print_pc` must match the print PC the token belongs to, otherwise `403` with code `forbidden`.
+- `wait_seconds`: integer 0 to 30, sample 25. The service waits up to this many seconds for a queued job for this print PC's printer.
+
+Response `200` with a job:
+
+```json
+{"job_id":"job-4f2a","printer_id":"harbour-front","pages":2,"copies":2,"color":true,"duplex":true,"paper":"A4","size":12345,"sha256":"<lowercase hex of the PDF>"}
+```
+
+Response `204 No Content` when no job is waiting within `wait_seconds`.
+
+Rules:
+
+- `pages` is PDF pages, `copies` is copies, and total pages = pages x copies. `size` is the PDF byte count. `sha256` is the lowercase hex SHA-256 of the PDF bytes.
+- A job is offered to one print PC only, for the printer that print PC is configured for.
+- On claim the job moves from `queued` to `printing`: the claim is the offer. The state shape also has `offered` for the moment the job is held by that one print PC. A job in state `printing` or `offered` is never offered again.
+- A job that has been offered is held by that print PC. After a lost connection the print PC uses `GET /print-pc/v1/jobs/{job_id}/state` to find out what happened before doing anything else.
+
+### 4.2 GET /print-pc/v1/jobs/{job_id}/file
+
+- Who: the print PC the job was offered to.
+- Auth: print PC bearer token.
+- Returns `200`, `application/pdf`, the exact PDF bytes uploaded, with `Content-Length` set. No original file name is sent in a header or logged.
+- Unknown job, or a job not offered to this print PC: `404` with code `not_found`. This does not reveal another print PC's job.
+- Job not yet offered: `409` with code `conflict`.
+- File expired or deleted: `410` with code `gone`.
+- Only the print PC the job was offered to can download the file.
+
+### 4.3 GET /print-pc/v1/jobs/{job_id}/state
+
+- Who: the print PC the job was offered to.
+- Auth: print PC bearer token.
+- Returns `200`:
+
+```json
+{"job_id":"job-4f2a","state":"queued"}
+```
+
+- Shape: `{"job_id":"...","state":"queued|offered|printing|printed|failed|unknown|expired"}`.
+- `state` is one of `queued`, `offered`, `printing`, `printed`, `failed`, `unknown`, `expired`.
+- Unknown job, or a job not offered to this print PC: `404` with code `not_found`.
+- This is the answer to "what happened" after a lost connection. The print PC asks this before sending anything again and never prints a job a second time by itself.
+
+### 4.4 POST /print-pc/v1/jobs/{job_id}/report
+
+- Who: the print PC the job was offered to.
+- Auth: print PC bearer token.
+- Request body:
+
+```json
+{"result":"printed","pages_printed":4,"event_pages":4,"detail":"Printed on harbour-front."}
+```
+
+- Shape: `{"result":"printed|failed|unknown","pages_printed":N,"event_pages":N or null,"detail":"..."}`.
+- `result`: `printed`, `failed` or `unknown`.
+- `pages_printed`: integer, PDF pages x copies counted on the print PC.
+- `event_pages`: integer, or `null` when not readable. This is the page count from Windows event 307 when readable, else `null`.
+- `detail`: plain words, short, never a file name or file content.
+
+Rules:
+
+- Idempotent per job id: the first report wins. A repeat returns `200` with the stored first result and changes nothing, even if the repeated values differ.
+- Response `200`:
+
+```json
+{"job_id":"job-4f2a","result":"printed","pages_printed":4,"event_pages":4,"mismatch":false}
+```
+
+- The service flags a mismatch when `event_pages` is not `null` and differs from `pages_printed`. The flag is stored with the job.
+- `unknown` is only when the print PC cannot tell whether the page came out. The print PC never prints again by itself.
+- `printed`: the job state becomes `printed` and the file is deleted. `failed`: the job state becomes `failed` (failed for good) and the file is deleted. `unknown`: the job state becomes `unknown` and the file is kept until the member acts or it expires.
+- A job that is `expired`, or was never offered to this print PC, cannot be reported: `404` or `409` with a plain message.
+
+### 4.5 POST /print-pc/v1/heartbeat
+
+Request body:
+
+```json
+{"print_pc":"harbour-front-pc","version":"1.0.0"}
+```
+
+- `print_pc` must match the token's print PC, otherwise `403` with code `forbidden`.
+- `version` is the print PC program version.
+- Response `200`:
+
+```json
+{"print_pc":"harbour-front-pc","ok":true}
+```
+
+- No file data and no token in logs.
+
+### 4.6 Job states and lost connections
+
+| State | Meaning | Member sees |
+|---|---|---|
+| `queued` | waiting for a print PC | queued |
+| `offered` | handed by `claim` to its one print PC; never offered again | printing |
+| `printing` | the print PC has the job and is printing | printing |
+| `printed` | the print PC reported printed | printed |
+| `failed` | the print PC reported failed for good | failed |
+| `unknown` | the print PC cannot tell whether the page came out | unknown |
+| `expired` | ran out of time; file deleted | expired |
+
+Transitions:
+
+- `queued` to `printing` on claim (offered to one print PC only), then to `printed`, `failed` or `unknown`.
+- Unclaimed jobs become `expired` when their time runs out.
+- An `unknown` job whose file is not printed again becomes `expired` when its time runs out.
+- A job in state `printing` is never offered again. A job in state `offered` is never offered again either.
+- `unknown` is only when the print PC cannot tell whether the page came out.
+- After a lost connection the print PC calls `GET /print-pc/v1/jobs/{job_id}/state` before doing anything else. It never prints the same job again by itself.
+- The member's "print again" makes a new job id from the same file, if the file has not expired. The old job stays `unknown`.
+
+## 5. Connected system messages
+
+Base path `/connected/v1`. Every request carries `Authorization: Bearer <connected-system token>`. A missing or wrong token gets `401` with code `unauthorized`, and the token is never logged. The connected system never gets a file.
+
+### 5.1 GET /connected/v1/people
+
+Returns `200`:
+
+```json
+[{"person":"member-001"}]
+```
+
+- Person numbers only, never a name or email.
+- An empty list is `[]`.
+
+### 5.2 GET /connected/v1/printers
+
+Returns `200`:
+
+```json
+[{"id":"harbour-front","name":"Front office","paper":["A4","A3"],"color":true,"duplex":true,"pdf_direct":true},{"id":"harbour-copy","name":"Copy room","paper":["A4"],"color":false,"duplex":false,"pdf_direct":true},{"id":"harbour-legacy","name":"Back office","paper":["A4"],"color":false,"duplex":false,"pdf_direct":false}]
+```
+
+- `paper` is the list of supported sizes, `A4` or `A3`.
+- `color` and `duplex` say what the printer can do.
+- `pdf_direct` false means the printer does not take PDF directly: an upload to it is refused in plain words (`422`).
+
+### 5.3 GET /connected/v1/page-counts
+
+Query: `?from=2027-01-01&to=2027-01-31`.
+
+- `from` and `to` are ISO dates `YYYY-MM-DD`, both inclusive, and `from` is not after `to`. Missing or invalid: `400` with code `bad_request` and a plain message.
+- Returns `200`:
+
+```json
+[{"person":"member-001","pages":42,"jobs":7}]
+```
+
+- `pages` = pages x copies of that person's `printed` jobs in the period. `jobs` = number of `printed` jobs in the period.
+- A job belongs to the date it reached `printed`.
+- Only printed jobs count. Queued, failed, unknown and expired jobs are not counted.
+- People with no printed jobs in the period are omitted.
+
+## 6. Admin messages
+
+The admin runs the settings page. The admin session cookie is `opr_admin`, separate from `opr_member`. Every admin form carries a hidden field `csrf` tied to the admin session and compared in constant time. A missing or wrong CSRF token gets `403`, a plain message, and the action is not done.
+
+### 6.1 GET /admin/login
+
+- Auth: none.
+- Returns an HTML sign-in form with a hidden field `csrf`.
+
+### 6.2 POST /admin/login
+
+- Auth: none; the password is the credential.
+- Form fields: `password`, `csrf`.
+- Success: `303 See Other` to `/admin`, sets the `opr_admin` session cookie (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`).
+- Failure: `403`, a plain message, no cookie.
+
+### 6.3 GET /admin
+
+- Auth: `opr_admin` session cookie. Without a valid session: `401`, a plain message, no settings data.
+- Returns the HTML settings page: people, printers, print PCs, connected system, and personal links.
+
+### 6.4 POST /admin/logout
+
+- Auth: `opr_admin` session cookie and `csrf`.
+- Clears the admin session. `303 See Other` to `/admin/login`.
+
+### 6.5 POST /admin/people/{person}/links
+
+- Auth: `opr_admin` session cookie and `csrf`.
+- Form field: `printers`, one or more known printer ids allowed for this link.
+- Creates a personal link for `person`, who must exist (otherwise `404`). Returns `201` with an HTML page showing the link once: `https://prints.harbour-house.example/link#<token>`. The service stores only the SHA-256 hex hash of the token.
+- The link can be reused until the admin withdraws it.
+
+### 6.6 POST /admin/people/{person}/links/{link_id}/withdraw
+
+- Auth: `opr_admin` session cookie and `csrf`.
+- Marks the link withdrawn. `303 See Other` to `/admin`. A withdrawn link gets no access.
+- Unknown person or link: `404` with a plain message.
+
+## 7. Summary table of every message
+
+Paths are relative to the service address. Every API path has the `v1` prefix.
+
+| Method | Path | Who sends it | Auth | What it returns |
+|---|---|---|---|---|
+| POST | `/enter` | Member's browser, from a connected system's pass or the personal link page | Form field `pass` (no cookie) | `303` to `/` with `opr_member` session cookie; or `403` plain message and no cookie |
+| GET | `/link` | Member's browser, opening a personal link | None | HTML page that posts the personal link token as `pass` to `POST /enter` |
+| GET | `/` | Member's browser | `opr_member` session cookie | The member's own queue and own page total |
+| POST | `/jobs` | Member's browser | `opr_member` session cookie | `201` member page with pages and total pages = pages x copies, job `queued`; or plain refusal |
+| POST | `/jobs/{job_id}/again` | Member's browser | `opr_member` session cookie, own job | `303` to `/` with a new job id for an `unknown` job; or plain refusal |
+| GET | `/admin/login` | Admin's browser | None | Admin sign-in form with CSRF token |
+| POST | `/admin/login` | Admin's browser | Password and CSRF token | `303` to `/admin` with `opr_admin` session cookie; or `403` plain message, no cookie |
+| GET | `/admin` | Admin's browser | `opr_admin` session cookie | Admin settings page |
+| POST | `/admin/logout` | Admin's browser | `opr_admin` session cookie and CSRF token | `303` to `/admin/login`, admin session cleared |
+| POST | `/admin/people/{person}/links` | Admin's browser | `opr_admin` session cookie and CSRF token | `201` personal link shown once |
+| POST | `/admin/people/{person}/links/{link_id}/withdraw` | Admin's browser | `opr_admin` session cookie and CSRF token | `303` to `/admin`, link withdrawn |
+| POST | `/print-pc/v1/claim` | Print PC | Bearer print PC token | `200` job offer (`job_id`, `printer_id`, `pages`, `copies`, `color`, `duplex`, `paper`, `size`, `sha256`) or `204` when none |
+| GET | `/print-pc/v1/jobs/{job_id}/file` | Print PC the job was offered to | Bearer print PC token | `200` `application/pdf` bytes |
+| GET | `/print-pc/v1/jobs/{job_id}/state` | Print PC the job was offered to | Bearer print PC token | `200` job state (`queued`, `offered`, `printing`, `printed`, `failed`, `unknown`, `expired`) |
+| POST | `/print-pc/v1/jobs/{job_id}/report` | Print PC the job was offered to | Bearer print PC token | `200` stored result (`printed`, `failed` or `unknown`, `pages_printed`, `event_pages`, `mismatch`); first report wins |
+| POST | `/print-pc/v1/heartbeat` | Print PC | Bearer print PC token | `200` `{"print_pc":"...","ok":true}` |
+| GET | `/connected/v1/people` | Connected system | Bearer connected-system token | `200` list of person numbers only |
+| GET | `/connected/v1/printers` | Connected system | Bearer connected-system token | `200` list of printers with `paper`, `color`, `duplex` and `pdf_direct` |
+| GET | `/connected/v1/page-counts` | Connected system | Bearer connected-system token | `200` list of `person`, `pages` (pages x copies of printed jobs) and `jobs` |

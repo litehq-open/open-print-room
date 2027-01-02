@@ -745,6 +745,9 @@ func TestIPPBadTokenIndistinguishable(t *testing.T) {
 // ippRequiredPrinterAttributeNames is the union of PWG 5100.14-2013 Table 6
 // (Required Printer Description Attributes), Table 8 (Required Job Template
 // Attributes) and the IPP Everywhere 1.1 job template additions.
+// ipp-features-supported is required by Table 6 but is answered as no-value:
+// the service does not claim the IPP Everywhere profile, so no feature
+// keyword is set.
 var ippRequiredPrinterAttributeNames = []string{
 	// PWG 5100.14 Table 6.
 	"charset-configured",
@@ -906,7 +909,7 @@ func TestIPPGetPrinterAttributes(t *testing.T) {
 	_, bwFrontToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-001", "harbour-front")
 	basePrinterURI := "https://prints.harbour-house.example/print/" + token
 
-	httpResp, _, resp := ippDo(t, env, token, ippGetPrinterRequest(1))
+	httpResp, body, resp := ippDo(t, env, token, ippGetPrinterRequest(1))
 	if httpResp.StatusCode != http.StatusOK {
 		t.Fatalf("Get-Printer-Attributes HTTP status = %d, want 200", httpResp.StatusCode)
 	}
@@ -946,6 +949,22 @@ func TestIPPGetPrinterAttributes(t *testing.T) {
 		if g.Get(name) == nil {
 			t.Errorf("Get-Printer-Attributes is missing required attribute %q", name)
 		}
+	}
+
+	// The service does not claim the IPP Everywhere profile, so the required
+	// ipp-features-supported attribute carries no-value and no feature keyword.
+	features := g.Get("ipp-features-supported")
+	if features == nil {
+		t.Fatal("Get-Printer-Attributes has no ipp-features-supported")
+	}
+	if features.Tag != ipp.TagNoValue {
+		t.Errorf("ipp-features-supported tag = 0x%02x, want no-value (0x%02x)", features.Tag, ipp.TagNoValue)
+	}
+	if v, ok := features.Keyword(); ok {
+		t.Errorf("ipp-features-supported = %q, want no-value", v)
+	}
+	if bytes.Contains(body, []byte("ipp-everywhere")) {
+		t.Error("Get-Printer-Attributes advertises ipp-everywhere")
 	}
 
 	if v, ok := g.Charset("charset-configured"); !ok || v != "utf-8" {

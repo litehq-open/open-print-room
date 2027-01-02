@@ -1713,7 +1713,11 @@ func selectIPPPrinterAttributes(all []ipp.Attribute, hasRequested bool, requeste
 // Printer Description Attributes) and Table 8 (Required Job Template
 // Attributes), plus the IPP Everywhere 1.1 additions (print-scaling,
 // job-hold-until, job-priority, job-sheets, number-up, pdl-override-supported
-// and printer-current-time). Required names from Table 6:
+// and printer-current-time). PWG 5100.14 Table 6 requires
+// ipp-features-supported, but this service does not claim the IPP Everywhere
+// profile (the only keyword defined by 5100.14 is ipp-everywhere), so it is
+// answered as no-value rather than with a feature it does not have. Required
+// names from Table 6:
 //
 //	charset-configured, charset-supported, color-supported,
 //	compression-supported, copies-default, copies-supported,
@@ -1797,7 +1801,9 @@ func (s *Service) ippPrinterAttributes(person string, printer protocol.Printer, 
 		ippAttrNaturalLanguage("generated-natural-language-supported", "en"),
 		ippAttrKeyword("identify-actions-default", "none"),
 		ippAttrKeyword("identify-actions-supported", "none"),
-		ippAttrKeyword("ipp-features-supported", "ipp-everywhere"),
+		// PWG 5100.14 Table 6 requires the attribute, but the service does
+		// not claim the IPP Everywhere profile, so no feature keyword is set.
+		ippAttrNoValue("ipp-features-supported"),
 		ippAttrKeyword("ipp-versions-supported", "1.1", "2.0"),
 		ippAttrName("job-account-id-default", ""),
 		ippAttrName("job-account-id-supported", ""),

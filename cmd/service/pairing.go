@@ -40,6 +40,7 @@ func (s *Service) loadPairings() error {
 func (s *Service) savePairingsLocked() error { b,e:=json.MarshalIndent(s.pairings,"","  "); if e!=nil{return e}; return atomicWriteFile(filepath.Join(s.dataDir,"pairing.json"),b) }
 func (s *Service) savePrintPCsLocked() error { b,e:=json.MarshalIndent(s.printPCs,"","  "); if e!=nil{return e}; return atomicWriteFile(filepath.Join(s.dataDir,"print_pcs.json"),b) }
 func hashPairCode(code string) string { h:=sha256.Sum256([]byte(code)); return hex.EncodeToString(h[:]) }
+func displayPairCode(code string) string { var b strings.Builder; for i:=0;i<len(code);i+=4 { if i>0 { b.WriteByte('-') }; end:=i+4; if end>len(code){end=len(code)}; b.WriteString(code[i:end]) }; return b.String() }
 func randomPairSecret() (string,error) { b:=make([]byte,16); if _,e:=rand.Read(b); e!=nil{return "",e}; return hex.EncodeToString(b),nil }
 func (s *Service) issuePairing(printer,label string) (string,time.Time,error) {
 	code,e:=randomPairSecret(); if e!=nil{return "",time.Time{},e}; s.mu.Lock(); defer s.mu.Unlock()
@@ -52,7 +53,7 @@ func (s *Service) handlePair(w http.ResponseWriter,r *http.Request) {
 	s.mu.Lock(); now:=s.now(); cut:=now.Add(-time.Minute); hits:=s.pairFailures[ip][:0]; for _,t:=range s.pairFailures[ip] {if t.After(cut){hits=append(hits,t)}}; s.pairFailures[ip]=hits; limited:=len(hits)>=10; s.mu.Unlock(); if limited {writeError(w,429,"rate_limited","Too many attempts.");return}
 	var req pairRequest; if decodeJSON(r,&req)!=nil {writeError(w,400,protocol.CodeBadRequest,"The request could not be understood.");return}
 	// Always hash and compare against every record to keep unknown, expired and used responses alike.
-	hash:=hashPairCode(req.Code); s.mu.Lock(); index:=-1; for i:=range s.pairings {if protocol.TokensEqual(hash,s.pairings[i].Hash){index=i}}
+	code:=strings.NewReplacer("-",""," ","").Replace(req.Code); hash:=hashPairCode(code); s.mu.Lock(); index:=-1; for i:=range s.pairings {if protocol.TokensEqual(hash,s.pairings[i].Hash){index=i}}
 	if index<0 || s.pairings[index].Used || !now.Before(s.pairings[index].Expires) {s.pairFailures[ip]=append(s.pairFailures[ip],now);s.mu.Unlock();writeError(w,404,protocol.CodeNotFound,"This pairing code is not valid.");return}
 	rec:=s.pairings[index]; printerID,printerName:=rec.Printer,""; if printerID!="" {printerName=s.printersByID[printerID].Name} else {if len(req.PrinterName)==0||len(req.PrinterName)>120||len(req.Queue)>120||strings.TrimSpace(req.PrinterName)!=req.PrinterName||strings.ContainsAny(req.PrinterName,"\r\n\t") {s.mu.Unlock();writeError(w,400,protocol.CodeBadRequest,"A printer name is required.");return}; raw,e:=randomPairSecret(); if e!=nil{s.mu.Unlock();writeError(w,500,protocol.CodeInternalError,"Something went wrong.");return}; printerID="printer-"+raw[:8]; printerName=req.PrinterName }
 	token,e:=randomPairSecret(); if e!=nil{s.mu.Unlock();writeError(w,500,protocol.CodeInternalError,"Something went wrong.");return}; idRaw,e:=randomPairSecret(); if e!=nil{s.mu.Unlock();writeError(w,500,protocol.CodeInternalError,"Something went wrong.");return}; pc:=PrintPCConfig{ID:"pc-"+idRaw[:8],Printer:printerID,TokenSHA256:hashPairCode(token),Paired:true,CreatedPrinter:rec.Printer=="",PrinterName:printerName,Label:rec.Label,PrinterColor:req.Color,Version:req.Version}

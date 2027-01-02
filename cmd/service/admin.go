@@ -439,7 +439,7 @@ func (s *Service) handleAdminPair(w http.ResponseWriter, r *http.Request) {
 	as, ok := s.readAdminFormSession(w, r); if !ok { return }; if r.Method != http.MethodPost { writePlain(w,405,"That method is not allowed here."); return }
 	printer, label := r.PostForm.Get("printer"), strings.TrimSpace(r.PostForm.Get("label")); if len(label)>120 { writePlain(w,400,"The label is too long."); return }; if printer!="" { if _,ok:=s.printersByID[printer]; !ok {writePlain(w,400,"Choose a known printer.");return} }
 	code, expires, err:=s.issuePairing(printer,label); if err!=nil {writePlain(w,500,"Something went wrong.");return}
-	page := `<!doctype html><html lang="en"><meta charset="utf-8"><title>Pair print computer</title><body><h1>Pair print computer</h1><p>Enter this code in print-pc within 15 minutes. It works once.</p><p><strong>`+html.EscapeString(code)+`</strong></p><p>Service: `+html.EscapeString(s.publicURL)+`</p><p>Expires: `+html.EscapeString(formatAdminTime(expires,s.location))+`</p><p>Return to the print computer and run its pairing command.</p><a href="/admin">Back to admin</a></body></html>`
+	page := `<!doctype html><html lang="en"><meta charset="utf-8"><title>Pair print computer</title><body><h1>Pair print computer</h1><p>Enter this code in print-pc within 15 minutes. It works once.</p><p><strong>`+html.EscapeString(displayPairCode(code))+`</strong></p><p>Service: `+html.EscapeString(s.publicURL)+`</p><p>Expires: `+html.EscapeString(formatAdminTime(expires,s.location))+`</p><p>Return to the print computer and run its pairing command.</p><a href="/admin">Back to admin</a></body></html>`
 	_ = as; writeHTML(w,http.StatusCreated,page)
 }
 

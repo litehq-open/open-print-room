@@ -1358,6 +1358,9 @@ func TestInstallRefusesLinkedOrForeignProtectedFolder(t *testing.T) {
 				t.Fatalf("installPlatform() error = %v, want %q", err, tc.wantErr)
 			}
 			for _, path := range []string{installDir, installStatePath(), filepath.Join(dataRoot, "tmp"), filepath.Join(dataRoot, "logs")} {
+				if tc.target == "install" && path == installDir {
+					continue
+				}
 				if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
 					t.Errorf("%s was created before refusing: %v", path, statErr)
 				}

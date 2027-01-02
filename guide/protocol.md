@@ -445,7 +445,7 @@ The admin runs the settings page. The admin session cookie is `opr_admin`, separ
 - Returns the HTML settings page: people and their companies, printers, print PCs, connected system, personal links, the building time zone, the job queue and page counts per person.
 - Each person has a company form at `POST /admin/people/{person}/company`. It requires the admin session and `csrf`; the company is plain text, may be empty, and is saved as an override in `data_dir/settings.json`. Saving the time zone alone stores no companies. An override wins over the company in the config file, including an explicit empty override saved by submitting an empty company. There is no admin control to remove an override; to follow the config file again, remove the person's entry from `companies` in `settings.json` and restart. Invalid control characters or text over 200 bytes is refused.
 - The building time zone is an admin setting: an IANA time zone name, for example `Pacific/Auckland`. The default is `UTC`. Page counts use it to decide which local date a job belongs to and which local dates `from` and `to` cover (section 5.3).
-- The **Print computers** list shows id, printer name, version, last-seen time in the building time zone and status (`never seen`, `up to date` or `behind`). Paired computers have a CSRF-protected withdraw button; next to it the page says "Waiting print jobs of this printer are cancelled." Withdrawing stops all waiting jobs of that printer, also when a second computer serves it. Config-file computers are read-only. The **Add a print computer** form makes a one-time pairing code.
+- The **Print computers** list shows id, printer name, version, last-seen time in the building time zone and status (`never seen`, `up to date` or `behind`). Paired computers have a CSRF-protected withdraw button; next to it the page says "Waiting print jobs of this printer are cancelled." Withdrawing stops all waiting jobs of that printer, also when a second computer serves it. Config-file computers are read-only. When two paired computers carry the same computer label, the earlier pairing is marked `older pairing for this label` so the admin can see which one is stale and withdraw it. The **Add a print computer** form makes a one-time pairing code.
 - The settings page has a form `POST /admin/settings/timezone` with hidden field `csrf` and field `time_zone`. Success: `303 See Other` to `/admin`. An invalid or unknown time zone name is refused in the settings with `400` and a plain message, and the setting is not changed. An unknown zone is refused, never guessed.
 - The job queue lists all jobs, newest first, with ties broken by job id so the order is always the same. Each job shows its job id, person, printer, options (`color`, `paper`, copies), `pages`, total pages = pages x copies, state (an `offered` job is shown as `printing`), created time and, when printed, printed time. Times are shown in the building time zone. The queue never shows a file name or file content.
 - The page counts section uses the same helper and response totals, split dimensions, per-day and per-week sums as `GET /connected/v1/page-counts` (section 5.3). People with no printed jobs in the period are omitted.
@@ -555,13 +555,18 @@ admin selected an existing printer, the printer fields in the request are
 ignored. `version` is validated like the heartbeat version. A successful
 response contains `print_pc_id`, `printer_id`,
 `printer_name` and the raw `token` once. The command `print-pc -pair -service
-<url> -code <code> -config <path>` stores the result in the local config. A
-new config gets `temp_dir` set to the `tmp` folder next to the config file, so
-the install folder rule accepts it. Pairing checks that the config folder can
-be written before it sends the code, so an unwritable folder never uses the
-code. Its HTTP client refuses redirects to another host or to a non-HTTPS
-address. Paired computers can be withdrawn in the admin page; config-file
-computers are listed as read-only.
+<url> -code <code> -config <path>` stores the result in the local config. When
+`-queue` is omitted it uses the queue already in the config as the default
+before sending the request. A new config gets `temp_dir` set to the `tmp`
+folder next to the config file, so the install folder rule accepts it. Pairing
+checks that the config folder can be written before it sends the code, so an
+unwritable folder never uses the code. After the config is saved, pairing
+restarts the print-pc service when it is installed; when the service is not
+installed yet it says to run `print-pc.exe -install`, and if the restart fails
+it says to restart the service by hand. Its HTTP client refuses redirects to
+another host or to a non-HTTPS address. The setup program uses the same
+exchange with the same request shape. Paired computers can be withdrawn in
+the admin page; config-file computers are listed as read-only.
 
 Heartbeats carry the program `version`. The admin page shows each computer's
 printer name, its label when set, its version and last-seen time in the

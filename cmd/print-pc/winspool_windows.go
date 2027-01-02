@@ -34,14 +34,14 @@ var (
 
 type winspoolAPI struct {
 	dll               *syscall.LazyDLL
-	openPrinterW      *syscall.Proc
-	closePrinter      *syscall.Proc
-	getPrinterDriverW *syscall.Proc
-	startDocPrinterW  *syscall.Proc
-	startPagePrinter  *syscall.Proc
-	writePrinter      *syscall.Proc
-	endPagePrinter    *syscall.Proc
-	endDocPrinter     *syscall.Proc
+	openPrinterW      *syscall.LazyProc
+	closePrinter      *syscall.LazyProc
+	getPrinterDriverW *syscall.LazyProc
+	startDocPrinterW  *syscall.LazyProc
+	startPagePrinter  *syscall.LazyProc
+	writePrinter      *syscall.LazyProc
+	endPagePrinter    *syscall.LazyProc
+	endDocPrinter     *syscall.LazyProc
 }
 
 // realGetSystemDirectory asks Windows for the system folder. It never reads

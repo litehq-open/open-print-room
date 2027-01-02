@@ -101,6 +101,7 @@ const (
 	StatusClientErrorRequestEntityTooLarge          StatusCode = 0x0408
 	StatusClientErrorDocumentFormatNotSupported     StatusCode = 0x040A
 	StatusClientErrorAttributesOrValuesNotSupported StatusCode = 0x040B
+	StatusClientErrorDocumentFormatError            StatusCode = 0x0411
 	StatusServerErrorInternalError                  StatusCode = 0x0500
 	StatusServerErrorOperationNotSupported          StatusCode = 0x0501
 	StatusServerErrorServiceUnavailable             StatusCode = 0x0502
@@ -196,31 +197,53 @@ type Response struct {
 	Status StatusCode
 }
 
+// Header is the 8-byte header of an IPP request or response. Valid reports
+// whether all eight header bytes could be read; when it is false the other
+// fields are zero.
+type Header struct {
+	Version   Version
+	Code      uint16
+	RequestID int32
+	Valid     bool
+}
+
 // ReadRequest reads an IPP request from r. The returned reader yields the
 // document data that follows the end-of-attributes tag; that data is never
 // copied into the attribute buffer. On success the caller owns the returned
 // reader and must drain it or close the underlying connection.
 func ReadRequest(r io.Reader) (*Request, io.Reader, error) {
+	req, doc, _, err := ReadRequestWithHeader(r)
+	return req, doc, err
+}
+
+// ReadRequestWithHeader is like ReadRequest but also returns the message
+// header whenever its eight bytes could be read, including when the request
+// is refused afterwards for an unsupported version, an invalid request-id or
+// a malformed attribute section. A server uses the header to answer with the
+// caller's request-id and a supported version. When the header itself is
+// truncated, Header.Valid is false and the other header fields are zero.
+func ReadRequestWithHeader(r io.Reader) (*Request, io.Reader, Header, error) {
 	br := newReader(r)
 	ver, code, requestID, err := readHeader(br)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, Header{}, err
 	}
+	hdr := Header{Version: ver, Code: code, RequestID: requestID, Valid: true}
 	if !ver.Supported() {
-		return nil, nil, ErrUnsupportedVersion
+		return nil, nil, hdr, ErrUnsupportedVersion
 	}
 	if requestID <= 0 {
-		return nil, nil, ErrInvalidRequestID
+		return nil, nil, hdr, ErrInvalidRequestID
 	}
 	groups, err := readGroups(br)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, hdr, err
 	}
 	req := &Request{
 		Message:   Message{Version: ver, RequestID: requestID, Groups: groups},
 		Operation: OperationID(code),
 	}
-	return req, br, nil
+	return req, br, hdr, nil
 }
 
 // ReadResponse reads an IPP response from r. The returned reader yields any
@@ -382,11 +405,36 @@ func (s *sectionReader) peek(n int) ([]byte, error) {
 	return b, nil
 }
 
+// discard consumes n bytes of the attribute section without storing them. It
+// charges the bytes against the section budget before reading anything, so a
+// declared length can never force an allocation or an over-budget read.
+func (s *sectionReader) discard(n int) error {
+	if n < 0 {
+		return ErrMalformed
+	}
+	if int64(n) > s.rem {
+		return ErrSectionTooLarge
+	}
+	if n == 0 {
+		return nil
+	}
+	if _, err := io.CopyN(io.Discard, s.br, int64(n)); err != nil {
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			return ErrTruncated
+		}
+		return err
+	}
+	s.rem -= int64(n)
+	return nil
+}
+
 func readGroups(br *bufio.Reader) ([]*Group, error) {
 	s := newSectionReader(br)
 	var groups []*Group
 	var cur *Group
+	skipping := false
 	var names map[string]struct{}
+	groupCount := 0
 	attrs := 0
 	for {
 		head, err := s.peek(1)
@@ -401,26 +449,48 @@ func readGroups(br *bufio.Reader) ([]*Group, error) {
 			if tag == DelimiterEndOfAttributes {
 				return groups, nil
 			}
-			switch tag {
-			case DelimiterOperation, DelimiterJob, DelimiterPrinter, DelimiterUnsupported:
-			default:
+			if tag < 0x01 || tag > 0x0F {
+				// 0x00 is reserved and is not a group delimiter.
 				return nil, ErrBadDelimiter
 			}
-			if len(groups) >= MaxGroups {
+			groupCount++
+			if groupCount > MaxGroups {
 				return nil, ErrTooManyGroups
 			}
-			cur = &Group{Tag: tag}
-			groups = append(groups, cur)
 			names = make(map[string]struct{})
+			switch tag {
+			case DelimiterOperation, DelimiterJob, DelimiterPrinter, DelimiterUnsupported:
+				cur = &Group{Tag: tag}
+				groups = append(groups, cur)
+				skipping = false
+			default:
+				// Unknown group delimiter tags 0x06 through 0x0F are skipped
+				// whole: the framing and limits are still checked, but the
+				// group is not stored and is not an error.
+				cur = nil
+				skipping = true
+			}
 			continue
 		}
-		if cur == nil {
+		if cur == nil && !skipping {
 			return nil, ErrBadDelimiter
 		}
 		if attrs >= MaxAttributes {
 			return nil, ErrTooManyAttributes
 		}
 		attrs++
+		if skipping {
+			name, err := s.skipAttribute(&attrs)
+			if err != nil {
+				return nil, err
+			}
+			// RFC 8010 section 3.6: attribute names within a group are unique.
+			if _, dup := names[name]; dup {
+				return nil, ErrMalformed
+			}
+			names[name] = struct{}{}
+			continue
+		}
 		attr, err := s.readAttribute(&attrs)
 		if err != nil {
 			return nil, err
@@ -432,6 +502,163 @@ func readGroups(br *bufio.Reader) ([]*Group, error) {
 		names[attr.Name] = struct{}{}
 		cur.Attributes = append(cur.Attributes, attr)
 	}
+}
+
+// skipAttribute reads and discards one attribute, including its additional
+// values, applying the same framing checks as readAttribute. It returns the
+// attribute name so the caller can still reject duplicates. No value bytes
+// are retained.
+func (s *sectionReader) skipAttribute(attrs *int) (string, error) {
+	tagByte, err := s.readByte()
+	if err != nil {
+		return "", err
+	}
+	tag := ValueTag(tagByte)
+	if tag == TagEndCollection {
+		return "", ErrMalformed
+	}
+	nameLen, err := s.readLength()
+	if err != nil {
+		return "", err
+	}
+	if nameLen <= 0 || nameLen > MaxNameLength {
+		return "", ErrBadNameLength
+	}
+	name, err := s.readBytes(nameLen)
+	if err != nil {
+		return "", err
+	}
+	if tag == TagBegCollection {
+		if err := s.skipCollectionBody(); err != nil {
+			return "", err
+		}
+	} else if err := s.skipValue(tag); err != nil {
+		return "", err
+	}
+	for {
+		next, err := s.peek(1)
+		if err != nil {
+			return "", err
+		}
+		if next[0] < 0x10 {
+			return string(name), nil
+		}
+		p, err := s.peek(3)
+		if err != nil {
+			return "", err
+		}
+		if binary.BigEndian.Uint16(p[1:3]) != 0 {
+			return string(name), nil
+		}
+		// Additional value of the current attribute: name-length is 0.
+		if *attrs >= MaxAttributes {
+			return "", ErrTooManyAttributes
+		}
+		*attrs++
+		addTagByte, err := s.readByte()
+		if err != nil {
+			return "", err
+		}
+		addTag := ValueTag(addTagByte)
+		if _, err := s.readLength(); err != nil {
+			return "", err
+		}
+		if addTag == TagEndCollection {
+			return "", ErrMalformed
+		}
+		if tag == TagBegCollection {
+			if addTag != TagBegCollection {
+				return "", ErrMalformed
+			}
+			if err := s.skipCollectionBody(); err != nil {
+				return "", err
+			}
+			continue
+		}
+		if addTag == TagBegCollection {
+			return "", ErrMalformed
+		}
+		if err := s.skipValue(addTag); err != nil {
+			return "", err
+		}
+	}
+}
+
+// skipValue mirrors readValue without keeping the value bytes.
+func (s *sectionReader) skipValue(tag ValueTag) error {
+	n, err := s.readLength()
+	if err != nil {
+		return err
+	}
+	if n < 0 || n > MaxValueLength {
+		return ErrBadValueLength
+	}
+	if tag.IsOutOfBand() && n != 0 {
+		return ErrBadValueLength
+	}
+	if tag == TagEndCollection {
+		return ErrMalformed
+	}
+	return s.discard(n)
+}
+
+// skipCollectionBody mirrors readCollectionBody without building the body.
+// It enforces the same value-length, name-length and nesting limits.
+func (s *sectionReader) skipCollectionBody() error {
+	n, err := s.readLength()
+	if err != nil {
+		return err
+	}
+	if n != 0 {
+		return ErrBadValueLength
+	}
+	depth := 1
+	for depth > 0 {
+		tag, err := s.readByte()
+		if err != nil {
+			return err
+		}
+		if tag < 0x10 {
+			return ErrMalformed
+		}
+		nameLen, err := s.readLength()
+		if err != nil {
+			return err
+		}
+		if nameLen < 0 || nameLen > MaxNameLength {
+			return ErrBadNameLength
+		}
+		if err := s.discard(nameLen); err != nil {
+			return err
+		}
+		valLen, err := s.readLength()
+		if err != nil {
+			return err
+		}
+		if valLen < 0 || valLen > MaxValueLength {
+			return ErrBadValueLength
+		}
+		switch ValueTag(tag) {
+		case TagEndCollection:
+			if nameLen != 0 || valLen != 0 {
+				return ErrMalformed
+			}
+			depth--
+		case TagBegCollection:
+			if valLen != 0 {
+				return ErrBadValueLength
+			}
+			if depth >= MaxCollectionDepth {
+				return ErrCollectionTooDeep
+			}
+			depth++
+		default:
+			if err := s.discard(valLen); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // readAttribute reads one attribute, including any additional values that

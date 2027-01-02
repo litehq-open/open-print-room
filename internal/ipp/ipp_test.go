@@ -224,6 +224,7 @@ func TestConstantsMatchRFC(t *testing.T) {
 		{"client-error-request-entity-too-large", StatusClientErrorRequestEntityTooLarge, 0x0408},
 		{"client-error-document-format-not-supported", StatusClientErrorDocumentFormatNotSupported, 0x040A},
 		{"client-error-attributes-or-values-not-supported", StatusClientErrorAttributesOrValuesNotSupported, 0x040B},
+		{"client-error-document-format-error", StatusClientErrorDocumentFormatError, 0x0411},
 		{"server-error-internal-error", StatusServerErrorInternalError, 0x0500},
 		{"server-error-operation-not-supported", StatusServerErrorOperationNotSupported, 0x0501},
 		{"server-error-service-unavailable", StatusServerErrorServiceUnavailable, 0x0502},
@@ -1286,11 +1287,6 @@ func TestBadFraming(t *testing.T) {
 			wantErr: ErrBadDelimiter,
 		},
 		{
-			name:    "subscription delimiter",
-			wire:    header(0x06, 0x03),
-			wantErr: ErrBadDelimiter,
-		},
-		{
 			name:    "endCollection at top level",
 			wire:    header(group, 0x37, 0x03),
 			wantErr: ErrMalformed,
@@ -1674,5 +1670,345 @@ func TestErrorsDoNotLeakValues(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "document-name") {
 		t.Errorf("error leaks input: %q", err.Error())
+	}
+}
+
+func encodedCollection(name string, body []byte) []byte {
+	b := []byte{byte(TagBegCollection)}
+	b = binary.BigEndian.AppendUint16(b, uint16(len(name)))
+	b = append(b, name...)
+	b = append(b, 0, 0)
+	b = append(b, body...)
+	return b
+}
+
+func encodedAttr(tag ValueTag, name string, values ...[]byte) []byte {
+	var b []byte
+	for i, v := range values {
+		b = append(b, byte(tag))
+		if i == 0 {
+			b = binary.BigEndian.AppendUint16(b, uint16(len(name)))
+			b = append(b, name...)
+		} else {
+			b = append(b, 0, 0)
+		}
+		b = binary.BigEndian.AppendUint16(b, uint16(len(v)))
+		b = append(b, v...)
+	}
+	return b
+}
+
+func TestReadRequestWithHeader(t *testing.T) {
+	valid := wireRequest(OpPrintJob, 77, byte(DelimiterOperation),
+		byte(TagCharset), 0x00, 0x12)
+	valid = append(valid, []byte("attributes-charset")...)
+	valid = append(valid, 0x00, 0x05)
+	valid = append(valid, []byte("utf-8")...)
+	valid = append(valid, byte(DelimiterEndOfAttributes))
+	valid = append(valid, 'd', 'o', 'c')
+
+	req, doc, hdr, err := ReadRequestWithHeader(bytes.NewReader(valid))
+	if err != nil {
+		t.Fatalf("ReadRequestWithHeader(valid) error = %v", err)
+	}
+	if !hdr.Valid || hdr.Version != (Version{1, 1}) || hdr.Code != uint16(OpPrintJob) || hdr.RequestID != 77 {
+		t.Errorf("header = %+v, want valid 1.1 code 0x0002 id 77", hdr)
+	}
+	if req == nil || req.RequestID != 77 || req.Operation != OpPrintJob {
+		t.Fatalf("request = %+v, want Print-Job id 77", req)
+	}
+	if rest, err := io.ReadAll(doc); err != nil || string(rest) != "doc" {
+		t.Errorf("document = %q, err = %v, want %q", rest, err, "doc")
+	}
+	// ReadRequest keeps its signature and behaviour.
+	req2, doc2, err := ReadRequest(bytes.NewReader(valid))
+	if err != nil || req2.RequestID != 77 {
+		t.Fatalf("ReadRequest() = %+v, %v, want request id 77", req2, err)
+	}
+	if rest, _ := io.ReadAll(doc2); string(rest) != "doc" {
+		t.Errorf("ReadRequest document = %q, want %q", rest, "doc")
+	}
+
+	unsupported := wireRequest(OpGetPrinterAttributes, 55, byte(DelimiterOperation))
+	unsupported[0], unsupported[1] = 128, 0
+	req, doc, hdr, err = ReadRequestWithHeader(bytes.NewReader(unsupported))
+	if !errors.Is(err, ErrUnsupportedVersion) {
+		t.Fatalf("unsupported version error = %v, want ErrUnsupportedVersion", err)
+	}
+	if req != nil || doc != nil {
+		t.Errorf("unsupported version returned request %v and reader %v, want nil", req, doc != nil)
+	}
+	if !hdr.Valid || hdr.Version != (Version{128, 0}) || hdr.Code != uint16(OpGetPrinterAttributes) || hdr.RequestID != 55 {
+		t.Errorf("unsupported version header = %+v, want valid 128.0 code 0x000B id 55", hdr)
+	}
+
+	zeroID := wireRequest(OpPrintJob, 0, byte(DelimiterOperation), byte(DelimiterEndOfAttributes))
+	_, _, hdr, err = ReadRequestWithHeader(bytes.NewReader(zeroID))
+	if !errors.Is(err, ErrInvalidRequestID) {
+		t.Fatalf("request-id 0 error = %v, want ErrInvalidRequestID", err)
+	}
+	if !hdr.Valid || hdr.RequestID != 0 || hdr.Version != (Version{1, 1}) {
+		t.Errorf("request-id 0 header = %+v, want valid 1.1 id 0", hdr)
+	}
+
+	for _, truncated := range [][]byte{nil, {0x01}, {0x01, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00}} {
+		_, _, hdr, err = ReadRequestWithHeader(bytes.NewReader(truncated))
+		if !errors.Is(err, ErrTruncated) {
+			t.Errorf("truncated header %x error = %v, want ErrTruncated", truncated, err)
+		}
+		if hdr.Valid || hdr.Version != (Version{}) || hdr.Code != 0 || hdr.RequestID != 0 {
+			t.Errorf("truncated header %x = %+v, want invalid zero header", truncated, hdr)
+		}
+	}
+
+	badBody := wireRequest(OpPrintJob, 9, 0x00, byte(DelimiterEndOfAttributes))
+	_, _, hdr, err = ReadRequestWithHeader(bytes.NewReader(badBody))
+	if !errors.Is(err, ErrBadDelimiter) {
+		t.Fatalf("bad body error = %v, want ErrBadDelimiter", err)
+	}
+	if !hdr.Valid || hdr.RequestID != 9 || hdr.Version != (Version{1, 1}) || hdr.Code != uint16(OpPrintJob) {
+		t.Errorf("bad body header = %+v, want valid 1.1 Print-Job id 9", hdr)
+	}
+
+	cutBody := wireRequest(OpPrintJob, 12, byte(DelimiterOperation))
+	_, _, hdr, err = ReadRequestWithHeader(bytes.NewReader(cutBody))
+	if !errors.Is(err, ErrTruncated) {
+		t.Fatalf("truncated body error = %v, want ErrTruncated", err)
+	}
+	if !hdr.Valid || hdr.RequestID != 12 {
+		t.Errorf("truncated body header = %+v, want valid id 12", hdr)
+	}
+}
+
+func unknownGroupWire(delim byte, attrs ...byte) []byte {
+	rest := []byte{byte(DelimiterOperation)}
+	rest = append(rest, encodedAttr(TagCharset, "attributes-charset", []byte("utf-8"))...)
+	rest = append(rest, delim)
+	rest = append(rest, attrs...)
+	rest = append(rest, byte(DelimiterEndOfAttributes))
+	rest = append(rest, 'd', 'o', 'c')
+	return wireRequest(OpGetPrinterAttributes, 9, rest...)
+}
+
+func TestUnknownGroupDelimitersSkipped(t *testing.T) {
+	// Every delimiter tag from 0x06 through 0x0F is an unknown group: skipped
+	// whole, not stored and not an error.
+	for d := byte(0x06); d <= 0x0F; d++ {
+		attrs := encodedAttr(TagKeyword, "subscription-id", []byte("abc"))
+		attrs = append(attrs, encodedCollection("subscription", collectionBody("x", TagInteger, be32(1)))...)
+		attrs = append(attrs, encodedAttr(TagNoValue, "notify", []byte{})...)
+		wire := unknownGroupWire(d, attrs...)
+		req, doc, err := ReadRequest(bytes.NewReader(wire))
+		if err != nil {
+			t.Fatalf("delimiter 0x%02X: ReadRequest() error = %v, want nil", d, err)
+		}
+		if len(req.Groups) != 1 || req.Groups[0].Tag != DelimiterOperation {
+			t.Errorf("delimiter 0x%02X: groups = %d, want only the operation group", d, len(req.Groups))
+		}
+		if v, ok := req.Group(DelimiterOperation).StringValue("attributes-charset"); !ok || v != "utf-8" {
+			t.Errorf("delimiter 0x%02X: attributes-charset = (%q, %v), want (utf-8, true)", d, v, ok)
+		}
+		if rest, err := io.ReadAll(doc); err != nil || string(rest) != "doc" {
+			t.Errorf("delimiter 0x%02X: document = %q, err = %v, want %q", d, rest, err, "doc")
+		}
+	}
+
+	// An unknown group before any known group is also accepted, and known
+	// groups after it are still parsed.
+	wire := wireRequest(OpGetPrinterAttributes, 9,
+		byte(0x06),
+	)
+	wire = append(wire, encodedAttr(TagKeyword, "subscription-id", []byte("abc"))...)
+	wire = append(wire, byte(DelimiterOperation))
+	wire = append(wire, encodedAttr(TagCharset, "attributes-charset", []byte("utf-8"))...)
+	wire = append(wire, byte(DelimiterJob))
+	wire = append(wire, encodedAttr(TagInteger, "copies", be32(2))...)
+	wire = append(wire, byte(DelimiterEndOfAttributes))
+	req, _, err := ReadRequest(bytes.NewReader(wire))
+	if err != nil {
+		t.Fatalf("unknown group first: ReadRequest() error = %v", err)
+	}
+	if len(req.Groups) != 2 || req.Groups[0].Tag != DelimiterOperation || req.Groups[1].Tag != DelimiterJob {
+		t.Fatalf("unknown group first: groups = %d, want operation and job", len(req.Groups))
+	}
+	if v, ok := req.Group(DelimiterJob).Int("copies"); !ok || v != 2 {
+		t.Errorf("unknown group first: copies = (%d, %v), want (2, true)", v, ok)
+	}
+
+	// Additional values and nested collections inside an unknown group are
+	// validated and skipped.
+	deep := nestedCollections(MaxCollectionDepth - 1)
+	attrs := encodedAttr(TagKeyword, "multi", []byte("a"), []byte("b"))
+	attrs = append(attrs, byte(TagBegCollection), 0x00, 0x01, 'c', 0x00, 0x00)
+	attrs = append(attrs, deep...)
+	attrs = append(attrs, byte(TagBegCollection), 0x00, 0x00, 0x00, 0x00)
+	attrs = append(attrs, collectionBody("leaf", TagKeyword, []byte("y"))...)
+	wire = unknownGroupWire(0x07, attrs...)
+	if _, _, err := ReadRequest(bytes.NewReader(wire)); err != nil {
+		t.Errorf("unknown group with deep collection: ReadRequest() error = %v, want nil", err)
+	}
+}
+
+func TestUnknownGroupFramingStillChecked(t *testing.T) {
+	group := byte(0x06)
+	cases := []struct {
+		name    string
+		attrs   []byte
+		wantErr error
+	}{
+		{
+			name:    "endCollection at top level",
+			attrs:   []byte{byte(TagEndCollection), 0x03},
+			wantErr: ErrMalformed,
+		},
+		{
+			name:    "zero name length",
+			attrs:   []byte{byte(TagTextWithoutLanguage), 0x00, 0x00, 0x00, 0x00},
+			wantErr: ErrBadNameLength,
+		},
+		{
+			name:    "name too long",
+			attrs:   []byte{byte(TagTextWithoutLanguage), 0x01, 0x00},
+			wantErr: ErrBadNameLength,
+		},
+		{
+			name:    "value past end",
+			attrs:   []byte{byte(TagTextWithoutLanguage), 0x00, 0x01, 'a', 0x00, 0x05, 'x', 'y'},
+			wantErr: ErrTruncated,
+		},
+		{
+			name:    "negative value length",
+			attrs:   []byte{byte(TagTextWithoutLanguage), 0x00, 0x01, 'a', 0xff, 0xff},
+			wantErr: ErrBadValueLength,
+		},
+		{
+			name:    "out of band with value",
+			attrs:   []byte{byte(TagNoValue), 0x00, 0x01, 'a', 0x00, 0x01, 0x00},
+			wantErr: ErrBadValueLength,
+		},
+		{
+			name: "duplicate attribute name",
+			attrs: append(
+				encodedAttr(TagKeyword, "a", []byte("x")),
+				encodedAttr(TagKeyword, "a", []byte("y"))...),
+			wantErr: ErrMalformed,
+		},
+		{
+			name: "collection too deep",
+			attrs: func() []byte {
+				b := []byte{byte(TagBegCollection), 0x00, 0x01, 'c', 0x00, 0x00}
+				b = append(b, nestedCollections(MaxCollectionDepth)...)
+				return b
+			}(),
+			wantErr: ErrCollectionTooDeep,
+		},
+		{
+			name: "collection additional value wrong tag",
+			attrs: func() []byte {
+				b := []byte{byte(TagBegCollection), 0x00, 0x01, 'c', 0x00, 0x00}
+				b = append(b, collectionBody("x", TagInteger, be32(1))...)
+				b = append(b, byte(TagKeyword), 0x00, 0x00, 0x00, 0x01, 'y')
+				return b
+			}(),
+			wantErr: ErrMalformed,
+		},
+		{
+			name:    "unclosed collection",
+			attrs:   []byte{byte(TagBegCollection), 0x00, 0x01, 'c', 0x00, 0x00, byte(TagMemberAttrName), 0x00, 0x00, 0x00, 0x01, 'x'},
+			wantErr: ErrMalformed,
+		},
+		{
+			name:    "attribute after unknown group with no end tag",
+			attrs:   encodedAttr(TagKeyword, "a", []byte("x")),
+			wantErr: ErrTruncated,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			wire := wireRequest(OpPrintJob, 1, byte(DelimiterOperation), group)
+			wire = append(wire, c.attrs...)
+			if c.name != "attribute after unknown group with no end tag" {
+				wire = append(wire, byte(DelimiterEndOfAttributes))
+			}
+			_, _, err := ReadRequest(bytes.NewReader(wire))
+			if !errors.Is(err, c.wantErr) {
+				t.Errorf("ReadRequest() error = %v, want %v", err, c.wantErr)
+			}
+		})
+	}
+}
+
+func TestUnknownGroupCountsAndBounds(t *testing.T) {
+	// Unknown groups count against MaxGroups.
+	var gwire bytes.Buffer
+	_, _ = gwire.Write([]byte{0x01, 0x01, 0x00, 0x0B, 0x00, 0x00, 0x00, 0x09})
+	for i := 0; i < MaxGroups; i++ {
+		_ = gwire.WriteByte(byte(0x06 + i%10))
+	}
+	_ = gwire.WriteByte(byte(DelimiterEndOfAttributes))
+	if _, _, err := ReadRequest(bytes.NewReader(gwire.Bytes())); err != nil {
+		t.Errorf("ReadRequest(%d unknown groups) error = %v, want nil", MaxGroups, err)
+	}
+	_ = gwire.WriteByte(0x06) // one more group after the end tag is document data
+	// Rebuild with one group too many.
+	gwire.Reset()
+	_, _ = gwire.Write([]byte{0x01, 0x01, 0x00, 0x0B, 0x00, 0x00, 0x00, 0x09})
+	for i := 0; i < MaxGroups+1; i++ {
+		_ = gwire.WriteByte(0x06)
+	}
+	_ = gwire.WriteByte(byte(DelimiterEndOfAttributes))
+	if _, _, err := ReadRequest(bytes.NewReader(gwire.Bytes())); !errors.Is(err, ErrTooManyGroups) {
+		t.Errorf("ReadRequest(%d unknown groups) error = %v, want ErrTooManyGroups", MaxGroups+1, err)
+	}
+
+	// Attributes in an unknown group count against MaxAttributes.
+	var awire bytes.Buffer
+	_, _ = awire.Write([]byte{0x01, 0x01, 0x00, 0x0B, 0x00, 0x00, 0x00, 0x09, 0x06})
+	for i := 0; i < MaxAttributes+1; i++ {
+		_, _ = awire.Write([]byte{byte(TagNoValue), 0x00, 0x03, 'a', byte(i >> 8), byte(i), 0x00, 0x00})
+	}
+	_ = awire.WriteByte(byte(DelimiterEndOfAttributes))
+	if _, _, err := ReadRequest(bytes.NewReader(awire.Bytes())); !errors.Is(err, ErrTooManyAttributes) {
+		t.Errorf("ReadRequest(%d unknown-group attributes) error = %v, want ErrTooManyAttributes", MaxAttributes+1, err)
+	}
+
+	// A large value inside an unknown group is skipped without being kept in
+	// memory.
+	big := make([]byte, MaxValueLength)
+	for i := range big {
+		big[i] = byte(i)
+	}
+	var bwire bytes.Buffer
+	_, _ = bwire.Write([]byte{0x01, 0x01, 0x00, 0x0B, 0x00, 0x00, 0x00, 0x09, 0x06})
+	_, _ = bwire.Write([]byte{byte(TagOctetString), 0x00, 0x01, 'v', 0x7f, 0xff})
+	_, _ = bwire.Write(big)
+	_ = bwire.WriteByte(byte(DelimiterEndOfAttributes))
+	input := bwire.Bytes()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	req, _, err := ReadRequest(bytes.NewReader(input))
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatalf("ReadRequest(large unknown group) error = %v", err)
+	}
+	if len(req.Groups) != 0 {
+		t.Errorf("groups = %d, want 0", len(req.Groups))
+	}
+	const maxAlloc = 256 << 10
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > maxAlloc {
+		t.Errorf("skipping a %d byte unknown group allocated %d bytes, want at most %d", len(big), allocated, maxAlloc)
+	}
+
+	// A value that would push the attribute section over MaxSectionBytes is
+	// still refused inside an unknown group.
+	var lwire bytes.Buffer
+	_, _ = lwire.Write([]byte{0x01, 0x01, 0x00, 0x0B, 0x00, 0x00, 0x00, 0x09, 0x06})
+	for i := 0; i < 33; i++ {
+		_, _ = lwire.Write([]byte{byte(TagOctetString), 0x00, 0x03, 'v', byte(i >> 8), byte(i), 0x7f, 0xff})
+		_, _ = lwire.Write(big)
+	}
+	_ = lwire.WriteByte(byte(DelimiterEndOfAttributes))
+	if _, _, err := ReadRequest(bytes.NewReader(lwire.Bytes())); !errors.Is(err, ErrSectionTooLarge) {
+		t.Errorf("ReadRequest(oversized unknown group) error = %v, want ErrSectionTooLarge", err)
 	}
 }

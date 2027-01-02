@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -117,7 +118,13 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case path == "/admin/settings/timezone":
 		s.handleAdminSettings(w, r)
 	case strings.HasPrefix(path, "/admin/people/"):
-		s.handleAdminPeoplePath(w, r)
+		if isAdminAddressShowPath(path, r.Method) {
+			s.serveAdminAddressPage(w, r)
+		} else {
+			s.handleAdminPeoplePath(w, r)
+		}
+	case strings.HasPrefix(path, "/print/"):
+		s.handleIPP(w, r)
 	case strings.HasPrefix(path, "/print-pc/"):
 		s.handlePrintPC(w, r)
 	case strings.HasPrefix(path, "/connected/"):
@@ -125,4 +132,66 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		writePlain(w, http.StatusNotFound, "Not found.")
 	}
+}
+
+// isAdminAddressShowPath reports whether the request is the admin form post
+// that shows a newly made personal printer address: creating an address or
+// replacing one. That page is shown once and needs a way back to /admin.
+func isAdminAddressShowPath(path, method string) bool {
+	if method != http.MethodPost || !strings.HasPrefix(path, "/admin/people/") {
+		return false
+	}
+	parts := strings.Split(strings.TrimPrefix(path, "/admin/people/"), "/")
+	create := len(parts) == 2 && parts[0] != "" && parts[1] == "addresses"
+	replace := len(parts) == 4 && parts[0] != "" && parts[1] == "addresses" && parts[2] != "" && parts[3] == "replace"
+	return create || replace
+}
+
+// bufferedResponseWriter holds a small HTML page so a link can be added
+// before it is sent. Headers are passed straight to the real ResponseWriter.
+type bufferedResponseWriter struct {
+	http.ResponseWriter
+	status int
+	body   bytes.Buffer
+}
+
+func (w *bufferedResponseWriter) WriteHeader(status int) {
+	if w.status == 0 {
+		w.status = status
+	}
+}
+
+func (w *bufferedResponseWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.body.Write(p)
+}
+
+// serveAdminAddressPage runs the address create/replace handler and adds a
+// link back to the admin page to the one-time address page. The page is
+// always sent with Cache-Control: no-store.
+func (s *Service) serveAdminAddressPage(w http.ResponseWriter, r *http.Request) {
+	bw := &bufferedResponseWriter{ResponseWriter: w}
+	s.handleAdminPeoplePath(bw, r)
+	status := bw.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	body := bw.body.Bytes()
+	if status == http.StatusCreated && strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") {
+		const back = "<p><a href=\"/admin\">Back to admin</a></p>\n"
+		if i := bytes.LastIndex(body, []byte("</body>")); i >= 0 {
+			merged := make([]byte, 0, len(body)+len(back))
+			merged = append(merged, body[:i]...)
+			merged = append(merged, back...)
+			merged = append(merged, body[i:]...)
+			body = merged
+		}
+	}
+	if strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") {
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
 }

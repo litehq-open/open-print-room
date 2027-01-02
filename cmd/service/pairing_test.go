@@ -1498,3 +1498,58 @@ func TestPairingAndEnterConcurrentNoRace(t *testing.T) {
 		}
 	}
 }
+
+func TestWithdrawThenPairSamePrinterNameWithoutExistingPrinterCode(t *testing.T) {
+	env := newTestEnv(t, nil)
+	code, _, err := env.svc.issuePairing("", "desk again")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := pairExchangeNamed(t, env, code, "192.0.2.93:1", "Desk")
+	if w.Code != http.StatusOK {
+		t.Fatalf("first pair status = %d body: %s", w.Code, w.Body.String())
+	}
+	var first pairResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &first); err != nil {
+		t.Fatalf("first pair response: %v", err)
+	}
+	if first.PrinterName != "Desk" || first.PrinterID == "" || first.PrintPCID == "" {
+		t.Fatalf("first pair response = %+v", first)
+	}
+	cookie, csrf := env.adminLogin()
+	resp, _ := env.doForm(http.MethodPost, "/admin/print-pcs/"+first.PrintPCID+"/withdraw", cookie, url.Values{"csrf": {csrf}})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("withdraw status = %d, want 303", resp.StatusCode)
+	}
+	env.svc.mu.Lock()
+	_, exists := env.svc.printersByID[first.PrinterID]
+	env.svc.mu.Unlock()
+	if exists {
+		t.Fatalf("printer %q still exists after withdrawing its only paired computer", first.PrinterID)
+	}
+
+	code, _, err = env.svc.issuePairing("", "desk again")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w = pairExchangeNamed(t, env, code, "192.0.2.93:2", "Desk")
+	if w.Code != http.StatusOK {
+		t.Fatalf("re-pair with the same printer name status = %d body: %s", w.Code, w.Body.String())
+	}
+	var second pairResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &second); err != nil {
+		t.Fatalf("second pair response: %v", err)
+	}
+	if second.PrinterName != "Desk" || second.PrinterID == "" || second.PrintPCID == "" {
+		t.Fatalf("second pair response = %+v", second)
+	}
+	if second.PrintPCID == first.PrintPCID {
+		t.Errorf("second print-pc id = %q, want a new computer record", second.PrintPCID)
+	}
+	env.svc.mu.Lock()
+	_, exists = env.svc.printersByID[second.PrinterID]
+	env.svc.mu.Unlock()
+	if !exists {
+		t.Fatalf("printer %q is missing after re-pairing with the same name", second.PrinterID)
+	}
+}

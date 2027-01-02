@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -32,6 +33,66 @@ func writeConfigMap(t *testing.T, m map[string]any) string {
 		t.Fatalf("write config: %v", err)
 	}
 	return path
+}
+
+func TestResolveConfigPathsWindowsServiceLayout(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "settings", "print-pc.json")
+	input := Config{
+		TempDir:     "tmp",
+		JournalPath: filepath.Join("state", "journal.json"),
+		CAFile:      "ca.pem",
+	}
+	cfg, err := resolveConfigPathsForService(config, input, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := filepath.Abs(filepath.Dir(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, got := range map[string]string{
+		"temp": cfg.TempDir, "journal": cfg.JournalPath, "ca": cfg.CAFile,
+	} {
+		if !filepath.IsAbs(got) || !strings.HasPrefix(got, base+string(os.PathSeparator)) {
+			t.Errorf("%s path = %q, want absolute path under %q", name, got, base)
+		}
+	}
+}
+
+func TestResolveConfigPathsKeepsNonWindowsRelativePaths(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "settings", "print-pc.json")
+	input := Config{TempDir: "tmp", JournalPath: filepath.Join("state", "journal.json"), CAFile: "ca.pem"}
+	got, err := resolveConfigPathsForService(config, input, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != input {
+		t.Errorf("resolveConfigPathsForService(non-Windows) = %#v, want %#v", got, input)
+	}
+}
+
+func TestResolveConfigPathsUsesPlatformBehaviour(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "settings", "print-pc.json")
+	input := Config{TempDir: "tmp", JournalPath: filepath.Join("state", "journal.json"), CAFile: "ca.pem"}
+	got, err := resolveConfigPaths(config, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		if got != input {
+			t.Errorf("resolveConfigPaths() = %#v, want unchanged relative paths %#v", got, input)
+		}
+		return
+	}
+	base, err := filepath.Abs(filepath.Dir(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range map[string]string{"temp": got.TempDir, "journal": got.JournalPath, "ca": got.CAFile} {
+		if !filepath.IsAbs(value) || !strings.HasPrefix(value, base+string(os.PathSeparator)) {
+			t.Errorf("%s path = %q, want absolute path under %q", name, value, base)
+		}
+	}
 }
 
 func TestLoadConfigValid(t *testing.T) {
@@ -210,7 +271,7 @@ func TestDefaultConfigPath(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("ProgramData", dir)
 	got := defaultConfigPath()
-	want := filepath.Join(dir, "OpenPrintRoom", "print-pc.json")
+	want := filepath.Join(dir, "Open Print Room", "print-pc.json")
 	if got != want {
 		t.Errorf("defaultConfigPath() = %q, want %q", got, want)
 	}

@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -23,6 +25,32 @@ type Config struct {
 	JournalPath    string `json:"journal_path,omitempty"`
 	TimeoutMinutes int    `json:"timeout_minutes"`
 	PollSeconds    int    `json:"poll_seconds"`
+}
+
+// resolveConfigPaths anchors paths for the Windows service layout. Other
+// platforms retain paths relative to the process working directory.
+func resolveConfigPaths(configPath string, cfg Config) (Config, error) {
+	return resolveConfigPathsForService(configPath, cfg, runtime.GOOS == "windows")
+}
+
+func resolveConfigPathsForService(configPath string, cfg Config, windowsService bool) (Config, error) {
+	if !windowsService {
+		return cfg, nil
+	}
+	base, err := filepath.Abs(filepath.Dir(configPath))
+	if err != nil {
+		return Config{}, err
+	}
+	resolve := func(path string) string {
+		if path == "" || filepath.IsAbs(path) {
+			return path
+		}
+		return filepath.Join(base, path)
+	}
+	cfg.TempDir = resolve(cfg.TempDir)
+	cfg.JournalPath = resolve(cfg.JournalPath)
+	cfg.CAFile = resolve(cfg.CAFile)
+	return cfg, nil
 }
 
 // LoadConfig reads and validates the config file at path.

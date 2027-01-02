@@ -300,13 +300,13 @@ Rules:
 - Request body:
 
 ```json
-{"result":"printed","pages_printed":4,"event_pages":4,"detail":"Printed on harbour-front."}
+{"result":"printed","pages_printed":4,"event_pages":null,"detail":"Printed on harbour-front."}
 ```
 
 - Shape: `{"result":"printed|failed|unknown","pages_printed":N,"event_pages":N or null,"detail":"..."}`.
 - `result`: `printed`, `failed` or `unknown`.
 - `pages_printed`: integer, PDF pages x copies counted on the print PC.
-- `event_pages`: integer, or `null` when not readable. This is the page count from Windows event 307 when readable, else `null`.
+- `event_pages`: always `null` on this print route. Windows reports one page for every job passed through it, so this value is never used for a check.
 - `detail`: plain words, short, never a file name or file content.
 
 Rules:
@@ -315,10 +315,10 @@ Rules:
 - Response `200`:
 
 ```json
-{"job_id":"job-4f2a","result":"printed","pages_printed":4,"event_pages":4,"mismatch":false}
+{"job_id":"job-4f2a","result":"printed","pages_printed":4,"event_pages":null,"mismatch":false}
 ```
 
-- The service flags a mismatch when `event_pages` is not `null` and differs from `pages_printed`, or when `pages_printed` differs from the job's pages x copies. The flag is stored with the job.
+- `pages_printed` is the PDF page count multiplied by copies. `event_pages` never affects the result or detail.
 - `unknown` is only when the print PC cannot tell whether the page came out. The print PC never prints again by itself.
 - `printed`: the job state becomes `printed` and the file is deleted. `failed`: the job state becomes `failed` (failed for good) and the file is deleted. `unknown`: the job state becomes `unknown` and the file is kept until the member acts or it expires.
 - A job in `printing` with no report for 30 minutes (the setting `stuck_after_minutes`, default 30) becomes `unknown`. The member sees "We are not sure this printed. Please look at the printer." and may press print again.

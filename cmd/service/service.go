@@ -94,6 +94,8 @@ type Service struct {
 	jobs             map[string]*JobRecord
 	links            map[string]*LinkRecord
 	linksByHash      map[string]*LinkRecord
+	printAddresses   map[string]*PrintAddressRecord
+	addrByHash       map[string]*PrintAddressRecord
 	usedJTI          map[string]int64
 	uploads          map[string]uploadRecord
 	adminSessions    map[string]int64
@@ -101,8 +103,9 @@ type Service struct {
 	adminFailStart   time.Time
 	adminInFlight    int
 	notify           chan struct{}
-	saveJobHook      func(*JobRecord) error
-	saveLinksHook    func() error
+	saveJobHook       func(*JobRecord) error
+	saveLinksHook     func() error
+	saveAddressesHook func() error
 
 	sweepStop chan struct{}
 	sweepDone chan struct{}
@@ -280,6 +283,8 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 		jobs:                make(map[string]*JobRecord),
 		links:               make(map[string]*LinkRecord),
 		linksByHash:         make(map[string]*LinkRecord),
+		printAddresses:      make(map[string]*PrintAddressRecord),
+		addrByHash:          make(map[string]*PrintAddressRecord),
 		usedJTI:             make(map[string]int64),
 		uploads:             make(map[string]uploadRecord),
 		adminSessions:       make(map[string]int64),
@@ -290,6 +295,9 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 	}
 	if err := s.loadLinks(); err != nil {
 		return nil, errors.New("stored links could not be read")
+	}
+	if err := s.loadPrintAddresses(); err != nil {
+		return nil, errors.New("stored printer addresses could not be read")
 	}
 	if err := s.loadUsedJTI(); err != nil {
 		return nil, errors.New("stored used passes could not be read")

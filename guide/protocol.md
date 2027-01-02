@@ -496,6 +496,6 @@ Paths are relative to the service address. Every API path has the `v1` prefix.
 | GET | `/print-pc/v1/jobs/{job_id}/state` | Print PC the job was offered to | Bearer print PC token | `200` job state (`queued`, `offered`, `printing`, `printed`, `failed`, `unknown`, `expired`) |
 | POST | `/print-pc/v1/jobs/{job_id}/report` | Print PC the job was offered to | Bearer print PC token | `200` stored result (`printed`, `failed` or `unknown`, `pages_printed`, `event_pages`, `mismatch`); first report wins |
 | POST | `/print-pc/v1/heartbeat` | Print PC | Bearer print PC token | `200` `{"print_pc":"...","ok":true}` |
-| GET | `/connected/v1/people` | Connected system | Bearer connected-system token | `200` list of person numbers only |
+| GET | `/connected/v1/people` | Connected system | Bearer connected-system token | `200` list of `person` and `company` objects |
 | GET | `/connected/v1/printers` | Connected system | Bearer connected-system token | `200` list of printers with `paper`, `color`, `duplex` and `pdf_direct` |
-| GET | `/connected/v1/page-counts` | Connected system | Bearer connected-system token | `200` list of `person`, `pages` (pages x copies of printed jobs in the period), `jobs`, and `split` per `color`/`paper` combination; dates are local to the building time zone |
+| GET | `/connected/v1/page-counts` | Connected system | Bearer connected-system token | `200` list of `person`, `pages`, `jobs`, `two_sided_sheets`, `one_sided_sheets`, and `split` buckets by `company`/`printer`/`paper`/`color`/`sides`, each with `pages`, `jobs`, `two_sided_sheets` and `one_sided_sheets`; `days` and `weeks` use the same totals and buckets, with weeks clipped to the requested date range; dates are local to the building time zone |

@@ -262,7 +262,14 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 	}
 	companies := make(map[string]string)
 	for person, company := range cfg.Companies { companies[person] = company }
-	for person, company := range storedSettings.Companies { companies[person] = company }
+	for person, company := range storedSettings.Companies {
+		// A removed person may still have an override in settings.json. Ignore
+		// it on load so historical job snapshots remain available and the
+		// current people list can continue to serve normally.
+		if peopleSet[person] {
+			companies[person] = company
+		}
+	}
 	for person, company := range companies {
 		if !peopleSet[person] || !validCompany(company) { return nil, errors.New("company settings are not valid") }
 	}

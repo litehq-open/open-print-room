@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -137,6 +138,117 @@ func TestClearedCompanyOverrideSurvivesRestart(t *testing.T) {
 	restarted.Handler().ServeHTTP(adminRec, adminReq)
 	if adminRec.Code != http.StatusOK || !strings.Contains(adminRec.Body.String(), `member-001 (company: )`) {
 		t.Errorf("admin page after restart does not show empty company (status %d)", adminRec.Code)
+	}
+}
+
+func TestRemovedPersonCompanyOverrideDoesNotBlockRestart(t *testing.T) {
+	env := newTestEnv(t, func(cfg *Config) {
+		cfg.People = append(cfg.People, "member-003")
+		cfg.Companies = map[string]string{"member-001": "Harbour House A", "member-002": "Harbour House C"}
+	})
+	adminCookie, csrf := env.adminLogin()
+	resp, _ := env.doForm(http.MethodPost, "/admin/people/member-003/company", adminCookie, url.Values{"csrf": {csrf}, "company": {"Harbour House B"}})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("set removed person's company status = %d, want 303", resp.StatusCode)
+	}
+
+	job, _, err := env.svc.createJob("member-003", "", "", "harbour-front", protocol.Options{Paper: "A4", Copies: 1}, 2, makeTestPDF(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	printed := env.svc.now()
+	env.svc.mu.Lock()
+	job.State, job.PrintedAt = protocol.StatePrinted, &printed
+	if err := env.svc.saveJobLocked(job); err != nil {
+		env.svc.mu.Unlock()
+		t.Fatal(err)
+	}
+	env.svc.mu.Unlock()
+	env.svc.Close()
+
+	// Simulate removing the person from the deployment config while preserving
+	// settings.json and the historical job file in the same data directory.
+	cfg := env.cfg
+	cfg.People = []string{"member-001", "member-002"}
+	restarted, err := NewService(cfg, nil)
+	if err != nil {
+		t.Fatalf("NewService() after removing a person with a stored override = %v", err)
+	}
+	defer restarted.Close()
+	if _, exists := restarted.companies["member-003"]; exists {
+		t.Errorf("removed person's company is present in service map: %#v", restarted.companies)
+	}
+	if restarted.companies["member-001"] != "Harbour House A" || restarted.companies["member-002"] != "Harbour House C" {
+		t.Errorf("remaining companies after restart = %#v", restarted.companies)
+	}
+	counts, message := restarted.pageCountsForPeriod(printed.Format("2006-01-02"), printed.Format("2006-01-02"), time.UTC)
+	if message != "" || len(counts) != 1 || counts[0].Person != "member-003" || len(counts[0].Split) != 1 || counts[0].Split[0].Company != "Harbour House B" {
+		t.Errorf("removed person's historical count = %+v, message %q", counts, message)
+	}
+
+	peopleReq := httptest.NewRequest(http.MethodGet, "/connected/v1/people", nil)
+	peopleReq.Header.Set("Authorization", "Bearer "+testConnectedToken)
+	peopleRec := httptest.NewRecorder()
+	restarted.Handler().ServeHTTP(peopleRec, peopleReq)
+	if peopleRec.Code != http.StatusOK || strings.Contains(peopleRec.Body.String(), "member-003") || !strings.Contains(peopleRec.Body.String(), `"person":"member-001","company":"Harbour House A"`) || !strings.Contains(peopleRec.Body.String(), `"person":"member-002","company":"Harbour House C"`) {
+		t.Errorf("connected people includes removed person (status %d): %s", peopleRec.Code, peopleRec.Body.String())
+	}
+	_, adminValue, err := restarted.newAdminSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminReq := httptest.NewRequest(http.MethodGet, "/admin", nil)
+	adminReq.AddCookie(&http.Cookie{Name: cookieAdmin, Value: adminValue})
+	adminRec := httptest.NewRecorder()
+	restarted.Handler().ServeHTTP(adminRec, adminReq)
+	adminPeopleSection := strings.SplitN(adminRec.Body.String(), "<h2>Printers</h2>", 2)[0]
+	if adminRec.Code != http.StatusOK || strings.Contains(adminPeopleSection, "member-003") || strings.Contains(adminPeopleSection, "Harbour House B") {
+		t.Errorf("admin page shows removed person's stale override (status %d)", adminRec.Code)
+	}
+
+	// The stale key remains on disk until settings are next saved. Since the
+	// service map omits it, a subsequent save drops it from settings.json.
+	settings, err := loadSettings(cfg.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settings.Companies["member-003"] != "Harbour House B" {
+		t.Errorf("stored stale override before save = %#v", settings.Companies)
+	}
+	if err := restarted.saveSettingsLocked(); err != nil {
+		t.Fatal(err)
+	}
+	settings, err = loadSettings(cfg.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := settings.Companies["member-003"]; exists {
+		t.Errorf("stale override remains after next save: %#v", settings.Companies)
+	}
+}
+
+func TestLegacyStoredJobCountsUnderEmptyCompany(t *testing.T) {
+	env := newTestEnv(t, func(cfg *Config) {
+		cfg.Companies = map[string]string{"member-001": "Harbour House Current"}
+	})
+	printed := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	legacy := `{"id":"legacy-job","person":"member-001","printer":"harbour-front","options":{"paper":"A4","copies":1,"duplex":true},"pages":3,"total_pages":3,"state":"printed","created_at":"2027-01-02T12:00:00Z","expires_at":"2027-01-03T12:00:00Z","file_id":"legacy-file","size":123,"sha256":"legacy-hash","printed_at":"2027-01-02T12:00:00Z"}`
+	if err := os.WriteFile(env.svc.jobPath("legacy-job"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env.svc.Close()
+	restarted, err := NewService(env.cfg, nil)
+	if err != nil {
+		t.Fatalf("NewService() with a legacy job lacking company = %v", err)
+	}
+	defer restarted.Close()
+	job := restarted.jobs["legacy-job"]
+	if job == nil || job.Company != "" {
+		t.Fatalf("legacy job after reload = %+v, want empty company snapshot", job)
+	}
+	counts, message := restarted.pageCountsForPeriod(printed.Format("2006-01-02"), printed.Format("2006-01-02"), time.UTC)
+	if message != "" || len(counts) != 1 || counts[0].Person != "member-001" || counts[0].Pages != 3 || counts[0].Jobs != 1 || len(counts[0].Split) != 1 || counts[0].Split[0].Company != "" {
+		t.Errorf("legacy job counts = %+v, message %q", counts, message)
 	}
 }
 

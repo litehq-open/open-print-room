@@ -1692,7 +1692,7 @@ func TestWindowsScriptDownload(t *testing.T) {
 	for _, want := range []string{
 		"Run with PowerShell",
 		"right-click",
-		"Settings > Printers & scanners",
+		"Settings > Bluetooth & devices > Printers & scanners",
 		"Windows policy",
 		"This file contains your private printer address",
 	} {

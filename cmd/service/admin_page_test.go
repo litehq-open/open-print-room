@@ -99,7 +99,9 @@ func TestAdminPageAuth(t *testing.T) {
 
 func TestAdminQueueView(t *testing.T) {
 	hostileName := `<script>alert("printer")</script>`
-	hostilePerson := `<b>member-001</b>`
+	// Person numbers may not contain spaces or slashes, so the hostile value
+	// has neither while still looking like a tag.
+	hostilePerson := `<script>alert(1)<script>`
 	env := newTestEnv(t, func(cfg *Config) {
 		cfg.People = []string{hostilePerson, "member-002"}
 		cfg.Printers = append(cfg.Printers, protocol.Printer{
@@ -148,7 +150,7 @@ func TestAdminQueueView(t *testing.T) {
 	if !strings.Contains(page, "&lt;script&gt;alert(&#34;printer&#34;)&lt;/script&gt;") {
 		t.Errorf("admin page does not contain the escaped hostile printer name: %s", page)
 	}
-	if !strings.Contains(page, "&lt;b&gt;member-001&lt;/b&gt;") {
+	if !strings.Contains(page, "&lt;script&gt;alert(1)&lt;script&gt;") {
 		t.Errorf("admin page does not contain the escaped hostile person number: %s", page)
 	}
 
@@ -163,7 +165,7 @@ func TestAdminQueueView(t *testing.T) {
 		t.Errorf("jobs section does not show the offered job as printing: %s", jobsSection)
 	}
 	for _, want := range []string{
-		"<p>Person: &lt;b&gt;member-001&lt;/b&gt;</p>",
+		"<p>Person: &lt;script&gt;alert(1)&lt;script&gt;</p>",
 		"<p>Printer: harbour-hostile (&lt;script&gt;alert(&#34;printer&#34;)&lt;/script&gt;)</p>",
 		"<p>Options: color true, paper A4, copies 2</p>",
 		"<p>Pages: 3</p>",

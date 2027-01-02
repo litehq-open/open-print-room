@@ -25,6 +25,11 @@ The service never calls the print PC or the connected system. The print PC makes
 - Errors use `{"error":{"code":"...","message":"..."}}` with plain-word messages.
 - Every API path carries the `v1` prefix.
 - People may have a company value. Printed-job counts retain the company and printer from the accepted job and report page and sheet totals by day and month-bounded week.
+- The building time zone has no default. The service starts and runs without one, but produces no page counts and says so in plain words (a `409` `conflict` answer on `GET /connected/v1/page-counts`, the same message on the admin page) until an admin sets an IANA zone. Every `200` page-counts answer carries the zone used as `time_zone`. A printed job's local date is fixed when it is printed, so changing the zone later never moves an already printed job to another day, week or month; jobs printed before the first zone is set are fixed once in that first zone.
+
+## Setting up
+
+The setup asks for the building time zone first, before pairing a print computer. The setup page suggests the browser's time zone for the person to confirm or change, and the service validates the IANA name and stores it in `data_dir/settings.json`. Until the setup page arrives with the print PC setup page (55b), an admin sets the zone on the admin settings page (`POST /admin/settings/timezone`), which is also where it can be changed later. Until a zone is set, page counts are not produced; pairing, uploads, printing and the rest of the admin page work as usual. See [protocol.md](protocol.md#63-get-admin) and [protocol.md](protocol.md#53-get-connectedv1page-counts).
 
 ## Sample names
 

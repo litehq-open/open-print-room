@@ -24,6 +24,9 @@ jobs:
       - name: Test
         if: hashFiles('go.mod') != ''
         run: go test ./...
+      - name: Test in Pacific/Auckland
+        if: hashFiles('go.mod') != ''
+        run: TZ=Pacific/Auckland go test ./...
       - name: IPP conformance tools
         if: hashFiles('go.mod') != ''
         shell: bash

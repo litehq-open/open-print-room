@@ -578,16 +578,60 @@ exists.` None of these `400` answers makes a printer or uses the pairing code,
 so the same code can be tried again. `version` is validated like the heartbeat
 version. A successful response contains `print_pc_id`, `printer_id`,
 `printer_name` and the raw `token` once. The command `print-pc -pair -service
-<url> -code <code> -config <path>` stores the result in the local config; when
-the service answers `400`, it reports a refused printer name with the allowed
-characters and the `-name` hint (or includes a different service message) and
-says the pairing code was not used and is still good. A
-new config gets `temp_dir` set to the `tmp` folder next to the config file, so
-the install folder rule accepts it. Pairing checks that the config folder can
-be written before it sends the code, so an unwritable folder never uses the
-code. Its HTTP client refuses redirects to another host or to a non-HTTPS
-address. Paired computers can be withdrawn in the admin page; config-file
-computers are listed as read-only.
+<url> -code <code> -config <path>` stores the result in the local config and is
+run from an elevated prompt (a prompt with administrator rights). The config
+folder must be inside `C:\Program Files\Open Print Room` or `%ProgramData%\Open
+Print Room`; a config folder elsewhere is refused with a plain message before
+anything is locked or sent. Pairing creates the config folder if it is missing
+and locks it so only SYSTEM and Administrators can access it; if the lock fails
+and pairing created the folder and it is empty, the folder is removed. It then
+checks the folder rule (not a link, owner SYSTEM or Administrators) on the
+config folder and the config file before it sends the pairing code; a config
+folder that fails the rule is refused with a plain message and no code is sent.
+An existing config file is trusted, including its `ca_file`, only when the file
+is a regular file inside that folder, is not a link and is owned by SYSTEM or
+Administrators; a config file that is a link or fails the rule is ignored,
+pairing prints one line with the ignored config path, and the new config
+replaces it. When the service answers `400`, it reports a refused printer name
+with the allowed characters and the `-name` hint (or includes a different
+service message) and says the pairing code was not used and is still good. A new
+config gets `temp_dir` set to the `tmp` folder next to the config file, so the
+install folder rule accepts it. Pairing checks that the config folder can be
+written before it sends the code, so an unwritable folder never uses the code.
+Its HTTP client refuses redirects to another host or to a non-HTTPS address.
+Paired computers can be withdrawn in the admin page; config-file computers are
+listed as read-only.
+
+On the print PC, install and uninstall only touch `C:\Program Files\Open Print
+Room` and `%ProgramData%\Open Print Room`. Before reading the config, changing
+rights or removing anything, they refuse a link (junction, symlink or mount
+point) or a path owned by an account other than SYSTEM or Administrators,
+anywhere in those trees. `winspool.drv` is loaded only from the Windows system
+folder (System32) reported by `GetSystemDirectoryW`, never from an environment
+variable; if Windows cannot report the folder the load fails closed.
+`print-pc -uninstall-all` asks first, then removes the service and restores the
+event log, removes the data folder, removes every program file except the
+running executable, renames the running executable inside the program folder
+to `old-<16 lowercase hex characters>.exe` (Windows allows renaming a running
+executable in place), and asks Windows to delete that renamed file at the next
+restart with `MoveFileExW` and `MOVEFILE_DELAY_UNTIL_REBOOT` (0x4); nothing
+else is planned for deletion. The clock for the remaining steps starts after
+the confirmation and has a 120 second limit. It removes the Installed apps
+entry (`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\OpenPrintRoom`,
+display name and publisher `Open Print Room`) last. The program folder stays
+behind after the restart: only the renamed `old-<16 hex>.exe` file is deleted
+at the restart, and an empty program folder stays for good unless a later
+uninstall that is not running from inside it removes the folder. A new install
+before the restart writes a fresh `print-pc.exe` and is never touched by the
+planned delete. A later install removes leftover `old-<16 hex digits>.exe`
+regular files directly in the program folder (names are generated in lowercase
+and the match ignores case), skipping directories and links; failing to remove
+one does not undo a working install. Any error is shown in a window and
+returned; a failure at any step keeps the Installed apps entry. If a step
+fails after the running executable was renamed, the renamed file is renamed
+back to `print-pc.exe` so the Installed apps entry still works; if that restore
+fails, the error says the program file could not be restored. On success
+`-uninstall-all` prints `Removed.` and exits 0.
 
 Heartbeats carry the program `version`. The admin page shows each computer's
 printer name, its label when set, its version and last-seen time in the

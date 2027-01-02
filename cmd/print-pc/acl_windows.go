@@ -66,6 +66,8 @@ const (
 	systemRID                           = 18
 	builtinDomainRID                    = 32
 	administratorsRID                   = 544
+	fileAttributeReparsePoint           = 0x00000400
+	invalidFileAttributes               = 0xFFFFFFFF
 )
 
 var (
@@ -75,8 +77,146 @@ var (
 	procGetNamedSecurityInfoW = aclAdvapi32DLL.NewProc("GetNamedSecurityInfoW")
 	procGetAclInformation     = aclAdvapi32DLL.NewProc("GetAclInformation")
 	procGetAce                = aclAdvapi32DLL.NewProc("GetAce")
+	procGetFileAttributesW    = aclKernel32DLL.NewProc("GetFileAttributesW")
 	procLocalFree             = aclKernel32DLL.NewProc("LocalFree")
+
+	// Variables so tests can simulate a link or a foreign owner.
+	pathIsReparsePoint = realPathIsReparsePoint
+	pathOwnerAllowed   = realPathOwnerAllowed
 )
+
+// realPathIsReparsePoint reports whether path is a junction, symlink or mount
+// point; GetFileAttributesW does not follow the last path component.
+func realPathIsReparsePoint(path string) (bool, error) {
+	pathPtr, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return false, errors.New("protected path is not valid")
+	}
+	attrs, _, e1 := procGetFileAttributesW.Call(uintptr(unsafe.Pointer(pathPtr)))
+	if uint32(attrs) == invalidFileAttributes {
+		if e1 == syscall.Errno(0) {
+			e1 = errors.New("cannot inspect protected path")
+		}
+		return false, e1
+	}
+	return uint32(attrs)&fileAttributeReparsePoint != 0, nil
+}
+
+// realPathOwnerAllowed reports whether path is owned by SYSTEM or Administrators.
+func realPathOwnerAllowed(path string) (bool, error) {
+	pathPtr, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return false, errors.New("protected path is not valid")
+	}
+	var owner, group, dacl, sacl, sd unsafe.Pointer
+	r1, _, e1 := procGetNamedSecurityInfoW.Call(
+		uintptr(unsafe.Pointer(pathPtr)),
+		uintptr(seFileObject),
+		uintptr(ownerSecurityInformation),
+		uintptr(unsafe.Pointer(&owner)),
+		uintptr(unsafe.Pointer(&group)),
+		uintptr(unsafe.Pointer(&dacl)),
+		uintptr(unsafe.Pointer(&sacl)),
+		uintptr(unsafe.Pointer(&sd)),
+	)
+	if r1 != 0 {
+		if e1 == syscall.Errno(0) {
+			e1 = errors.New("cannot read the owner of the protected path")
+		}
+		return false, e1
+	}
+	if sd != nil {
+		defer procLocalFree.Call(uintptr(sd))
+	}
+	return isAllowedReadSID(sidBytes(owner)), nil
+}
+
+// checkConfigFolderRootPlatform refuses a config folder outside the program
+// folder and %ProgramData%\Open Print Room before anything is locked, read or
+// sent. It uses the same roots and message as install.
+func checkConfigFolderRootPlatform(dir string) error {
+	installRoot, dataRoot, err := installRoots()
+	if err != nil {
+		return err
+	}
+	if !pathInsideAny(dir, installRoot, dataRoot) {
+		return installPathError("the config file", installRoot, dataRoot)
+	}
+	return nil
+}
+
+// lockConfigFolderPlatform creates the config folder if it is missing and
+// locks it to SYSTEM and Administrators with the same icacls rule as install.
+func lockConfigFolderPlatform(dir string) error {
+	if err := secureFolder(dir); err != nil {
+		return fmt.Errorf("config folder could not be secured: %w", err)
+	}
+	return nil
+}
+
+// checkConfigFolderRulePlatform refuses a config folder that is a link or is
+// owned by an account other than SYSTEM or Administrators.
+func checkConfigFolderRulePlatform(dir string) error {
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("cannot inspect the config folder %s", dir)
+	}
+	isLink, err := pathIsReparsePoint(dir)
+	if err != nil {
+		return fmt.Errorf("cannot inspect the config folder %s", dir)
+	}
+	if isLink {
+		return fmt.Errorf("the config folder %s is a link (junction, symlink or mount point); Open Print Room refuses links and stops", dir)
+	}
+	allowed, err := pathOwnerAllowed(dir)
+	if err != nil {
+		return fmt.Errorf("cannot read the owner of the config folder %s", dir)
+	}
+	if !allowed {
+		return aclOwnerRefusal(dir)
+	}
+	if !info.IsDir() {
+		return errors.New("config folder is not a directory")
+	}
+	return nil
+}
+
+// checkConfigFileRulePlatform refuses a config file that is not a regular file
+// inside the config folder, is a link, or is owned by an account other than
+// SYSTEM or Administrators.
+func checkConfigFileRulePlatform(path, dir string) error {
+	if !pathInside(dir, path) || samePath(dir, path) {
+		return errors.New("config file is not inside the config folder")
+	}
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return errors.New("cannot inspect the config file")
+	}
+	isLink, err := pathIsReparsePoint(path)
+	if err != nil {
+		return errors.New("cannot inspect the config file")
+	}
+	if isLink {
+		return errors.New("config file is a link")
+	}
+	allowed, err := pathOwnerAllowed(path)
+	if err != nil {
+		return errors.New("cannot read the owner of the config file")
+	}
+	if !allowed {
+		return errors.New("config file is owned by an account other than SYSTEM or Administrators")
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("config file is not a regular file")
+	}
+	return nil
+}
 
 // CheckTokenFileACL refuses a config file that any account other than SYSTEM
 // and Administrators can read, or that is owned by any other account. The

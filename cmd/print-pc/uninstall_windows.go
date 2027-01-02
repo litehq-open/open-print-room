@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -212,14 +213,30 @@ func uninstallAllSteps(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		registeredExe := filepath.Join(installRoot, "print-pc.exe")
+		planErr := errors.New("cannot schedule the Open Print Room program file for removal at restart")
 		if err := moveFileEx(oldExe, "", moveFileDelayUntilReboot); err != nil {
-			return errors.New("cannot schedule the Open Print Room program file for removal at restart")
+			return restoreRunningExecutable(oldExe, registeredExe, planErr)
 		}
+		if err := removeAppRegistration(ctx, runWindowsCommand); err != nil {
+			return restoreRunningExecutable(oldExe, registeredExe, err)
+		}
+		return nil
 	}
 	if err := removeAppRegistration(ctx, runWindowsCommand); err != nil {
 		return err
 	}
 	return nil
+}
+
+// restoreRunningExecutable renames the running executable back to its
+// registered path after a later uninstall step failed, so the Installed apps
+// entry still works. Windows allows a running executable to be renamed again.
+func restoreRunningExecutable(oldExe, registeredExe string, cause error) error {
+	if err := renameRunningExe(oldExe, registeredExe); err != nil {
+		return fmt.Errorf("%s; the Open Print Room program file could not be restored", cause)
+	}
+	return cause
 }
 
 func removeFolder(path, message string) error {

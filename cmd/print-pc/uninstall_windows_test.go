@@ -3,13 +3,17 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fakeExitError struct {
@@ -307,7 +311,7 @@ func TestUninstallAllFailureKeepsRegistryAndShowsErrorWindow(t *testing.T) {
 	}
 }
 
-func TestUninstallAllKeepsRegistryWhenPlanningDeleteFails(t *testing.T) {
+func TestUninstallAllRestoresExeWhenPlanningDeleteFails(t *testing.T) {
 	env := newUninstallAllEnv(t)
 	moveFileEx = func(existing, newName string, flags uint32) error {
 		env.steps = append(env.steps, "plan")
@@ -327,12 +331,22 @@ func TestUninstallAllKeepsRegistryWhenPlanningDeleteFails(t *testing.T) {
 			t.Errorf("registry was touched although planning the delete failed: %q", call)
 		}
 	}
-	entries, readErr := os.ReadDir(env.installRoot)
-	if readErr != nil || len(entries) != 1 || !isLowerOldExeName(entries[0].Name()) {
-		t.Fatalf("install folder entries = %v, %v, want the renamed executable kept for the next install", entries, readErr)
+	if len(env.plans) != 1 || !isLowerOldExeName(filepath.Base(env.plans[0].existing)) {
+		t.Errorf("planned path = %v, want one old-<16 lowercase hex>.exe path", env.plans)
 	}
-	if len(env.plans) != 1 || !samePath(env.plans[0].existing, filepath.Join(env.installRoot, entries[0].Name())) {
-		t.Errorf("planned path = %v, want %q", env.plans, filepath.Join(env.installRoot, entries[0].Name()))
+	if len(env.renames) != 2 || !samePath(env.renames[1], env.exe) {
+		t.Errorf("renamed paths = %v, want the running exe renamed and restored to %q", env.renames, env.exe)
+	}
+	if _, statErr := os.Stat(env.exe); statErr != nil {
+		t.Errorf("registered executable is missing after restoring it: %v", statErr)
+	}
+	data, readErr := os.ReadFile(env.exe)
+	if readErr != nil || string(data) != "program" {
+		t.Errorf("restored executable = %q, %v, want program content", data, readErr)
+	}
+	entries, readErr := os.ReadDir(env.installRoot)
+	if readErr != nil || len(entries) != 1 || entries[0].Name() != "print-pc.exe" {
+		t.Fatalf("install folder entries = %v, %v, want only print-pc.exe", entries, readErr)
 	}
 }
 
@@ -389,6 +403,61 @@ func TestUninstallAllKeepsEntryOnRegistryRemovalFailure(t *testing.T) {
 	joined := strings.Join(env.calls, "\n")
 	if !strings.Contains(joined, "reg.exe delete "+uninstallRegistryKey+" /f") {
 		t.Errorf("registry removal was not attempted: %q", joined)
+	}
+	if len(env.renames) != 2 || !samePath(env.renames[1], env.exe) {
+		t.Errorf("renamed paths = %v, want the running exe renamed and restored to %q", env.renames, env.exe)
+	}
+	if _, statErr := os.Stat(env.exe); statErr != nil {
+		t.Errorf("registered executable is missing after restoring it: %v", statErr)
+	}
+	entries, readErr := os.ReadDir(env.installRoot)
+	if readErr != nil || len(entries) != 1 || entries[0].Name() != "print-pc.exe" {
+		t.Fatalf("install folder entries = %v, %v, want only print-pc.exe", entries, readErr)
+	}
+}
+
+func TestUninstallAllReportsRestoreFailureAfterRename(t *testing.T) {
+	env := newUninstallAllEnv(t)
+	renameCalls := 0
+	renameRunningExe = func(oldPath, newPath string) error {
+		env.steps = append(env.steps, "rename")
+		env.renames = append(env.renames, newPath)
+		renameCalls++
+		if renameCalls == 1 {
+			return os.Rename(oldPath, newPath)
+		}
+		return errors.New("restore failed")
+	}
+	moveFileEx = func(existing, newName string, flags uint32) error {
+		env.steps = append(env.steps, "plan")
+		env.plans = append(env.plans, moveFileExCall{existing: existing, newName: newName, flags: flags})
+		return errors.New("plan failed")
+	}
+	runWindowsCommand = recordingRunner(env, nil)
+	removed, err := uninstallAllWith(context.Background(), true)
+	if err == nil || removed {
+		t.Fatalf("uninstallAllWith() = %v, %v, want false and an error", removed, err)
+	}
+	if !strings.Contains(err.Error(), "could not be restored") {
+		t.Fatalf("uninstallAllWith() error = %q, want a restore failure", err)
+	}
+	if !strings.Contains(err.Error(), "cannot schedule") {
+		t.Errorf("uninstallAllWith() error = %q, want the original failure too", err)
+	}
+	if len(env.dialogs) != 1 || !strings.Contains(env.dialogs[0], "could not be restored") {
+		t.Fatalf("error windows = %v, want one window naming the restore failure", env.dialogs)
+	}
+	for _, call := range env.calls {
+		if strings.HasPrefix(call, "reg.exe") {
+			t.Errorf("registry was touched although planning the delete failed: %q", call)
+		}
+	}
+	if len(env.renames) != 2 || !samePath(env.renames[1], env.exe) {
+		t.Errorf("renamed paths = %v, want a restore attempt to %q", env.renames, env.exe)
+	}
+	entries, readErr := os.ReadDir(env.installRoot)
+	if readErr != nil || len(entries) != 1 || !isLowerOldExeName(entries[0].Name()) {
+		t.Fatalf("install folder entries = %v, %v, want the renamed executable left in place", entries, readErr)
 	}
 }
 
@@ -462,6 +531,143 @@ func TestUninstallAllRefusesLinkedOrForeignProtectedPath(t *testing.T) {
 				t.Errorf("config file was removed before refusing: %v", statErr)
 			}
 		})
+	}
+}
+
+const (
+	holdRunningEnvVar    = "OPR_TEST_HOLD_RUNNING"
+	holdRunningReadyLine = "OPR_TEST_HOLD_RUNNING_READY"
+	holdRunningMaxLife   = 30 * time.Second
+)
+
+// TestHelperHoldRunningExe is not a real test. When started with
+// OPR_TEST_HOLD_RUNNING=1 it holds its own executable image open like the
+// installed print-pc program, until stdin closes or a bounded time passes.
+func TestHelperHoldRunningExe(t *testing.T) {
+	if os.Getenv(holdRunningEnvVar) != "1" {
+		return
+	}
+	fmt.Println(holdRunningReadyLine)
+	closed := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(holdRunningMaxLife):
+	}
+}
+
+func TestUninstallAllRenamesLockedRunningExe(t *testing.T) {
+	env := newUninstallAllEnv(t)
+	runWindowsCommand = recordingRunner(env, nil)
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := copyExecutable(self, env.exe); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(env.exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exeSize := info.Size()
+
+	cmd := exec.Command(env.exe, "-test.run=^TestHelperHoldRunningExe$")
+	cmd.Env = append(os.Environ(), holdRunningEnvVar+"=1")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitCh := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = cmd.Wait()
+		close(waitCh)
+	}()
+	t.Cleanup(func() {
+		_ = stdin.Close()
+		_ = cmd.Process.Kill()
+		select {
+		case <-waitCh:
+		case <-time.After(10 * time.Second):
+		}
+	})
+
+	readyCh := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(stdout).ReadString('\n')
+		readyCh <- strings.TrimSpace(line)
+	}()
+	select {
+	case line := <-readyCh:
+		if line != holdRunningReadyLine {
+			t.Fatalf("helper ready line = %q, want %q", line, holdRunningReadyLine)
+		}
+	case <-time.After(holdRunningMaxLife):
+		t.Fatal("helper process did not report ready")
+	}
+
+	if err := os.Remove(env.exe); err == nil {
+		t.Fatal("running executable could be removed while the helper process was running")
+	}
+
+	removed, err := uninstallAllWith(context.Background(), true)
+	if err != nil || !removed {
+		t.Fatalf("uninstallAllWith() = %v, %v, want true, nil", removed, err)
+	}
+	if len(env.dialogs) != 0 {
+		t.Errorf("error windows = %v, want none", env.dialogs)
+	}
+	if len(env.plans) != 1 {
+		t.Fatalf("MoveFileExW calls = %d, want 1", len(env.plans))
+	}
+	plan := env.plans[0]
+	if plan.newName != "" || plan.flags != moveFileDelayUntilReboot {
+		t.Errorf("MoveFileExW call = %+v, want empty new name and MOVEFILE_DELAY_UNTIL_REBOOT", plan)
+	}
+	if filepath.Dir(plan.existing) != env.installRoot {
+		t.Errorf("planned path %q is not directly in %q", plan.existing, env.installRoot)
+	}
+	if !isLowerOldExeName(filepath.Base(plan.existing)) {
+		t.Errorf("planned file name = %q, want old-<16 lowercase hex>.exe", filepath.Base(plan.existing))
+	}
+	if len(env.renames) != 1 || !samePath(env.renames[0], plan.existing) {
+		t.Errorf("renamed paths = %v, planned path = %q, want the same single path", env.renames, plan.existing)
+	}
+	if _, statErr := os.Stat(env.exe); !os.IsNotExist(statErr) {
+		t.Errorf("old executable name remains after uninstall: %v", statErr)
+	}
+	renamedInfo, statErr := os.Stat(plan.existing)
+	if statErr != nil {
+		t.Fatalf("renamed executable is missing: %v", statErr)
+	}
+	if renamedInfo.Size() != exeSize {
+		t.Errorf("renamed executable size = %d, want %d", renamedInfo.Size(), exeSize)
+	}
+
+	if err := stdin.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-waitCh:
+		if waitErr != nil {
+			t.Fatalf("helper process exited with error: %v", waitErr)
+		}
+	case <-time.After(holdRunningMaxLife):
+		t.Fatal("helper process did not exit after stdin closed")
+	}
+	if err := os.Remove(plan.existing); err != nil {
+		t.Errorf("renamed executable could not be removed after the process exited: %v", err)
 	}
 }
 

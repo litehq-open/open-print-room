@@ -585,7 +585,10 @@ delete. A later install removes leftover `old-<16 hex digits>.exe` regular
 files directly in the program folder (names are generated in lowercase and the
 match ignores case), skipping directories and links; failing to remove one
 does not undo a working install. Any error is shown in a window and returned;
-a failure at any step keeps the Installed apps entry. On success
+a failure at any step keeps the Installed apps entry. If a step fails after the
+running executable was renamed, the renamed file is renamed back to
+`print-pc.exe` so the Installed apps entry still works; if that restore fails,
+the error says the program file could not be restored. On success
 `-uninstall-all` prints `Removed.` and exits 0.
 
 Heartbeats carry the program `version`. The admin page shows each computer's

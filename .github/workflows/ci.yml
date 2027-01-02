@@ -24,6 +24,49 @@ jobs:
       - name: Test
         if: hashFiles('go.mod') != ''
         run: go test ./...
+      - name: IPP conformance tools
+        if: hashFiles('go.mod') != ''
+        shell: bash
+        run: |
+          if ! command -v ipptool >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y cups-ipp-utils
+          fi
+          endpoint_file="$RUNNER_TEMP/ipp-endpoint"
+          OPR_IPPTOOL_URL_FILE="$endpoint_file" go test ./cmd/service -run '^TestIPPToolEndpoint$' -count=1 >"$RUNNER_TEMP/ipp-server.log" 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 100); do
+            if test -s "$endpoint_file"; then break; fi
+            if ! kill -0 "$server_pid" 2>/dev/null; then cat "$RUNNER_TEMP/ipp-server.log"; exit 1; fi
+            sleep 0.1
+          done
+          if ! test -s "$endpoint_file"; then cat "$RUNNER_TEMP/ipp-server.log"; exit 1; fi
+          endpoint="$(cat "$endpoint_file")"
+          ipptool --version | tee "$RUNNER_TEMP/ipptool-version.txt"
+          timeout 30s ipptool -tv "$endpoint" /usr/share/cups/ipptool/get-printer-attributes.test | tee "$RUNNER_TEMP/get-printer-attributes.txt"
+          if ! grep -q 'ipp-features-supported.*= none' "$RUNNER_TEMP/get-printer-attributes.txt"; then
+            echo "ipp-features-supported is not the keyword none" >&2
+            exit 1
+          fi
+          if grep -q 'ipp-everywhere' "$RUNNER_TEMP/get-printer-attributes.txt"; then
+            echo "Get-Printer-Attributes response advertises ipp-everywhere" >&2
+            exit 1
+          fi
+          echo "get-printer-attributes.test: PASS" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/ipptool-version.txt" "$RUNNER_TEMP/get-printer-attributes.txt" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          # Report-only until full IPP Everywhere is in scope; gaps include optional operations, JPEG, page ranges, and printer alert/supply/location attributes.
+          set +e
+          timeout 30s ipptool -tv "$endpoint" /usr/share/cups/ipptool/ipp-everywhere.test >"$RUNNER_TEMP/ipp-everywhere.txt" 2>&1
+          ipp_everywhere_status=$?
+          set -e
+          cat "$RUNNER_TEMP/ipp-everywhere.txt"
+          echo "ipp-everywhere.test exit: $ipp_everywhere_status (report only)" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/ipp-everywhere.txt" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
       - name: Skip when there is no go.mod yet
         if: hashFiles('go.mod') == ''
         run: echo "No go.mod at the root yet; skipping go vet and go test."

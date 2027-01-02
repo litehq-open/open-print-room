@@ -48,7 +48,7 @@ There are two ways in, both through `POST /enter` with the credential in the for
 
 Either way the service sets a member session cookie and sends the member to `GET /`. A pass is never accepted from a URL.
 
-An IPP client sends jobs directly to its personal printer address. The supported IPP operations, job rules and printer attributes are in [protocol.md](protocol.md#35-ipp-personal-printer-address).
+An IPP client sends jobs directly to its personal printer address. The supported IPP operations, job rules and printer attributes are in [protocol.md](protocol.md#35-ipp-personal-printer-address). The service does not claim the IPP Everywhere profile in full; protocol.md lists what it supports and the known gaps.
 
 ## How a job runs
 

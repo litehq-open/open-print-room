@@ -26,6 +26,8 @@ func TestOptionsValidate(t *testing.T) {
 		{Paper: "A4", Copies: 100},
 		{Paper: "A4", Copies: -1},
 		{Paper: "A3", Copies: 1000},
+		{Paper: "A4", Copies: 1, DuplexBinding: "short-edge"},
+		{Paper: "A4", Copies: 1, Duplex: true, DuplexBinding: "invalid"},
 	}
 	for _, o := range invalid {
 		if err := o.Validate(); err == nil {
@@ -59,11 +61,11 @@ func TestBuildPJLHead(t *testing.T) {
 	}{
 		{
 			name: "colour duplex A4 copies 2",
-			opts: Options{Paper: "A4", Copies: 2, Color: true, Duplex: true},
+			opts: Options{Paper: "A4", Copies: 2, Color: true, Duplex: true, DuplexBinding: "short-edge"},
 			want: "@PJL JOB\r\n" +
-				"@PJL SET COPIES=2\r\n" +
+				"@PJL SET QTY=2\r\n" +
 				"@PJL SET DUPLEX=ON\r\n" +
-				"@PJL SET BINDING=LONGEDGE\r\n" +
+				"@PJL SET BINDING=SHORTEDGE\r\n" +
 				"@PJL SET RENDERMODE=COLOR\r\n" +
 				"@PJL SET PAPER=A4\r\n" +
 				"@PJL ENTER LANGUAGE=PDF\r\n",
@@ -72,7 +74,7 @@ func TestBuildPJLHead(t *testing.T) {
 			name: "grayscale simplex A3 copies 1",
 			opts: Options{Paper: "A3", Copies: 1, Color: false, Duplex: false},
 			want: "@PJL JOB\r\n" +
-				"@PJL SET COPIES=1\r\n" +
+				"@PJL SET QTY=1\r\n" +
 				"@PJL SET DUPLEX=OFF\r\n" +
 				"@PJL SET BINDING=LONGEDGE\r\n" +
 				"@PJL SET RENDERMODE=GRAYSCALE\r\n" +
@@ -83,7 +85,7 @@ func TestBuildPJLHead(t *testing.T) {
 			name: "grayscale duplex A4 copies 99",
 			opts: Options{Paper: "A4", Copies: 99, Color: false, Duplex: true},
 			want: "@PJL JOB\r\n" +
-				"@PJL SET COPIES=99\r\n" +
+				"@PJL SET QTY=99\r\n" +
 				"@PJL SET DUPLEX=ON\r\n" +
 				"@PJL SET BINDING=LONGEDGE\r\n" +
 				"@PJL SET RENDERMODE=GRAYSCALE\r\n" +
@@ -94,7 +96,7 @@ func TestBuildPJLHead(t *testing.T) {
 			name: "colour simplex A3 copies 7",
 			opts: Options{Paper: "A3", Copies: 7, Color: true, Duplex: false},
 			want: "@PJL JOB\r\n" +
-				"@PJL SET COPIES=7\r\n" +
+				"@PJL SET QTY=7\r\n" +
 				"@PJL SET DUPLEX=OFF\r\n" +
 				"@PJL SET BINDING=LONGEDGE\r\n" +
 				"@PJL SET RENDERMODE=COLOR\r\n" +
@@ -122,7 +124,7 @@ func TestBuildPJLHeadRejectsInvalid(t *testing.T) {
 	bad := []Options{
 		{Paper: "A4\n@PJL RESET", Copies: 1},
 		{Paper: "A4\r", Copies: 1},
-		{Paper: "A4\r\n@PJL SET COPIES=999", Copies: 1},
+		{Paper: "A4\r\n@PJL SET QTY=999", Copies: 1},
 		{Paper: "Letter", Copies: 1},
 		{Paper: "", Copies: 1},
 		{Paper: "A4", Copies: 0},
@@ -141,7 +143,7 @@ func TestBuildPJLHeadRejectsInvalid(t *testing.T) {
 
 func TestBuildPJLHeadNoInjectedLineBreaks(t *testing.T) {
 	// A value carrying CR or LF is refused before any bytes are built.
-	opts := Options{Paper: "A4\r\n@PJL SET COPIES=999", Copies: 1}
+	opts := Options{Paper: "A4\r\n@PJL SET QTY=999", Copies: 1}
 	if got, err := BuildPJLHead(opts); err == nil {
 		t.Fatalf("BuildPJLHead accepted a paper value with a line break: %q", got)
 	}

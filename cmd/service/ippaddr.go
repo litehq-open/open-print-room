@@ -15,6 +15,7 @@ type PrintAddressRecord struct {
 	ID        string    `json:"id"`
 	Person    string    `json:"person"`
 	Printer   string    `json:"printer"`
+	Kind      string    `json:"kind,omitempty"`
 	TokenHash string    `json:"token_hash"`
 	Withdrawn bool      `json:"withdrawn"`
 	CreatedAt time.Time `json:"created_at"`
@@ -32,7 +33,9 @@ func (s *Service) savePrintAddressesLocked() error {
 	for _, a := range s.printAddresses {
 		list = append(list, a)
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].ID < list[j].ID
+	})
 	data, err := json.MarshalIndent(list, "", "  ")
 	if err != nil {
 		return err
@@ -78,4 +81,11 @@ func (s *Service) makeAddressIDLocked() (string, error) {
 		}
 	}
 	return "", errors.New("could not make an address id")
+}
+
+func addressKind(kind string) string {
+	if kind == "color" {
+		return "color"
+	}
+	return "monochrome"
 }

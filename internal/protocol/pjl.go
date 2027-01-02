@@ -13,7 +13,7 @@ import (
 // The head is:
 //
 //	@PJL JOB
-//	@PJL SET COPIES=2
+//	@PJL SET QTY=2
 //	@PJL SET DUPLEX=ON
 //	@PJL SET BINDING=LONGEDGE
 //	@PJL SET RENDERMODE=COLOR
@@ -24,8 +24,12 @@ func BuildPJLHead(opts Options) ([]byte, error) {
 		return nil, err
 	}
 	duplex := "OFF"
+	binding := "LONGEDGE"
 	if opts.Duplex {
 		duplex = "ON"
+	}
+	if opts.DuplexBinding == "short-edge" {
+		binding = "SHORTEDGE"
 	}
 	render := "GRAYSCALE"
 	if opts.Color {
@@ -39,9 +43,10 @@ func BuildPJLHead(opts Options) ([]byte, error) {
 
 	var b bytes.Buffer
 	b.WriteString("@PJL JOB\r\n")
-	b.WriteString("@PJL SET COPIES=" + copies + "\r\n")
+	// HP Printer Job Language Technical Reference, page 6-40: the QTY environment command sets quantity.
+	b.WriteString("@PJL SET QTY=" + copies + "\r\n")
 	b.WriteString("@PJL SET DUPLEX=" + duplex + "\r\n")
-	b.WriteString("@PJL SET BINDING=LONGEDGE\r\n")
+	b.WriteString("@PJL SET BINDING=" + binding + "\r\n")
 	b.WriteString("@PJL SET RENDERMODE=" + render + "\r\n")
 	b.WriteString("@PJL SET PAPER=" + paper + "\r\n")
 	b.WriteString("@PJL ENTER LANGUAGE=PDF\r\n")

@@ -80,10 +80,11 @@ func validJournalEntry(e journalEntry) bool {
 			return false
 		}
 		opts := protocol.Options{
-			Paper:  e.Job.Paper,
-			Copies: e.Job.Copies,
-			Color:  e.Job.Color,
-			Duplex: e.Job.Duplex,
+			Paper:         e.Job.Paper,
+			Copies:        e.Job.Copies,
+			Color:         e.Job.Color,
+			Duplex:        e.Job.Duplex,
+			DuplexBinding: e.Job.DuplexBinding,
 		}
 		if opts.Validate() != nil {
 			return false

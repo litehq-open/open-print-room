@@ -413,7 +413,7 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	activeAddress := make(map[string]bool)
 	for _, a := range addresses {
 		if !a.Withdrawn {
-			activeAddress[a.Person+"\x00"+a.Printer] = true
+			activeAddress[a.Person+"\x00"+a.Printer+"\x00"+addressKind(a.Kind)] = true
 		}
 	}
 	if len(addresses) == 0 {
@@ -421,7 +421,7 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, a := range addresses {
 		b.WriteString("<li>" + html.EscapeString(a.ID) + " for " + html.EscapeString(a.Person) +
-			", printer " + html.EscapeString(a.Printer))
+			", " + html.EscapeString(addressKind(a.Kind)) + ", printer " + html.EscapeString(a.Printer))
 		if p, ok := printerByID[a.Printer]; ok {
 			b.WriteString(" (" + html.EscapeString(p.Name) + ")")
 		}
@@ -443,15 +443,22 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	b.WriteString("</ul>\n")
 	for _, person := range s.peopleOrder {
 		for _, p := range printers {
-			if activeAddress[person+"\x00"+p.ID] {
-				continue
+			kinds := []string{"monochrome"}
+			if p.Color {
+				kinds = append(kinds, "color")
 			}
-			b.WriteString("<form method=\"post\" action=\"/admin/people/" + html.EscapeString(person) + "/addresses\">")
-			b.WriteString("<input type=\"hidden\" name=\"csrf\" value=\"" + csrf + "\">")
-			b.WriteString("<input type=\"hidden\" name=\"printer\" value=\"" + html.EscapeString(p.ID) + "\">")
-			b.WriteString("<p>Make an address for " + html.EscapeString(person) + " on " + html.EscapeString(p.ID) +
-				" (" + html.EscapeString(p.Name) + ") ")
-			b.WriteString("<button type=\"submit\">Make address</button></p></form>\n")
+			for _, kind := range kinds {
+				if activeAddress[person+"\x00"+p.ID+"\x00"+kind] {
+					continue
+				}
+				b.WriteString("<form method=\"post\" action=\"/admin/people/" + html.EscapeString(person) + "/addresses\">")
+				b.WriteString("<input type=\"hidden\" name=\"csrf\" value=\"" + csrf + "\">")
+				b.WriteString("<input type=\"hidden\" name=\"printer\" value=\"" + html.EscapeString(p.ID) + "\">")
+				b.WriteString("<input type=\"hidden\" name=\"kind\" value=\"" + kind + "\">")
+				b.WriteString("<p>Make " + kind + " address for " + html.EscapeString(person) + " on " + html.EscapeString(p.ID) +
+					" (" + html.EscapeString(p.Name) + ") ")
+				b.WriteString("<button type=\"submit\">Make " + kind + " address</button></p></form>\n")
+			}
 		}
 	}
 	b.WriteString("</body>\n</html>\n")
@@ -862,9 +869,17 @@ func (s *Service) showPrintAddress(w http.ResponseWriter, person string, rec *Pr
 
 func (s *Service) handleCreateAddress(w http.ResponseWriter, r *http.Request, person string) {
 	printerID := r.PostForm.Get("printer")
+	rawKind := r.PostForm.Get("kind")
+	kind := addressKind(rawKind)
 	printers := s.printersSnapshot()
-	if _, ok := printerIn(printers, printerID); !ok {
+	printer, ok := printerIn(printers, printerID)
+	if !ok {
 		writePlain(w, http.StatusBadRequest, "Choose a known printer.")
+		return
+	}
+	if (rawKind != "" && rawKind != "monochrome" && rawKind != "color") ||
+		(kind == "color" && !printer.Color) {
+		writePlain(w, http.StatusBadRequest, "Choose a supported address kind.")
 		return
 	}
 	token, err := randomHex(16)
@@ -874,7 +889,7 @@ func (s *Service) handleCreateAddress(w http.ResponseWriter, r *http.Request, pe
 	}
 	s.mu.Lock()
 	for _, a := range s.printAddresses {
-		if a.Person == person && a.Printer == printerID && !a.Withdrawn {
+		if a.Person == person && a.Printer == printerID && addressKind(a.Kind) == kind && !a.Withdrawn {
 			s.mu.Unlock()
 			writePlain(w, http.StatusBadRequest, "That person already has an active address for that printer.")
 			return
@@ -890,6 +905,7 @@ func (s *Service) handleCreateAddress(w http.ResponseWriter, r *http.Request, pe
 		ID:        id,
 		Person:    person,
 		Printer:   printerID,
+		Kind:      kind,
 		TokenHash: protocol.HashToken(token),
 		CreatedAt: s.now(),
 	}
@@ -943,7 +959,9 @@ func (s *Service) handleReplaceAddress(w http.ResponseWriter, person, addrID str
 		return
 	}
 	for _, a := range s.printAddresses {
-		if a.ID != old.ID && a.Person == old.Person && a.Printer == old.Printer && !a.Withdrawn {
+		sameKind := addressKind(a.Kind) == addressKind(old.Kind)
+		if a.ID != old.ID && a.Person == old.Person && a.Printer == old.Printer &&
+			sameKind && !a.Withdrawn {
 			s.mu.Unlock()
 			writePlain(w, http.StatusBadRequest, "That person already has an active address for that printer.")
 			return
@@ -959,6 +977,7 @@ func (s *Service) handleReplaceAddress(w http.ResponseWriter, person, addrID str
 		ID:        id,
 		Person:    old.Person,
 		Printer:   old.Printer,
+		Kind:      addressKind(old.Kind),
 		TokenHash: protocol.HashToken(token),
 		CreatedAt: s.now(),
 	}

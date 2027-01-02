@@ -490,3 +490,28 @@ func TestCheckTokenFileACL(t *testing.T) {
 		}
 	})
 }
+
+func TestRealPathIsReparsePointAndOwner(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
+		t.Fatalf("mklink /J: %v: %s", err, out)
+	}
+	if linked, err := realPathIsReparsePoint(link); err != nil || !linked {
+		t.Fatalf("realPathIsReparsePoint(junction) = %v, %v, want true, nil", linked, err)
+	}
+	setOwner(t, root, "*S-1-5-32-545")
+	if allowed, err := realPathOwnerAllowed(root); err != nil || allowed {
+		t.Fatalf("realPathOwnerAllowed(Users owner) = %v, %v, want false, nil", allowed, err)
+	}
+	for _, sid := range []string{"*S-1-5-18", "*S-1-5-32-544"} {
+		setOwner(t, root, sid)
+		if allowed, err := realPathOwnerAllowed(root); err != nil || !allowed {
+			t.Errorf("realPathOwnerAllowed(%s owner) = %v, %v, want true, nil", sid, allowed, err)
+		}
+	}
+}

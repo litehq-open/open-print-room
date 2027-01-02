@@ -23,16 +23,28 @@ func main() {
 	color := flag.Bool("color", false, "printer supports color")
 	install := flag.Bool("install", false, "install and start the Windows service")
 	uninstall := flag.Bool("uninstall", false, "stop and remove the Windows service")
+	uninstallAll := flag.Bool("uninstall-all", false, "confirm and remove the service, program, settings and logs")
 	flag.Parse()
 	modes := 0
-	for _, enabled := range []bool{*install, *uninstall, *pairMode} {
+	for _, enabled := range []bool{*install, *uninstall, *uninstallAll, *pairMode} {
 		if enabled {
 			modes++
 		}
 	}
 	if modes > 1 {
-		fmt.Fprintln(os.Stderr, "print-pc: choose only one of -install, -uninstall or -pair")
+		fmt.Fprintln(os.Stderr, "print-pc: choose only one of -install, -uninstall, -uninstall-all or -pair")
 		os.Exit(1)
+	}
+	if *uninstallAll {
+		removed, err := uninstallAllPlatform()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "print-pc:", err)
+			os.Exit(1)
+		}
+		if removed {
+			fmt.Println("Removed.")
+		}
+		return
 	}
 	if *install || *uninstall {
 		var err error

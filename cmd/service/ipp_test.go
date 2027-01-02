@@ -3255,7 +3255,6 @@ func TestIPPWindows11Sequence(t *testing.T) {
 func TestIPPMacSequence(t *testing.T) {
 	env, clock := newIPPClockEnv(t, nil)
 	token := env.ippNewAddress("member-001", "harbour-front")
-	printerURI := "https://prints.harbour-house.example/print/" + token
 	version20 := func(req *ipp.Request) *ipp.Request {
 		req.Version = ipp.Version{Major: 2, Minor: 0}
 		return req

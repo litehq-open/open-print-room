@@ -151,7 +151,6 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	for _, a := range s.printAddresses {
 		addresses = append(addresses, *a)
 	}
-	}
 	zoneName := s.timeZoneName
 	loc := s.location
 	s.mu.Unlock()

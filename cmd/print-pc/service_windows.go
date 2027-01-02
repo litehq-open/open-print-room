@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -172,6 +173,43 @@ func serviceCtrlHandler(control, eventType, eventData, context uintptr) uintptr 
 		}
 	}
 	return 0
+}
+
+// refreshServiceAfterPairPlatform restarts the print-pc service after a
+// pairing so a running service picks up the new config and token. When the
+// service is not installed it says plainly what to do instead.
+func refreshServiceAfterPairPlatform(ctx context.Context) (string, error) {
+	return refreshServiceAfterPairWith(ctx, runWindowsCommand)
+}
+
+func refreshServiceAfterPairWith(ctx context.Context, runner commandRunner) (string, error) {
+	out, err := runner(ctx, "sc.exe", "query", serviceName)
+	if err != nil {
+		if strings.Contains(strings.ToLower(string(out)), "1060") {
+			return " The print-pc service is not installed yet. Run print-pc -install to start it with the new pairing.", nil
+		}
+		return pairRestartFallback, err
+	}
+	state, err := queryServiceState(ctx, runner)
+	if err != nil {
+		return pairRestartFallback, err
+	}
+	if state != "stopped" {
+		if err := stopService(ctx, runner); err != nil {
+			return pairRestartFallback, err
+		}
+	}
+	if _, err := runner(ctx, "sc.exe", "start", serviceName); err != nil {
+		return pairRestartFallback, err
+	}
+	config, err := queryServiceConfig(ctx, runner)
+	if err != nil {
+		return pairRestartFallback, err
+	}
+	if err := verifyServiceRunning(ctx, runner, config.binPath); err != nil {
+		return pairRestartFallback, err
+	}
+	return " The print-pc service was restarted.", nil
 }
 
 func setServiceStatus(h uintptr, state, accepted, exitCode uint32) {

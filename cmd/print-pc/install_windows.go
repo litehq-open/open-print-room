@@ -162,7 +162,7 @@ func installWithContext(ctx context.Context, configPath string) error {
 			backupReady:       backupReady,
 		})
 		if rolledBack {
-			return installRolledBack(cause.Error())
+			return installRolledBack(cause.Error(), priorService != nil)
 		}
 		return installFailure(cause.Error(), statePath)
 	}
@@ -190,6 +190,12 @@ func installWithContext(ctx context.Context, configPath string) error {
 		}
 	} else {
 		serviceCreated = true
+	}
+	if _, err := runWindowsCommand(ctx, "sc.exe", "failure", serviceName, "reset=", "86400", "actions=", "restart/5000/restart/5000/restart/5000"); err != nil {
+		return rollback(errors.New("cannot set print-pc service restart after a crash"))
+	}
+	if _, err := runWindowsCommand(ctx, "sc.exe", "failureflag", serviceName, "1"); err != nil {
+		return rollback(errors.New("cannot set print-pc service restart after a crash"))
 	}
 	if needExecutable {
 		_ = os.Remove(oldExecutable)
@@ -463,13 +469,20 @@ func installFailure(message, statePath string) error {
 	return fmt.Errorf("%s; repair state: %s; if needed remove the print-pc service with `sc.exe delete %s` and restore the event log with `wevtutil.exe sl %s /e:false`", message, statePath, serviceName, printServiceLog)
 }
 
-func installRolledBack(message string) error {
-	return fmt.Errorf("%s; the earlier version runs again", message)
+func installRolledBack(message string, hadEarlier bool) error {
+	if hadEarlier {
+		return fmt.Errorf("%s; the earlier version runs again", message)
+	}
+	return fmt.Errorf("%s; the new service was removed", message)
 }
 
 func uninstallPlatform() error {
 	ctx, cancel := context.WithTimeout(context.Background(), installTimeout)
 	defer cancel()
+	return uninstallServiceWithContext(ctx)
+}
+
+func uninstallServiceWithContext(ctx context.Context) error {
 	_, _ = runWindowsCommand(ctx, "sc.exe", "stop", serviceName)
 	if _, err := runWindowsCommand(ctx, "sc.exe", "delete", serviceName); err != nil {
 		out, _ := runWindowsCommand(ctx, "sc.exe", "query", serviceName)

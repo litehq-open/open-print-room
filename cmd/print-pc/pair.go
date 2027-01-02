@@ -16,6 +16,8 @@ import (
 	"time"
 )
 
+const pairRestartFallback = " Restart the print-pc service by hand to use the new pairing."
+
 type pairExchangeRequest struct {
 	Code        string `json:"code"`
 	Version     string `json:"version"`
@@ -31,36 +33,34 @@ type pairExchangeResponse struct {
 	Token       string `json:"token"`
 }
 
-func pairPrintPC(ctx context.Context, service, code, configPath, queue, name string, color bool) error {
+// refreshServiceAfterPair is provided by the platform code. It restarts the
+// print-pc service when it is installed and returns a plain sentence for the
+// person about what happened.
+var refreshServiceAfterPair = refreshServiceAfterPairPlatform
+
+func parsePairService(service string) (*url.URL, error) {
 	u, err := url.Parse(service)
 	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return errors.New("service must be an https URL")
+		return nil, errors.New("service must be an https URL")
 	}
 	u.Path = strings.TrimRight(u.Path, "/")
+	return u, nil
+}
 
-	if err := checkConfigFolder(configPath); err != nil {
-		return err
+func exchangePair(ctx context.Context, service, code, queue, name string, color bool, caFile string) (pairExchangeResponse, error) {
+	u, err := parsePairService(service)
+	if err != nil {
+		return pairExchangeResponse{}, err
 	}
-
-	var cfg Config
-	data, err := os.ReadFile(configPath)
-	if err == nil {
-		if json.Unmarshal(data, &cfg) != nil {
-			return errors.New("config is not valid")
-		}
-	} else if !os.IsNotExist(err) {
-		return errors.New("config could not be read")
-	}
-
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
-	if cfg.CAFile != "" {
-		pem, err := os.ReadFile(cfg.CAFile)
+	if caFile != "" {
+		pem, err := os.ReadFile(caFile)
 		if err != nil {
-			return errors.New("CA file could not be read")
+			return pairExchangeResponse{}, errors.New("CA file could not be read")
 		}
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(pem) {
-			return errors.New("CA file has no valid certificates")
+			return pairExchangeResponse{}, errors.New("CA file has no valid certificates")
 		}
 		tlsConfig.RootCAs = pool
 	}
@@ -80,20 +80,50 @@ func pairPrintPC(ctx context.Context, service, code, configPath, queue, name str
 	body, _ := json.Marshal(pairExchangeRequest{Code: code, Version: programVersion, Queue: queue, PrinterName: name, Color: color})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String()+"/print-pc/v1/pair", bytes.NewReader(body))
 	if err != nil {
-		return errors.New("pair request could not be made")
+		return pairExchangeResponse{}, errors.New("pair request could not be made")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return errors.New("pair request failed")
+		return pairExchangeResponse{}, errors.New("pair request failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return errors.New("pairing code is not valid or could not be used")
+		return pairExchangeResponse{}, errors.New("pairing code is not valid or could not be used")
 	}
 	var result pairExchangeResponse
 	if json.NewDecoder(resp.Body).Decode(&result) != nil || result.Token == "" || result.PrintPCID == "" || result.PrinterID == "" {
-		return errors.New("pair response could not be read")
+		return pairExchangeResponse{}, errors.New("pair response could not be read")
+	}
+	return result, nil
+}
+
+func pairPrintPC(ctx context.Context, service, code, configPath, queue, name string, color bool) error {
+	if _, err := parsePairService(service); err != nil {
+		return err
+	}
+	if err := checkConfigFolder(configPath); err != nil {
+		return err
+	}
+
+	var cfg Config
+	data, err := os.ReadFile(configPath)
+	if err == nil {
+		if json.Unmarshal(data, &cfg) != nil {
+			return errors.New("config is not valid")
+		}
+	} else if !os.IsNotExist(err) {
+		return errors.New("config could not be read")
+	}
+
+	// A second pairing without -queue keeps the queue already in the config
+	// instead of telling the service an empty queue and the name "Printer".
+	if queue == "" {
+		queue = cfg.Queue
+	}
+	result, err := exchangePair(ctx, service, code, queue, name, color, cfg.CAFile)
+	if err != nil {
+		return err
 	}
 	if queue != "" {
 		cfg.Queue = queue
@@ -114,11 +144,26 @@ func pairPrintPC(ctx context.Context, service, code, configPath, queue, name str
 	if cfg.PollSeconds == 0 {
 		cfg.PollSeconds = 25
 	}
-	data, err = json.MarshalIndent(cfg, "", "  ")
+	if err := writeConfigFile(configPath, cfg); err != nil {
+		return err
+	}
+	message, refreshErr := refreshServiceAfterPair(ctx)
+	if refreshErr != nil && message == "" {
+		message = pairRestartFallback
+	}
+	if message == "" {
+		message = pairRestartFallback
+	}
+	fmt.Println("Print computer paired. Config saved." + message)
+	return nil
+}
+
+func writeConfigFile(configPath string, cfg Config) error {
+	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return errors.New("config could not be written")
 	}
-	if err = os.MkdirAll(filepath.Dir(configPath), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(configPath), 0700); err != nil {
 		return errors.New("config could not be written")
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(configPath), ".print-pc-config-*")
@@ -141,7 +186,6 @@ func pairPrintPC(ctx context.Context, service, code, configPath, queue, name str
 	if err != nil {
 		return errors.New("config could not be written")
 	}
-	fmt.Println("Print computer paired. Config saved.")
 	return nil
 }
 

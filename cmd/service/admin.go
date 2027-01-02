@@ -162,6 +162,18 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	printPCs := append([]PrintPCConfig(nil), s.printPCs...)
 	printers := s.printersSnapshotLocked()
 	s.mu.Unlock()
+	olderPaired := map[string]bool{}
+	for i, pc := range printPCs {
+		if !pc.Paired || pc.Label == "" {
+			continue
+		}
+		for j := i + 1; j < len(printPCs); j++ {
+			if printPCs[j].Paired && printPCs[j].Label == pc.Label {
+				olderPaired[pc.ID] = true
+				break
+			}
+		}
+	}
 	printerByID := make(map[string]protocol.Printer, len(printers))
 	for _, p := range printers {
 		printerByID[p.ID] = p
@@ -274,6 +286,9 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 		b.WriteString("<li>" + html.EscapeString(pc.ID) + " for " + html.EscapeString(name))
 		if pc.Label != "" {
 			b.WriteString(", label " + html.EscapeString(pc.Label))
+		}
+		if olderPaired[pc.ID] {
+			b.WriteString(", older pairing for this label")
 		}
 		b.WriteString(", version " + html.EscapeString(pc.Version) +
 			", last seen " + html.EscapeString(lastSeen) +

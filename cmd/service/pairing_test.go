@@ -851,6 +851,50 @@ func adminLineFor(body, needle string) string {
 	return ""
 }
 
+func TestAdminPageMarksOlderPairingWithSameComputerLabel(t *testing.T) {
+	env := newTestEnv(t, nil)
+	firstCode, _, err := env.svc.issuePairing("", "front desk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstResp := pairExchangeNamed(t, env, firstCode, "192.0.2.81:1", "Front office")
+	if firstResp.Code != http.StatusOK {
+		t.Fatalf("first pair status %d", firstResp.Code)
+	}
+	var first pairResponse
+	if err := json.Unmarshal(firstResp.Body.Bytes(), &first); err != nil {
+		t.Fatal(err)
+	}
+	secondCode, _, err := env.svc.issuePairing("", "front desk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondResp := pairExchangeNamed(t, env, secondCode, "192.0.2.81:2", "Front office")
+	if secondResp.Code != http.StatusOK {
+		t.Fatalf("second pair status %d", secondResp.Code)
+	}
+	var second pairResponse
+	if err := json.Unmarshal(secondResp.Body.Bytes(), &second); err != nil {
+		t.Fatal(err)
+	}
+	cookie, _ := env.adminLogin()
+	resp, body := env.do(http.MethodGet, "/admin", cookie, nil, nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("admin page status %d", resp.StatusCode)
+	}
+	firstLine := adminLineFor(string(body), first.PrintPCID)
+	secondLine := adminLineFor(string(body), second.PrintPCID)
+	if !strings.Contains(firstLine, "older pairing for this label") {
+		t.Fatalf("earlier pairing line = %q, want an older marker", firstLine)
+	}
+	if strings.Contains(secondLine, "older pairing") {
+		t.Fatalf("later pairing line = %q, must not be marked older", secondLine)
+	}
+	if !strings.Contains(firstLine, "Waiting print jobs of this printer are cancelled.") || !strings.Contains(firstLine, "Withdraw") {
+		t.Fatalf("earlier pairing line missing withdraw offer: %q", firstLine)
+	}
+}
+
 func TestPairingExpiryAndVersionComparison(t *testing.T) {
 	env := newTestEnv(t, nil)
 	now := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)

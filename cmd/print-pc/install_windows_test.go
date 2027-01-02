@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -327,6 +328,11 @@ func installTestRunner(calls *[]string, existing, running, failLog, failStart bo
 				serviceInstalled = false
 				running = false
 				return nil, nil
+			case "failure", "failureflag":
+				if !serviceInstalled {
+					return nil, errors.New("service does not exist")
+				}
+				return nil, nil
 			}
 		case strings.HasSuffix(strings.ToLower(name), "wevtutil.exe") && len(args) > 0:
 			switch args[0] {
@@ -385,8 +391,8 @@ func TestInstallPlatformRollsBackNewServiceFailure(t *testing.T) {
 			if err == nil {
 				t.Fatal("installPlatform() = nil, want error")
 			}
-			if !strings.Contains(err.Error(), "the earlier version runs again") || strings.Contains(err.Error(), "sc.exe delete") {
-				t.Errorf("installPlatform() error = %v, want the rolled back message without service removal advice", err)
+			if !strings.Contains(err.Error(), "the new service was removed") || strings.Contains(err.Error(), "the earlier version runs again") || strings.Contains(err.Error(), "sc.exe delete") {
+				t.Errorf("installPlatform() error = %v, want the rolled back new service message without earlier-version or service removal advice", err)
 			}
 			joined := strings.Join(calls, "\n")
 			for _, want := range []string{"sc.exe stop " + serviceName, "sc.exe delete " + serviceName} {
@@ -1243,6 +1249,7 @@ func TestPairedConfigPassesInstallPathCheck(t *testing.T) {
 	if err := os.WriteFile(configPath, data, 0600); err != nil {
 		t.Fatal(err)
 	}
+	stubPairServiceRefresh(t, " The print-pc service is not installed yet. Run print-pc -install to start it with the new pairing.", nil)
 	if err := pairPrintPC(context.Background(), server.URL, "23456-789AB", configPath, "Local queue", "Desk", false); err != nil {
 		t.Fatalf("pairPrintPC() = %v", err)
 	}
@@ -1273,6 +1280,134 @@ func TestPairedConfigPassesInstallPathCheck(t *testing.T) {
 	if !strings.Contains(err.Error(), "temp_dir") || !strings.Contains(err.Error(), "must be inside") {
 		t.Fatalf("install path check error = %v, want temp_dir refusal", err)
 	}
+}
+
+func capturePrintPCStdout(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	callErr := fn()
+	_ = w.Close()
+	os.Stdout = old
+	out, _ := io.ReadAll(r)
+	_ = r.Close()
+	return string(out), callErr
+}
+
+func TestInstallAndUninstallPrintSuccessMessages(t *testing.T) {
+	configPath := setupInstallTest(t)
+	var calls []string
+	runWindowsCommand = installTestRunner(&calls, false, false, false, false, "")
+	out, err := capturePrintPCStdout(t, func() error { return installMode(configPath) })
+	if err != nil {
+		t.Fatalf("installMode() = %v", err)
+	}
+	if strings.TrimSpace(out) != "Installed and running." {
+		t.Fatalf("install output = %q, want %q", out, "Installed and running.")
+	}
+	out, err = capturePrintPCStdout(t, func() error { return uninstallMode() })
+	if err != nil {
+		t.Fatalf("uninstallMode() = %v", err)
+	}
+	if strings.TrimSpace(out) != "Removed. Settings and logs stay in the data folder." {
+		t.Fatalf("uninstall output = %q, want %q", out, "Removed. Settings and logs stay in the data folder.")
+	}
+}
+
+func TestInstallConfiguresServiceRestartAfterCrash(t *testing.T) {
+	configPath := setupInstallTest(t)
+	var calls []string
+	runWindowsCommand = installTestRunner(&calls, false, false, false, false, "")
+	if err := installPlatform(configPath); err != nil {
+		t.Fatalf("installPlatform() = %v", err)
+	}
+	joined := strings.Join(calls, "\n")
+	for _, want := range []string{
+		"sc.exe failure " + serviceName + " reset= 86400 actions= restart/5000/restart/5000/restart/5000",
+		"sc.exe failureflag " + serviceName + " 1",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("install calls %q do not contain %q", joined, want)
+		}
+	}
+}
+
+func TestRefreshServiceAfterPairWithRunner(t *testing.T) {
+	prior := `"C:\Program Files\Open Print Room\print-pc.exe" -config "C:\ProgramData\Open Print Room\print-pc.json"`
+	t.Run("not installed tells the person to install", func(t *testing.T) {
+		runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return []byte("FAILED 1060: The specified service does not exist as an installed service."), errors.New("exit status 1060")
+		}
+		message, err := refreshServiceAfterPairWith(context.Background(), runner)
+		if err != nil {
+			t.Fatalf("refreshServiceAfterPairWith() error = %v", err)
+		}
+		if !strings.Contains(message, "-install") {
+			t.Fatalf("message = %q, want plain install instruction", message)
+		}
+	})
+	t.Run("installed running service is restarted", func(t *testing.T) {
+		var calls []string
+		running := true
+		runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			calls = append(calls, name+" "+strings.Join(args, " "))
+			if name == "sc.exe" && len(args) > 0 {
+				switch args[0] {
+				case "query":
+					if running {
+						return []byte("STATE              : 4  RUNNING"), nil
+					}
+					return []byte("STATE              : 1  STOPPED"), nil
+				case "stop":
+					running = false
+					return nil, nil
+				case "start":
+					running = true
+					return nil, nil
+				case "qc":
+					return []byte(serviceConfigOutput(prior, "auto")), nil
+				}
+			}
+			return nil, errors.New("unexpected command: " + name + " " + strings.Join(args, " "))
+		}
+		message, err := refreshServiceAfterPairWith(context.Background(), runner)
+		if err != nil {
+			t.Fatalf("refreshServiceAfterPairWith() error = %v", err)
+		}
+		if message != " The print-pc service was restarted." {
+			t.Fatalf("message = %q, want restart confirmation", message)
+		}
+		joined := strings.Join(calls, "\n")
+		for _, want := range []string{"sc.exe stop " + serviceName, "sc.exe start " + serviceName} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("restart calls %q do not contain %q", joined, want)
+			}
+		}
+	})
+	t.Run("restart failure says what to do", func(t *testing.T) {
+		runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			if name == "sc.exe" && len(args) > 0 {
+				switch args[0] {
+				case "query":
+					return []byte("STATE              : 4  RUNNING"), nil
+				case "stop":
+					return nil, errors.New("stop failed")
+				}
+			}
+			return nil, errors.New("unexpected command")
+		}
+		message, err := refreshServiceAfterPairWith(context.Background(), runner)
+		if err == nil {
+			t.Fatal("refreshServiceAfterPairWith() error = nil, want restart failure")
+		}
+		if message != pairRestartFallback {
+			t.Fatalf("message = %q, want %q", message, pairRestartFallback)
+		}
+	})
 }
 
 func TestInstallFreshWithoutOldExecutable(t *testing.T) {

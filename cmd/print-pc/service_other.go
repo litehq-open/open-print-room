@@ -11,6 +11,12 @@ import (
 
 var errWindowsOnly = errors.New("install and uninstall are only available on Windows")
 
+// refreshServiceAfterPairPlatform tells the person to restart the program
+// because there is no Windows service to restart.
+func refreshServiceAfterPairPlatform(ctx context.Context) (string, error) {
+	return " Restart the print-pc program to use the new pairing.", nil
+}
+
 func installPlatform(configPath string) error { return errWindowsOnly }
 func uninstallPlatform() error { return errWindowsOnly }
 

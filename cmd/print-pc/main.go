@@ -37,9 +37,9 @@ func main() {
 	if *install || *uninstall {
 		var err error
 		if *install {
-			err = installPlatform(*configPath)
+			err = installMode(*configPath)
 		} else {
-			err = uninstallPlatform()
+			err = uninstallMode()
 		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "print-pc:", err)
@@ -65,6 +65,24 @@ func main() {
 		fmt.Fprintln(os.Stderr, "print-pc:", err)
 		os.Exit(1)
 	}
+}
+
+// installMode installs the service and prints the one-line success message.
+func installMode(configPath string) error {
+	if err := installPlatform(configPath); err != nil {
+		return err
+	}
+	fmt.Println("Installed and running.")
+	return nil
+}
+
+// uninstallMode removes the service and prints the one-line success message.
+func uninstallMode() error {
+	if err := uninstallPlatform(); err != nil {
+		return err
+	}
+	fmt.Println("Removed. Settings and logs stay in the data folder.")
+	return nil
 }
 
 // defaultConfigPath returns %ProgramData%\Open Print Room\print-pc.json on

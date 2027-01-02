@@ -191,6 +191,51 @@ Standalone mode works without a connected system. The admin makes one personal l
 - Returns an HTML page with no member data. It posts the token from the URL fragment to `POST /enter` in the field `pass`. The page also has a paste box that posts `pass` to `POST /enter`.
 - The token never reaches the service in a URL request.
 
+### 3.5 IPP personal printer address
+
+- The admin makes one active address per person and printer. The address is `https://prints.harbour-house.example/print/<token>`. The token has 128 random bits and is 32 hexadecimal characters. The admin page shows it once after making or replacing an address. Only its SHA-256 hash is stored. The token is never logged or used as a job name.
+- The admin can replace or withdraw an address. Replacing it withdraws the old address and shows the new one once. Withdrawal works at once. An unknown, withdrawn, person-removed or printer-removed address gets the same IPP `client-error-not-authorized` response (`0x0403`) with an identical body.
+- The address accepts `POST /print/<token>` with `Content-Type: application/ipp` over the normal public HTTPS service. Other methods get HTTP `405`; a wrong content type gets HTTP `400` with a plain message. Successful IPP exchanges and IPP errors use HTTP `200`, `application/ipp`, and `Cache-Control: no-store`.
+- The IPP endpoint accepts versions 1.1 and 2.0. Other versions get `server-error-version-not-supported` (`0x0503`). A bad header gets `client-error-bad-request` (`0x0400`). When readable, refused headers and requests are answered with the caller's request-id. Unsupported operations get `server-error-operation-not-supported` (`0x0501`).
+- Unsupported document formats get `client-error-document-format-not-supported` (`0x040A`); malformed PDF or PWG Raster gets `client-error-document-format-error` (`0x0411`); unsupported values get `client-error-attributes-or-values-not-supported` (`0x040B`); malformed requests get `client-error-bad-request` (`0x0400`); oversized documents get `client-error-request-entity-too-large` (`0x0408`). Unexpected failures get `server-error-internal-error` (`0x0500`).
+
+| Operation | Code | Purpose |
+|---|---:|---|
+| Get-Printer-Attributes | `0x000B` | Read printer capabilities |
+| Validate-Job | `0x0004` | Check job options |
+| Print-Job | `0x0002` | Submit one document and make a job |
+| Create-Job | `0x0005` | Make a waiting job |
+| Send-Document | `0x0006` | Send the document for a waiting job |
+| Get-Job-Attributes | `0x0009` | Read one of this address's jobs |
+| Get-Jobs | `0x000A` | List this address's person's jobs for this printer |
+| Cancel-Job | `0x0008` | Cancel a job before printing |
+
+- The printer advertises the complete IPP Everywhere required attribute set. `printer-name`, `printer-info` and `printer-make-and-model` use the configured printer name. `printer-up-time`, `time-at-creation` and `time-at-processing` are Unix seconds.
+- `document-format-supported` is `application/pdf` and `image/pwg-raster`; PDF is the main format. `print-color-mode-supported` is `monochrome`, plus `color` for a color printer. The default is `monochrome`. `sides-supported` is `one-sided`, plus `two-sided-long-edge` for a duplex printer; the default is `one-sided`.
+- `media-supported`, `media-ready` and `media-default` use `iso_a4_210x297mm` and `iso_a3_297x420mm` for configured sizes, with A4 as the default. `media-col-database`, `media-col-default` and each of `media-bottom-margin-supported`, `media-left-margin-supported`, `media-right-margin-supported` and `media-top-margin-supported` use margins of 423 (hundredths of a millimetre). The printer does not advertise borderless printing.
+- `copies-supported` is 1 to 99, with default 1. `pwg-raster-document-type-supported` is `sgray_8` and `srgb_8`, plus `cmyk_8` for a color printer. `pwg-raster-document-sheet-back` is `normal`. A `requested-attributes` subset is honoured.
+- Job options apply to Validate-Job, Print-Job, Create-Job and Send-Document. `copies` is 1 to 99, default 1. `sides` accepts `one-sided` (default) or `two-sided-long-edge`; other values are refused. `print-color-mode` accepts `color`, `monochrome` or `auto`; missing and `auto` mean monochrome. `color` is refused on a monochrome printer.
+- `media` accepts the standard names above and short names `A4` and `A3`. `media-col` accepts `media-size` dimensions in hundredths of a millimetre or `media-size-name`. A `media-col` without a size, including one with only source or type, uses the default paper. Unsupported sizes are refused. Standard values for `print-quality`, `printer-resolution`, `multiple-document-handling` and `orientation-requested` are tolerated.
+- `requesting-user-name`, `job-name` and `document-name` are never stored, logged or echoed. Jobs always use the name `job`.
+- PDF is accepted directly; PWG Raster is converted to PDF. Raster support is `sgray_8`, `srgb_8`, and `cmyk_8` on a color printer, at 8 bits, plus black at 1 bit. Other formats are refused. The document and converted PDF are each limited to 50 MB, and documents are limited by `protocol.MaxPages`. Print-Job streams through a temporary file, which is removed on every path. A refused request stores nothing.
+
+#### Waiting jobs, retries and rate limits
+
+- Create-Job always makes a new waiting job with a new job-id. It is not queued, counted or printed until Send-Document arrives with `last-document=true`. A waiting job expires after 5 minutes, at most 30 waiting jobs are allowed per address, and a restart preserves its original expiry.
+- Send-Document requires `last-document=true`; a missing or false value gets `client-error-attributes-or-values-not-supported` (`0x040B`).
+- Send-Document uses the job-id as its memory and does not compare request-ids. Repeating a successful Send-Document for that job-id and address with the same document hash returns success and the same job. A different hash gets `client-error-not-possible` (`0x0404`). An unknown, expired or other address's job-id gets `client-error-not-found` (`0x0406`). A Send-Document for a job opened by Create-Job is never refused by rate limiting.
+- Print-Job is a repeat only when the address, request-id, document hash and options all match a request from the last 60 seconds. That repeat returns the same job. Every other request makes a new job, including one with a new request-id. It never returns `client-error-bad-request` (`0x0400`) just because the request-id was seen before. Durable state is saved before a job is visible.
+- Only Create-Job and Print-Job count toward the limit of 60 per minute per address. Over the limit gets `server-error-busy` (`0x0507`). Validate-Job, Send-Document, Get-Printer-Attributes, Get-Job-Attributes, Get-Jobs and Cancel-Job do not count.
+- A waiting job appears in Get-Job-Attributes and Get-Jobs as pending (`job-state` 3) with `job-state-reasons` `job-incoming`. Get-Jobs with `which-jobs=not-completed` includes it. After Send-Document the queued job appears once.
+
+#### Job states and counting
+
+- Get-Jobs and Get-Job-Attributes show only jobs belonging to the address's person and printer. IPP states map as follows: queued and offered to pending (3); printing to processing (5); printed to completed (9); failed to aborted (8); unknown to processing-stopped (6); expired to canceled (7).
+- Cancel-Job works only before printing. Canceling a queued or offered job removes it from the queue and deletes its document, then marks it failed with detail `canceled`. Canceling a waiting job removes it. Printing, printed or unknown jobs get `client-error-not-possible` (`0x0404`). Failed and expired jobs return success again. Unknown or other-address job ids get `client-error-not-found` (`0x0406`).
+- Color jobs count as color when sent. `auto` and a missing print-color-mode count as monochrome. A page sent as color without color on it is a later ticket. Pages are counted from the document when the printer reports nothing (section 5.3).
+- The one-time page shown after making or replacing an address links back to `/admin` and sends `Cache-Control: no-store`.
+
+
 ## 4. Print PC messages
 
 Base path `/print-pc/v1`. Every request carries `Authorization: Bearer <print PC token>`. A missing or wrong token gets `401` with code `unauthorized`, and the token is never logged. A token is tied to one print PC and the printer that print PC is configured for. The print PC only makes outbound HTTPS calls and has no listening port.
@@ -401,6 +446,7 @@ The admin runs the settings page. The admin session cookie is `opr_admin`, separ
 - The page counts section has a form `GET /admin` with query fields `from` and `to`, ISO dates `YYYY-MM-DD`, local calendar dates in the building time zone, both inclusive. With neither field the period is the current month in the building time zone. The numbers follow the same rules as `GET /connected/v1/page-counts` (section 5.3): per person `pages` = pages x copies of printed jobs in the period, `jobs` = number of printed jobs in the period, and the split by `color`/`paper` with the same sums and fixed order. People with no printed jobs in the period are omitted.
 - A missing `from` or `to` (one given and the other absent), an invalid date, or `from` after `to` gives `400` with a plain message and no data.
 - The page renders without JavaScript and everything shown is HTML-escaped.
+- The personal printer addresses section lists each address and offers make, replace and withdraw forms. There is one active address per person and printer. Making or replacing one shows the new address once on a `201` page; that page links back to `/admin` and is not cached. Only the SHA-256 token hash is stored. Withdrawal takes effect at once.
 
 ### 6.4 POST /admin/logout
 
@@ -431,6 +477,7 @@ Paths are relative to the service address. Every API path has the `v1` prefix.
 | GET | `/` | Member's browser | `opr_member` session cookie | The member's own queue and own page total |
 | POST | `/jobs` | Member's browser | `opr_member` session cookie | `303` to `/` with the member page showing pages and total pages = pages x copies, job `queued`; or plain refusal |
 | POST | `/jobs/{job_id}/again` | Member's browser | `opr_member` session cookie, own job | `303` to `/` with a new job id for an `unknown` job; or plain refusal |
+| POST | `/print/{token}` | IPP client | Personal printer address | IPP `application/ipp`; Get-Printer-Attributes, Validate-Job, Print-Job, Create-Job, Send-Document, Get-Job-Attributes, Get-Jobs or Cancel-Job |
 | GET | `/admin/login` | Admin's browser | None | Admin sign-in form with CSRF token |
 | POST | `/admin/login` | Admin's browser | Password and CSRF token | `303` to `/admin` with `opr_admin` session cookie; or `403` plain message, no cookie |
 | GET | `/admin` | Admin's browser | `opr_admin` session cookie | Admin settings page, including the building time zone (default `UTC`) |
@@ -438,6 +485,9 @@ Paths are relative to the service address. Every API path has the `v1` prefix.
 | POST | `/admin/logout` | Admin's browser | `opr_admin` session cookie and CSRF token | `303` to `/admin/login`, admin session cleared |
 | POST | `/admin/people/{person}/links` | Admin's browser | `opr_admin` session cookie and CSRF token | `201` personal link shown once |
 | POST | `/admin/people/{person}/links/{link_id}/withdraw` | Admin's browser | `opr_admin` session cookie and CSRF token | `303` to `/admin`, link withdrawn |
+| POST | `/admin/people/{person}/addresses` | Admin's browser | `opr_admin` session cookie and CSRF token | `201` one-time printer address |
+| POST | `/admin/people/{person}/addresses/{address_id}/replace` | Admin's browser | `opr_admin` session cookie and CSRF token | `201` replacement address shown once; old address withdrawn |
+| POST | `/admin/people/{person}/addresses/{address_id}/withdraw` | Admin's browser | `opr_admin` session cookie and CSRF token | `303` to `/admin`, address withdrawn |
 | POST | `/print-pc/v1/claim` | Print PC | Bearer print PC token | `200` job offer (`job_id`, `printer_id`, `pages`, `copies`, `color`, `duplex`, `paper`, `size`, `sha256`) or `204` when none |
 | GET | `/print-pc/v1/jobs/{job_id}/file` | Print PC the job was offered to | Bearer print PC token | `200` `application/pdf` bytes |
 | GET | `/print-pc/v1/jobs/{job_id}/state` | Print PC the job was offered to | Bearer print PC token | `200` job state (`queued`, `offered`, `printing`, `printed`, `failed`, `unknown`, `expired`) |

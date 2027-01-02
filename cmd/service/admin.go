@@ -4,6 +4,7 @@ import (
 	"html"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -142,14 +143,50 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	for _, l := range s.links {
 		links = append(links, *l)
 	}
+	jobs := make([]JobRecord, 0, len(s.jobs))
+	for _, j := range s.jobs {
+		jobs = append(jobs, *j)
+	}
 	zoneName := s.timeZoneName
+	loc := s.location
 	s.mu.Unlock()
+	if loc == nil {
+		loc = time.UTC
+	}
 	sort.Slice(links, func(i, j int) bool {
 		if links[i].CreatedAt.Equal(links[j].CreatedAt) {
 			return links[i].ID < links[j].ID
 		}
 		return links[i].CreatedAt.Before(links[j].CreatedAt)
 	})
+	// The queue is newest first, ties broken by job id so the order is always
+	// the same.
+	sort.Slice(jobs, func(i, j int) bool {
+		if jobs[i].CreatedAt.Equal(jobs[j].CreatedAt) {
+			return jobs[i].ID < jobs[j].ID
+		}
+		return jobs[i].CreatedAt.After(jobs[j].CreatedAt)
+	})
+
+	// Page counts for the period: both dates absent means the current month in
+	// the building time zone. The month arithmetic is done on plain calendar
+	// dates in UTC so a zone with a clock change at local midnight cannot
+	// shift the first or last day.
+	q := r.URL.Query()
+	fromStr := q.Get("from")
+	toStr := q.Get("to")
+	if fromStr == "" && toStr == "" {
+		now := s.now().In(loc)
+		first := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+		last := first.AddDate(0, 1, -1)
+		fromStr = first.Format("2006-01-02")
+		toStr = last.Format("2006-01-02")
+	}
+	counts, message := s.pageCountsForPeriod(fromStr, toStr, loc)
+	if message != "" {
+		writePlain(w, http.StatusBadRequest, message)
+		return
+	}
 
 	var b strings.Builder
 	b.WriteString(`<!doctype html>
@@ -232,8 +269,66 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 		}
 		b.WriteString("<button type=\"submit\">Make link</button></p></form>\n")
 	}
+	b.WriteString("<h2>Jobs</h2>\n")
+	if len(jobs) == 0 {
+		b.WriteString("<p>No jobs.</p>\n")
+	}
+	for _, j := range jobs {
+		state := j.State
+		if state == protocol.StateOffered {
+			state = protocol.StatePrinting
+		}
+		b.WriteString("<div class=\"job\">\n")
+		b.WriteString("<p>Job: " + html.EscapeString(j.ID) + "</p>\n")
+		b.WriteString("<p>Person: " + html.EscapeString(j.Person) + "</p>\n")
+		b.WriteString("<p>Printer: " + html.EscapeString(s.printerLabel(j.Printer)) + "</p>\n")
+		b.WriteString("<p>Options: color " + strconv.FormatBool(j.Options.Color) +
+			", paper " + html.EscapeString(j.Options.Paper) +
+			", copies " + strconv.Itoa(j.Options.Copies) + "</p>\n")
+		b.WriteString("<p>Pages: " + strconv.Itoa(j.Pages) + "</p>\n")
+		b.WriteString("<p>Total pages: " + strconv.Itoa(j.Pages*j.Options.Copies) + "</p>\n")
+		b.WriteString("<p>State: " + html.EscapeString(string(state)) + "</p>\n")
+		b.WriteString("<p>Created: " + html.EscapeString(formatAdminTime(j.CreatedAt, loc)) + "</p>\n")
+		if j.PrintedAt != nil {
+			b.WriteString("<p>Printed: " + html.EscapeString(formatAdminTime(*j.PrintedAt, loc)) + "</p>\n")
+		}
+		b.WriteString("</div>\n")
+	}
+	b.WriteString(`<h2>Page counts</h2>
+<form method="get" action="/admin">
+<p><label>From <input type="date" name="from" value="` + html.EscapeString(fromStr) + `"></label></p>
+<p><label>To <input type="date" name="to" value="` + html.EscapeString(toStr) + `"></label></p>
+<p><button type="submit">Show page counts</button></p>
+</form>
+<p>Local dates in ` + html.EscapeString(zoneName) + `, both inclusive. People with no printed jobs in the period are not shown.</p>
+`)
+	if len(counts) == 0 {
+		b.WriteString("<p>No printed jobs in this period.</p>\n")
+	}
+	for _, c := range counts {
+		b.WriteString("<h3>" + html.EscapeString(c.Person) + "</h3>\n")
+		b.WriteString("<p>Pages: " + strconv.Itoa(c.Pages) + ", jobs: " + strconv.Itoa(c.Jobs) + "</p>\n")
+		b.WriteString("<ul>\n")
+		for _, sp := range c.Split {
+			b.WriteString("<li>color " + strconv.FormatBool(sp.Color) +
+				", paper " + html.EscapeString(sp.Paper) +
+				": " + strconv.Itoa(sp.Pages) + " pages, " + strconv.Itoa(sp.Jobs) + " jobs</li>\n")
+		}
+		b.WriteString("</ul>\n")
+	}
 	b.WriteString("</body>\n</html>\n")
 	writeHTML(w, http.StatusOK, b.String())
+}
+
+func (s *Service) printerLabel(id string) string {
+	if p, ok := s.printersByID[id]; ok && p.Name != "" {
+		return id + " (" + p.Name + ")"
+	}
+	return id
+}
+
+func formatAdminTime(t time.Time, loc *time.Location) string {
+	return t.In(loc).Format("2006-01-02 15:04:05 MST")
 }
 
 func boolWord(v bool) string {

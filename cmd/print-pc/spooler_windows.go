@@ -26,6 +26,10 @@ func (winSpooler) Spool(queue, docName, dataType string, data []byte) error {
 		return err
 	}
 	defer closePrinter(h)
+	api, err := loadWinspool()
+	if err != nil {
+		return err
+	}
 
 	docNamePtr, err := syscall.UTF16PtrFromString(docName)
 	if err != nil {
@@ -41,7 +45,7 @@ func (winSpooler) Spool(queue, docName, dataType string, data []byte) error {
 		Datatype:   dataTypePtr,
 	}
 
-	r1, _, e1 := procWinspoolStartDocPrinterW.Call(
+	r1, _, e1 := api.startDocPrinterW.Call(
 		uintptr(h),
 		1,
 		uintptr(unsafe.Pointer(&info)),
@@ -55,18 +59,18 @@ func (winSpooler) Spool(queue, docName, dataType string, data []byte) error {
 	docStarted := true
 	defer func() {
 		if docStarted {
-			procWinspoolEndDocPrinter.Call(uintptr(h))
+			api.endDocPrinter.Call(uintptr(h))
 		}
 	}()
 
-	r1, _, e1 = procWinspoolStartPagePrinter.Call(uintptr(h))
+	r1, _, e1 = api.startPagePrinter.Call(uintptr(h))
 	if r1 == 0 {
 		return winspoolError("start page", e1)
 	}
 	pageStarted := true
 	defer func() {
 		if pageStarted {
-			procWinspoolEndPagePrinter.Call(uintptr(h))
+			api.endPagePrinter.Call(uintptr(h))
 		}
 	}()
 
@@ -78,7 +82,7 @@ func (winSpooler) Spool(queue, docName, dataType string, data []byte) error {
 			n = chunkSize
 		}
 		var wrote uint32
-		r1, _, e1 = procWinspoolWritePrinter.Call(
+		r1, _, e1 = api.writePrinter.Call(
 			uintptr(h),
 			uintptr(unsafe.Pointer(&data[written])),
 			uintptr(n),
@@ -94,12 +98,12 @@ func (winSpooler) Spool(queue, docName, dataType string, data []byte) error {
 		written += int(wrote)
 	}
 
-	if r1, _, e1 = procWinspoolEndPagePrinter.Call(uintptr(h)); r1 == 0 {
+	if r1, _, e1 = api.endPagePrinter.Call(uintptr(h)); r1 == 0 {
 		pageStarted = false
 		return winspoolError("end page", e1)
 	}
 	pageStarted = false
-	if r1, _, e1 = procWinspoolEndDocPrinter.Call(uintptr(h)); r1 == 0 {
+	if r1, _, e1 = api.endDocPrinter.Call(uintptr(h)); r1 == 0 {
 		docStarted = false
 		return winspoolError("end document", e1)
 	}

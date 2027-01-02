@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -24,6 +25,7 @@ const (
 	mbDefaultButton2     = 0x00000100
 	idYes                = 6
 	selfDeleteAttempts   = 30
+	selfDeleteTimeout    = (selfDeleteAttempts + 5) * time.Second
 )
 
 var (
@@ -31,12 +33,27 @@ var (
 	procUninstallMessageBoxW = uninstallUser32DLL.NewProc("MessageBoxW")
 
 	startSelfDelete = func(exe, dir string) error {
-		cmdPath := filepath.Join(system32Path(), "cmd.exe")
-		cmd := exec.Command(cmdPath)
+		system32, err := system32Path()
+		if err != nil {
+			return err
+		}
+		cmdPath := filepath.Join(system32, "cmd.exe")
+		ctx, cancel := context.WithTimeout(context.Background(), selfDeleteTimeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, cmdPath)
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			CmdLine: `"` + cmdPath + `" /s /c "` + selfDeleteScript(exe, dir) + `"`,
 		}
-		return cmd.Start()
+		if err := cmd.Run(); err != nil {
+			return errors.New("cannot finish removing the Open Print Room program files")
+		}
+		if _, err := os.Stat(exe); err == nil || !os.IsNotExist(err) {
+			return errors.New("cannot finish removing the Open Print Room program files")
+		}
+		if _, err := os.Stat(dir); err == nil || !os.IsNotExist(err) {
+			return errors.New("cannot finish removing the Open Print Room program files")
+		}
+		return nil
 	}
 
 	confirmUninstallFunc   = confirmUninstallDialog
@@ -205,6 +222,12 @@ func removeProgramFiles(installRoot string) error {
 		return errors.New(message)
 	}
 	if err := startSelfDelete(exe, installRoot); err != nil {
+		return errors.New("cannot finish removing the Open Print Room program files")
+	}
+	if _, err := os.Stat(exe); err == nil || !os.IsNotExist(err) {
+		return errors.New("cannot finish removing the Open Print Room program files")
+	}
+	if _, err := os.Stat(installRoot); err == nil || !os.IsNotExist(err) {
 		return errors.New("cannot finish removing the Open Print Room program files")
 	}
 	return nil

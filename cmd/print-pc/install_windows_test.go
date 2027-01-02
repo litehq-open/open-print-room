@@ -57,6 +57,11 @@ func TestSecureProtectedDirectoryCreatesBeforeACL(t *testing.T) {
 	if len(commands) != 6 || !strings.Contains(commands[0], "/setowner") || !strings.Contains(commands[1], "/reset") || !strings.Contains(commands[2], "/inheritance:r") || !strings.Contains(commands[2], "*S-1-5-18:(OI)(CI)(F)") || !strings.Contains(commands[2], "*S-1-5-32-544:(OI)(CI)(F)") {
 		t.Fatalf("new directory ACL was not reset then locked: %v", commands)
 	}
+	for _, command := range commands {
+		if !strings.HasSuffix(command, " /L") {
+			t.Errorf("icacls command %q does not pass /L", command)
+		}
+	}
 	if !strings.Contains(commands[3], path+` /setowner`) || !strings.Contains(commands[4], path+` /reset`) || !strings.Contains(commands[5], path+` /inheritance:r`) || !strings.Contains(commands[5], "*S-1-5-18:(OI)(CI)(F)") || !strings.Contains(commands[5], "*S-1-5-32-544:(OI)(CI)(F)") {
 		t.Fatalf("created leaf directory ACL was not reset then locked: %v", commands)
 	}
@@ -544,6 +549,9 @@ func TestInstallPlatformLocksProtectedPathsAgainstExplicitNonAdminGrants(t *test
 	fake := installTestRunner(&calls, false, false, false, false, "")
 	runWindowsCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		if name == "icacls.exe" {
+			if len(args) == 0 || args[len(args)-1] != "/L" {
+				t.Errorf("icacls command %v does not pass /L", args)
+			}
 			return exec.CommandContext(ctx, name, args...).CombinedOutput()
 		}
 		return fake(ctx, name, args...)
@@ -1329,14 +1337,41 @@ func TestInstallRefusesLinkedOrForeignProtectedFolder(t *testing.T) {
 		{"foreign owner data folder", "data", false, "owned by an account other than SYSTEM"},
 		{"linked install folder", "install", true, "is a link"},
 		{"foreign owner install folder", "install", false, "owned by an account other than SYSTEM"},
+		{"linked config file", "config", true, "is a link"},
+		{"foreign owner config file", "config", false, "owned by an account other than SYSTEM"},
+		{"linked logs folder", "logs", true, "is a link"},
+		{"foreign owner logs folder", "logs", false, "owned by an account other than SYSTEM"},
+		{"linked tmp folder", "tmp", true, "is a link"},
+		{"foreign owner tmp folder", "tmp", false, "owned by an account other than SYSTEM"},
+		{"linked journal file", "journal", true, "is a link"},
+		{"foreign owner journal file", "journal", false, "owned by an account other than SYSTEM"},
+		{"linked install-state file", "install-state", true, "is a link"},
+		{"foreign owner install-state file", "install-state", false, "owned by an account other than SYSTEM"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			configPath := setupInstallTest(t)
 			dataRoot := filepath.Dir(configPath)
-			target := dataRoot
-			if tc.target == "install" {
-				target = installDir
+			paths := map[string]string{
+				"data":          dataRoot,
+				"install":       installDir,
+				"config":        configPath,
+				"logs":          filepath.Join(dataRoot, "logs"),
+				"tmp":           filepath.Join(dataRoot, "tmp"),
+				"journal":       filepath.Join(dataRoot, "journal.json"),
+				"install-state": installStatePath(),
+			}
+			target := paths[tc.target]
+			switch tc.target {
+			case "install":
 				if err := os.MkdirAll(installDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			case "logs", "tmp":
+				if err := os.MkdirAll(target, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			case "journal", "install-state":
+				if err := os.WriteFile(target, []byte("{}"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -1357,8 +1392,8 @@ func TestInstallRefusesLinkedOrForeignProtectedFolder(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("installPlatform() error = %v, want %q", err, tc.wantErr)
 			}
-			for _, path := range []string{installDir, installStatePath(), filepath.Join(dataRoot, "tmp"), filepath.Join(dataRoot, "logs")} {
-				if tc.target == "install" && path == installDir {
+			for name, path := range paths {
+				if name == "data" || name == "config" || name == tc.target {
 					continue
 				}
 				if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
@@ -1390,11 +1425,22 @@ func TestInstallAcceptsSystemOrAdministratorsOwner(t *testing.T) {
 func TestUninstallRefusesLinkedOrForeignDataFolder(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
+		target  string
 		link    bool
 		wantErr string
 	}{
-		{"link", true, "is a link"},
-		{"foreign owner", false, "owned by an account other than SYSTEM"},
+		{"link data folder", "data", true, "is a link"},
+		{"foreign owner data folder", "data", false, "owned by an account other than SYSTEM"},
+		{"link config file", "config", true, "is a link"},
+		{"foreign owner config file", "config", false, "owned by an account other than SYSTEM"},
+		{"link logs folder", "logs", true, "is a link"},
+		{"foreign owner logs folder", "logs", false, "owned by an account other than SYSTEM"},
+		{"link tmp folder", "tmp", true, "is a link"},
+		{"foreign owner tmp folder", "tmp", false, "owned by an account other than SYSTEM"},
+		{"link journal file", "journal", true, "is a link"},
+		{"foreign owner journal file", "journal", false, "owned by an account other than SYSTEM"},
+		{"link install-state file", "install-state", true, "is a link"},
+		{"foreign owner install-state file", "install-state", false, "owned by an account other than SYSTEM"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			configPath := setupInstallTest(t)
@@ -1403,21 +1449,51 @@ func TestUninstallRefusesLinkedOrForeignDataFolder(t *testing.T) {
 			if err := os.WriteFile(statePath, []byte("enabled-by-install\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
+			paths := map[string]string{
+				"data":          dataRoot,
+				"config":        configPath,
+				"logs":          filepath.Join(dataRoot, "logs"),
+				"tmp":           filepath.Join(dataRoot, "tmp"),
+				"journal":       filepath.Join(dataRoot, "journal.json"),
+				"install-state": statePath,
+			}
+			target := paths[tc.target]
+			switch tc.target {
+			case "logs", "tmp":
+				if err := os.MkdirAll(target, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			case "journal":
+				if err := os.WriteFile(target, []byte("{}"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			beforeConfig, err := os.ReadFile(configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeState, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
 			runWindowsCommand = func(_ context.Context, name string, args ...string) ([]byte, error) {
 				t.Fatalf("uninstall ran a command before refusing: %s %v", name, args)
 				return nil, nil
 			}
 			if tc.link {
-				pathIsReparsePoint = func(path string) (bool, error) { return samePath(path, dataRoot), nil }
+				pathIsReparsePoint = func(path string) (bool, error) { return samePath(path, target), nil }
 			} else {
-				pathOwnerAllowed = func(path string) (bool, error) { return !samePath(path, dataRoot), nil }
+				pathOwnerAllowed = func(path string) (bool, error) { return !samePath(path, target), nil }
 			}
-			err := uninstallPlatform()
+			err = uninstallPlatform()
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("uninstallPlatform() error = %v, want %q", err, tc.wantErr)
 			}
-			if _, statErr := os.Stat(statePath); statErr != nil {
-				t.Errorf("state file was removed before refusing: %v", statErr)
+			if after, readErr := os.ReadFile(statePath); readErr != nil || string(after) != string(beforeState) {
+				t.Errorf("state file changed before refusing: err=%v", readErr)
+			}
+			if after, readErr := os.ReadFile(configPath); readErr != nil || string(after) != string(beforeConfig) {
+				t.Errorf("config file changed before refusing: err=%v", readErr)
 			}
 		})
 	}

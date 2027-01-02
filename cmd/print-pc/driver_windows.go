@@ -21,9 +21,13 @@ func (winDriverVersion) DriverVersion(queue string) (uint32, error) {
 		return 0, err
 	}
 	defer closePrinter(h)
+	api, err := loadWinspool()
+	if err != nil {
+		return 0, err
+	}
 
 	var needed uint32
-	r1, _, _ := procWinspoolGetPrinterDriverW.Call(
+	r1, _, _ := api.getPrinterDriverW.Call(
 		uintptr(h),
 		0,
 		2,
@@ -39,7 +43,7 @@ func (winDriverVersion) DriverVersion(queue string) (uint32, error) {
 	}
 
 	buf := make([]byte, needed)
-	r1, _, e1 := procWinspoolGetPrinterDriverW.Call(
+	r1, _, e1 := api.getPrinterDriverW.Call(
 		uintptr(h),
 		0,
 		2,

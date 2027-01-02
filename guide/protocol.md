@@ -567,10 +567,13 @@ On the print PC, install and uninstall only touch `C:\Program Files\Open Print
 Room` and `%ProgramData%\Open Print Room`. Before reading the config, changing
 rights or removing anything, they refuse a link (junction, symlink or mount
 point) or a path owned by an account other than SYSTEM or Administrators,
-anywhere in those trees. `winspool.drv` is loaded only from
-`%SystemRoot%\System32`. `print-pc -uninstall-all` asks first, then removes the
-service and restores the event log, removes the data folder and program files
-with a bounded self-delete, and removes the Installed apps entry
+anywhere in those trees. `winspool.drv` is loaded only from the Windows system
+folder (System32) reported by `GetSystemDirectoryW`, never from an environment
+variable; if Windows cannot report the folder the load fails closed.
+`print-pc -uninstall-all` asks first, then removes the service and restores the
+event log, removes the data folder and program files, waits for the bounded
+self-delete and verifies the program files are gone, and removes the Installed
+apps entry
 (`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\OpenPrintRoom`,
 display name and publisher `Open Print Room`) last. Any error is shown in a
 window and returned; an earlier failure keeps the entry.

@@ -104,8 +104,14 @@ func newUninstallAllEnv(t *testing.T) *uninstallAllEnv {
 	})
 	installDir = installRoot
 	executablePath = func() (string, error) { return env.exe, nil }
-	startSelfDelete = func(string, string) error {
+	startSelfDelete = func(exe, dir string) error {
 		env.steps = append(env.steps, "self-delete")
+		if err := os.Remove(exe); err != nil {
+			return err
+		}
+		if err := os.Remove(dir); err != nil {
+			return err
+		}
 		return nil
 	}
 	confirmUninstallFunc = func() bool {
@@ -171,8 +177,11 @@ func TestUninstallAllRemovesEverythingAndRegistryLast(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(env.installRoot, "old.exe")); !os.IsNotExist(err) {
 				t.Errorf("old program file remains when the registry entry is removed: %v", err)
 			}
-			if _, err := os.Stat(env.exe); err != nil {
-				t.Errorf("running program was removed before the registry entry: %v", err)
+			if _, err := os.Stat(env.exe); !os.IsNotExist(err) {
+				t.Errorf("running program remains when the registry entry is removed: %v", err)
+			}
+			if _, err := os.Stat(env.installRoot); !os.IsNotExist(err) {
+				t.Errorf("install folder remains when the registry entry is removed: %v", err)
 			}
 			return nil, nil, true
 		}
@@ -218,6 +227,114 @@ func TestUninstallAllFailureKeepsRegistryAndShowsErrorWindow(t *testing.T) {
 		if strings.HasPrefix(call, "reg.exe") {
 			t.Errorf("registry was touched although an earlier step failed: %q", call)
 		}
+	}
+}
+
+func TestUninstallAllKeepsRegistryWhenSelfDeleteFails(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(exe, dir string) error
+	}{
+		{"helper returns an error", func(string, string) error {
+			return errors.New("self-delete failed")
+		}},
+		{"program file remains", func(string, string) error {
+			return nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newUninstallAllEnv(t)
+			startSelfDelete = func(exe, dir string) error {
+				env.steps = append(env.steps, "self-delete")
+				return tc.run(exe, dir)
+			}
+			runWindowsCommand = recordingRunner(env, nil)
+			removed, err := uninstallAllWith(context.Background(), true)
+			if err == nil || removed || !strings.Contains(err.Error(), "cannot finish removing") {
+				t.Fatalf("uninstallAllWith() = %v, %v, want false and a program files error", removed, err)
+			}
+			if len(env.dialogs) != 1 || !strings.Contains(env.dialogs[0], "cannot finish removing") {
+				t.Fatalf("error windows = %v, want one window with the error", env.dialogs)
+			}
+			for _, call := range env.calls {
+				if strings.HasPrefix(call, "reg.exe") {
+					t.Errorf("registry was touched although self-delete failed: %q", call)
+				}
+			}
+			if _, statErr := os.Stat(env.exe); statErr != nil {
+				t.Errorf("program file was removed although self-delete failed: %v", statErr)
+			}
+		})
+	}
+}
+
+func TestUninstallAllRefusesLinkedOrForeignProtectedPath(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		target  string
+		link    bool
+		wantErr string
+	}{
+		{"link data folder", "data", true, "is a link"},
+		{"foreign owner data folder", "data", false, "owned by an account other than SYSTEM"},
+		{"link install folder", "install", true, "is a link"},
+		{"foreign owner install folder", "install", false, "owned by an account other than SYSTEM"},
+		{"link config file", "config", true, "is a link"},
+		{"foreign owner config file", "config", false, "owned by an account other than SYSTEM"},
+		{"link logs folder", "logs", true, "is a link"},
+		{"foreign owner logs folder", "logs", false, "owned by an account other than SYSTEM"},
+		{"link tmp folder", "tmp", true, "is a link"},
+		{"foreign owner tmp folder", "tmp", false, "owned by an account other than SYSTEM"},
+		{"link journal file", "journal", true, "is a link"},
+		{"foreign owner journal file", "journal", false, "owned by an account other than SYSTEM"},
+		{"link install-state file", "install-state", true, "is a link"},
+		{"foreign owner install-state file", "install-state", false, "owned by an account other than SYSTEM"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newUninstallAllEnv(t)
+			paths := map[string]string{
+				"data":          env.dataRoot,
+				"install":       env.installRoot,
+				"config":        filepath.Join(env.dataRoot, "config"),
+				"logs":          filepath.Join(env.dataRoot, "logs"),
+				"tmp":           filepath.Join(env.dataRoot, "tmp"),
+				"journal":       filepath.Join(env.dataRoot, "journal.json"),
+				"install-state": filepath.Join(env.dataRoot, "print-pc-install-state"),
+			}
+			target := paths[tc.target]
+			switch tc.target {
+			case "logs", "tmp":
+				if err := os.MkdirAll(target, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			case "journal":
+				if err := os.WriteFile(target, []byte("{}"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runWindowsCommand = func(_ context.Context, name string, args ...string) ([]byte, error) {
+				t.Fatalf("uninstall-all ran a command before refusing: %s %v", name, args)
+				return nil, nil
+			}
+			if tc.link {
+				pathIsReparsePoint = func(path string) (bool, error) { return samePath(path, target), nil }
+			} else {
+				pathOwnerAllowed = func(path string) (bool, error) { return !samePath(path, target), nil }
+			}
+			removed, err := uninstallAllWith(context.Background(), true)
+			if err == nil || removed || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("uninstallAllWith() = %v, %v, want false and %q", removed, err, tc.wantErr)
+			}
+			if len(env.dialogs) != 1 || !strings.Contains(env.dialogs[0], tc.wantErr) {
+				t.Fatalf("error windows = %v, want one window with %q", env.dialogs, tc.wantErr)
+			}
+			if _, statErr := os.Stat(env.exe); statErr != nil {
+				t.Errorf("program file was removed before refusing: %v", statErr)
+			}
+			if _, statErr := os.Stat(filepath.Join(env.dataRoot, "config")); statErr != nil {
+				t.Errorf("config file was removed before refusing: %v", statErr)
+			}
+		})
 	}
 }
 

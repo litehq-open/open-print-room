@@ -5,9 +5,9 @@ package main
 import (
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -16,38 +16,101 @@ var (
 	winspoolKernel32DLL     = syscall.NewLazyDLL("kernel32.dll")
 	procGetSystemDirectoryW = winspoolKernel32DLL.NewProc("GetSystemDirectoryW")
 
-	winspoolDLL = syscall.NewLazyDLL(winspoolLibraryPath())
+	// callGetSystemDirectoryW is a variable so tests can inject the API result.
+	callGetSystemDirectoryW = func(buffer *uint16, size uint32) (uint32, error) {
+		n, _, e1 := procGetSystemDirectoryW.Call(
+			uintptr(unsafe.Pointer(buffer)),
+			uintptr(size),
+		)
+		if errno, ok := e1.(syscall.Errno); ok && errno != 0 {
+			return uint32(n), errno
+		}
+		return uint32(n), nil
+	}
 
-	procWinspoolOpenPrinterW      = winspoolDLL.NewProc("OpenPrinterW")
-	procWinspoolClosePrinter      = winspoolDLL.NewProc("ClosePrinter")
-	procWinspoolGetPrinterDriverW = winspoolDLL.NewProc("GetPrinterDriverW")
-	procWinspoolStartDocPrinterW  = winspoolDLL.NewProc("StartDocPrinterW")
-	procWinspoolStartPagePrinter  = winspoolDLL.NewProc("StartPagePrinter")
-	procWinspoolWritePrinter      = winspoolDLL.NewProc("WritePrinter")
-	procWinspoolEndPagePrinter    = winspoolDLL.NewProc("EndPagePrinter")
-	procWinspoolEndDocPrinter     = winspoolDLL.NewProc("EndDocPrinter")
+	winspoolMu    sync.Mutex
+	winspoolProcs *winspoolAPI
 )
 
-// system32Path returns System32 from the system itself, not the environment.
-func system32Path() string {
+type winspoolAPI struct {
+	dll               *syscall.LazyDLL
+	openPrinterW      *syscall.Proc
+	closePrinter      *syscall.Proc
+	getPrinterDriverW *syscall.Proc
+	startDocPrinterW  *syscall.Proc
+	startPagePrinter  *syscall.Proc
+	writePrinter      *syscall.Proc
+	endPagePrinter    *syscall.Proc
+	endDocPrinter     *syscall.Proc
+}
+
+// realGetSystemDirectory asks Windows for the system folder. It never reads
+// the environment, so a caller-controlled SystemRoot cannot choose the path.
+func realGetSystemDirectory() (string, error) {
 	buf := make([]uint16, 260)
-	n, _, _ := procGetSystemDirectoryW.Call(
-		uintptr(unsafe.Pointer(&buf[0])),
-		uintptr(len(buf)),
-	)
-	if n > 0 && int(n) < len(buf) {
-		return syscall.UTF16ToString(buf[:int(n)])
+	n, e1 := callGetSystemDirectoryW(&buf[0], uint32(len(buf)))
+	if n == 0 {
+		if errno, ok := e1.(syscall.Errno); ok && errno != 0 {
+			return "", fmt.Errorf("cannot locate the Windows system folder: %w", errno)
+		}
+		return "", errors.New("cannot locate the Windows system folder")
 	}
-	root := os.Getenv("SystemRoot")
-	if root == "" || !filepath.IsAbs(root) {
-		root = `C:\Windows`
+	if int(n) >= len(buf) {
+		return "", errors.New("the Windows system folder path is too long")
 	}
-	return filepath.Join(root, "System32")
+	return syscall.UTF16ToString(buf[:int(n)]), nil
+}
+
+// system32Path returns System32 from the system itself, not the environment.
+// It fails closed: there is no environment-derived fallback.
+func system32Path() (string, error) {
+	dir, err := realGetSystemDirectory()
+	if err != nil {
+		return "", err
+	}
+	if dir == "" || !filepath.IsAbs(dir) {
+		return "", errors.New("the Windows system folder is not an absolute path")
+	}
+	return dir, nil
 }
 
 // winspoolLibraryPath returns winspool.drv in System32, never beside the exe.
-func winspoolLibraryPath() string {
-	return filepath.Join(system32Path(), "winspool.drv")
+func winspoolLibraryPath() (string, error) {
+	dir, err := system32Path()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "winspool.drv"), nil
+}
+
+// loadWinspool loads winspool.drv from the system folder and returns its
+// procedures. A failure is returned and nothing is loaded.
+func loadWinspool() (*winspoolAPI, error) {
+	winspoolMu.Lock()
+	defer winspoolMu.Unlock()
+	if winspoolProcs != nil {
+		return winspoolProcs, nil
+	}
+	path, err := winspoolLibraryPath()
+	if err != nil {
+		return nil, err
+	}
+	dll := syscall.NewLazyDLL(path)
+	if err := dll.Load(); err != nil {
+		return nil, fmt.Errorf("cannot load winspool from %s: %w", path, err)
+	}
+	winspoolProcs = &winspoolAPI{
+		dll:               dll,
+		openPrinterW:      dll.NewProc("OpenPrinterW"),
+		closePrinter:      dll.NewProc("ClosePrinter"),
+		getPrinterDriverW: dll.NewProc("GetPrinterDriverW"),
+		startDocPrinterW:  dll.NewProc("StartDocPrinterW"),
+		startPagePrinter:  dll.NewProc("StartPagePrinter"),
+		writePrinter:      dll.NewProc("WritePrinter"),
+		endPagePrinter:    dll.NewProc("EndPagePrinter"),
+		endDocPrinter:     dll.NewProc("EndDocPrinter"),
+	}
+	return winspoolProcs, nil
 }
 
 func openPrinter(queue string) (syscall.Handle, error) {
@@ -55,8 +118,12 @@ func openPrinter(queue string) (syscall.Handle, error) {
 	if err != nil {
 		return 0, fmt.Errorf("printer name is not valid: %w", err)
 	}
+	api, err := loadWinspool()
+	if err != nil {
+		return 0, err
+	}
 	var h syscall.Handle
-	r1, _, e1 := procWinspoolOpenPrinterW.Call(
+	r1, _, e1 := api.openPrinterW.Call(
 		uintptr(unsafe.Pointer(name)),
 		uintptr(unsafe.Pointer(&h)),
 		0,
@@ -72,9 +139,14 @@ func openPrinter(queue string) (syscall.Handle, error) {
 }
 
 func closePrinter(h syscall.Handle) {
-	if h != 0 {
-		procWinspoolClosePrinter.Call(uintptr(h))
+	if h == 0 {
+		return
 	}
+	api, err := loadWinspool()
+	if err != nil {
+		return
+	}
+	api.closePrinter.Call(uintptr(h))
 }
 
 func winspoolError(action string, e1 error) error {

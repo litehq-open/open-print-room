@@ -60,7 +60,9 @@ func TestSecureProtectedDirectoryCreatesBeforeACL(t *testing.T) {
 
 func TestSecureProtectedDirectoryRefusesExistingPermissiveACL(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "existing")
-	if err := os.Mkdir(path, 0o700); err != nil { t.Fatal(err) }
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	runICACLS(t, path, "/grant", "*S-1-5-32-545:(W)")
 	err := secureProtectedDirectory(path)
 	if err == nil || !strings.Contains(err.Error(), "icacls") {
@@ -84,7 +86,13 @@ func TestRollbackInstallRemovesStateServiceAndLogChange(t *testing.T) {
 		calls = append(calls, name+" "+strings.Join(args, " "))
 		return nil, nil
 	}
-	rollbackInstall(context.Background(), runner, true, nil, true, false, false, statePath)
+	rollbackInstall(runner, installRollback{
+		serviceCreated: true,
+		logChanged:     true,
+		wasEnabled:     false,
+		stateExisted:   false,
+		statePath:      statePath,
+	})
 	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
 		t.Fatalf("state file remains after rollback: %v", err)
 	}
@@ -102,8 +110,17 @@ func TestRollbackInstallRestoresExistingServiceConfiguration(t *testing.T) {
 		calls = append(calls, name+" "+strings.Join(args, " "))
 		return nil, nil
 	}
-	prior := &serviceConfig{binPath: `"C:\old path\print-pc.exe" -config "C:\old\print-pc.json"`, start: "demand"}
-	rollbackInstall(context.Background(), runner, false, prior, true, false, true, filepath.Join(t.TempDir(), "state"))
+	prior := &serviceConfig{
+		binPath: `"C:\old path\print-pc.exe" -config "C:\old\print-pc.json"`,
+		start:   "demand",
+	}
+	rollbackInstall(runner, installRollback{
+		priorService: prior,
+		logChanged:   true,
+		wasEnabled:   false,
+		stateExisted: true,
+		statePath:    filepath.Join(t.TempDir(), "state"),
+	})
 	joined := strings.Join(calls, "\n")
 	want := "sc.exe config " + serviceName + " binPath= " + prior.binPath + " start= demand"
 	if !strings.Contains(joined, want) {
@@ -149,6 +166,51 @@ func TestQueryServiceConfig(t *testing.T) {
 	}
 }
 
+func TestPrintLogEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		output  string
+		err     error
+		want    bool
+		wantErr bool
+	}{
+		{
+			name:   "enabled",
+			output: "Log: Microsoft-Windows-PrintService/Operational\r\n  Enabled: true\r\n",
+			want:   true,
+		},
+		{
+			name:   "disabled",
+			output: "Log: Microsoft-Windows-PrintService/Operational\r\n  Enabled: false\r\n",
+			want:   false,
+		},
+		{
+			name:    "command error",
+			err:     errors.New("wevtutil failed"),
+			want:    false,
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldRunner := runWindowsCommand
+			t.Cleanup(func() { runWindowsCommand = oldRunner })
+			runWindowsCommand = func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if name != wevtutilPath() || len(args) < 2 || args[0] != "gl" {
+					return nil, errors.New("unexpected command")
+				}
+				return []byte(tc.output), tc.err
+			}
+			got, err := printLogEnabled(context.Background())
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("printLogEnabled() error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if got != tc.want {
+				t.Errorf("printLogEnabled() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func setupInstallTest(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
@@ -182,9 +244,19 @@ func setupInstallTest(t *testing.T) string {
 	return configPath
 }
 
-func installTestRunner(calls *[]string, existing bool, failLog, failStart bool, priorBin string) commandRunner {
-	return func(_ context.Context, name string, args ...string) ([]byte, error) {
+func installTestRunner(calls *[]string, existing, running, failLog, failStart bool, priorBin string) commandRunner {
+	serviceInstalled := existing
+	binPath := priorBin
+	startType := "demand"
+	if !existing {
+		binPath = ""
+		startType = ""
+	}
+	return func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		*calls = append(*calls, name+" "+strings.Join(args, " "))
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		switch {
 		case name == "icacls.exe":
 			return nil, nil
@@ -194,19 +266,42 @@ func installTestRunner(calls *[]string, existing bool, failLog, failStart bool, 
 				if existing {
 					return nil, errors.New("service already exists")
 				}
+				serviceInstalled = true
+				binPath = scArgValue(args, "binPath=")
+				startType = scArgValue(args, "start=")
 				return nil, nil
 			case "qc":
-				return []byte("SERVICE_NAME: " + serviceName + "\r\n        START_TYPE         : 3   DEMAND_START\r\n        BINARY_PATH_NAME   : " + priorBin + "\r\n"), nil
+				if !serviceInstalled {
+					return nil, errors.New("service does not exist")
+				}
+				return []byte(serviceConfigOutput(binPath, startType)), nil
 			case "config":
+				if !serviceInstalled {
+					return nil, errors.New("service does not exist")
+				}
+				binPath = scArgValue(args, "binPath=")
+				startType = scArgValue(args, "start=")
 				return nil, nil
 			case "start":
 				if failStart {
 					return nil, errors.New("start failed")
 				}
+				running = true
 				return nil, nil
 			case "query":
-				return []byte("STATE : 1 STOPPED"), nil
-			case "stop", "delete":
+				if !serviceInstalled {
+					return []byte("FAILED 1060: The specified service does not exist as an installed service."), errors.New("exit status 1060")
+				}
+				if running {
+					return []byte("STATE              : 4  RUNNING"), nil
+				}
+				return []byte("STATE              : 1  STOPPED"), nil
+			case "stop":
+				running = false
+				return nil, nil
+			case "delete":
+				serviceInstalled = false
+				running = false
 				return nil, nil
 			}
 		case strings.HasSuffix(strings.ToLower(name), "wevtutil.exe") && len(args) > 0:
@@ -224,6 +319,32 @@ func installTestRunner(calls *[]string, existing bool, failLog, failStart bool, 
 	}
 }
 
+func serviceConfigOutput(binPath, startType string) string {
+	start := "3   DEMAND_START"
+	if startType == "auto" {
+		start = "2   AUTO_START"
+	}
+	return "SERVICE_NAME: " + serviceName + "\r\n        START_TYPE         : " + start + "\r\n        BINARY_PATH_NAME   : " + binPath + "\r\n"
+}
+
+func scArgValue(args []string, key string) string {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == key {
+			return args[i+1]
+		}
+	}
+	return ""
+}
+
+func callIndex(calls []string, want string) int {
+	for i, call := range calls {
+		if call == want {
+			return i
+		}
+	}
+	return -1
+}
+
 func TestInstallPlatformRollsBackNewServiceFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -235,7 +356,7 @@ func TestInstallPlatformRollsBackNewServiceFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			configPath := setupInstallTest(t)
 			var calls []string
-			runWindowsCommand = installTestRunner(&calls, false, tc.failLog, !tc.failLog, "")
+			runWindowsCommand = installTestRunner(&calls, false, false, tc.failLog, !tc.failLog, "")
 			if err := installPlatform(configPath); err == nil {
 				t.Fatal("installPlatform() = nil, want error")
 			}
@@ -259,6 +380,112 @@ func TestInstallPlatformRollsBackNewServiceFailure(t *testing.T) {
 	}
 }
 
+func TestInstallPlatformRollbackUsesFreshContext(t *testing.T) {
+	configPath := setupInstallTest(t)
+	installCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var calls []string
+	var refused []string
+	var rollbackCalls []string
+	fake := installTestRunner(&calls, false, false, false, true, "")
+	runWindowsCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if ctx.Err() != nil {
+			refused = append(refused, name+" "+strings.Join(args, " "))
+			return nil, ctx.Err()
+		}
+		if name == "sc.exe" && len(args) > 0 && args[0] == "start" {
+			calls = append(calls, name+" "+strings.Join(args, " "))
+			cancel()
+			return nil, context.DeadlineExceeded
+		}
+		out, err := fake(ctx, name, args...)
+		if name == "sc.exe" && len(args) > 0 && (args[0] == "stop" || args[0] == "delete") {
+			rollbackCalls = append(rollbackCalls, name+" "+strings.Join(args, " "))
+		}
+		if strings.HasSuffix(strings.ToLower(name), "wevtutil.exe") && len(args) > 2 && args[0] == "sl" && args[2] == "/e:false" {
+			rollbackCalls = append(rollbackCalls, name+" "+strings.Join(args, " "))
+		}
+		return out, err
+	}
+	if err := installWithContext(installCtx, configPath); err == nil {
+		t.Fatal("installWithContext() = nil, want error")
+	}
+	for _, call := range refused {
+		for _, want := range []string{"sc.exe stop", "sc.exe delete", "/e:false"} {
+			if strings.Contains(call, want) {
+				t.Errorf("rollback command ran on the expired install context: %q", call)
+			}
+		}
+	}
+	joined := strings.Join(rollbackCalls, "\n")
+	for _, want := range []string{
+		"sc.exe stop " + serviceName,
+		"sc.exe delete " + serviceName,
+		"sl " + printServiceLog + " /e:false",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("rollback calls %q do not contain %q", joined, want)
+		}
+	}
+	if _, statErr := os.Stat(installStatePath()); !os.IsNotExist(statErr) {
+		t.Errorf("state file remains after rollback: %v", statErr)
+	}
+}
+
+func TestInstallPlatformSavesLogStateBeforeEnabling(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		logEnabled bool
+		wantState  string
+	}{
+		{"log disabled", false, "enabled-by-install\n"},
+		{"log already enabled", true, "already-enabled\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configPath := setupInstallTest(t)
+			var calls []string
+			fake := installTestRunner(&calls, false, false, false, false, "")
+			var stateWhenEnabled string
+			var sawEnable bool
+			runWindowsCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				if strings.HasSuffix(strings.ToLower(name), "wevtutil.exe") && len(args) > 0 && args[0] == "gl" {
+					calls = append(calls, name+" "+strings.Join(args, " "))
+					if tc.logEnabled {
+						return []byte("Log: Microsoft-Windows-PrintService/Operational\r\n  Enabled: true\r\n"), nil
+					}
+					return []byte("Log: Microsoft-Windows-PrintService/Operational\r\n  Enabled: false\r\n"), nil
+				}
+				if strings.HasSuffix(strings.ToLower(name), "wevtutil.exe") && len(args) > 0 && args[0] == "sl" {
+					sawEnable = true
+					data, err := os.ReadFile(installStatePath())
+					if err != nil {
+						t.Errorf("install state not saved before enabling log: %v", err)
+					} else {
+						stateWhenEnabled = string(data)
+					}
+				}
+				return fake(ctx, name, args...)
+			}
+			if err := installPlatform(configPath); err != nil {
+				t.Fatalf("installPlatform() = %v, want nil", err)
+			}
+			if !sawEnable {
+				t.Fatal("install did not enable the event log")
+			}
+			if stateWhenEnabled != tc.wantState {
+				t.Errorf("state saved before enabling = %q, want %q", stateWhenEnabled, tc.wantState)
+			}
+			data, err := os.ReadFile(installStatePath())
+			if err != nil {
+				t.Fatalf("read saved log state after install: %v", err)
+			}
+			if string(data) != tc.wantState {
+				t.Errorf("saved log state after install = %q, want %q", data, tc.wantState)
+			}
+		})
+	}
+}
+
 func TestInstallPlatformLocksProtectedPathsAgainstExplicitNonAdminGrants(t *testing.T) {
 	configPath := setupInstallTest(t)
 	dataDir := filepath.Dir(configPath)
@@ -272,7 +499,7 @@ func TestInstallPlatformLocksProtectedPathsAgainstExplicitNonAdminGrants(t *test
 		}
 	}
 	var calls []string
-	fake := installTestRunner(&calls, false, false, false, "")
+	fake := installTestRunner(&calls, false, false, false, false, "")
 	runWindowsCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		if name == "icacls.exe" {
 			return exec.CommandContext(ctx, name, args...).CombinedOutput()
@@ -311,7 +538,7 @@ func TestInstallPlatformRestoresExistingServiceOnLaterFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			configPath := setupInstallTest(t)
 			var calls []string
-			runWindowsCommand = installTestRunner(&calls, true, tc.failLog, !tc.failLog, prior)
+			runWindowsCommand = installTestRunner(&calls, true, false, tc.failLog, !tc.failLog, prior)
 			if err := installPlatform(configPath); err == nil {
 				t.Fatal("installPlatform() = nil, want error")
 			}
@@ -333,6 +560,189 @@ func TestInstallPlatformRestoresExistingServiceOnLaterFailure(t *testing.T) {
 			}
 			if _, statErr := os.Stat(installStatePath()); !os.IsNotExist(statErr) {
 				t.Errorf("state file remains after rollback: %v", statErr)
+			}
+		})
+	}
+}
+
+func TestInstallPlatformStopsAndStartsRunningService(t *testing.T) {
+	prior := `"C:\old\print-pc.exe" -config "C:\old\print-pc.json"`
+	configPath := setupInstallTest(t)
+	var calls []string
+	runWindowsCommand = installTestRunner(&calls, true, true, false, false, prior)
+	if err := installPlatform(configPath); err != nil {
+		t.Fatalf("installPlatform() = %v, want nil", err)
+	}
+	newBin := serviceBinaryPath(filepath.Join(installDir, "print-pc.exe"), configPath)
+	stopIndex := callIndex(calls, "sc.exe stop "+serviceName)
+	configIndex := callIndex(calls, "sc.exe config "+serviceName+" binPath= "+newBin+" start= auto")
+	startIndex := callIndex(calls, "sc.exe start "+serviceName)
+	if stopIndex < 0 {
+		t.Fatalf("install did not stop the running service: %q", calls)
+	}
+	if configIndex < 0 {
+		t.Fatalf("install did not reconfigure the service: %q", calls)
+	}
+	if startIndex < 0 {
+		t.Fatalf("install did not start the service: %q", calls)
+	}
+	if !(stopIndex < configIndex && configIndex < startIndex) {
+		t.Fatalf("install order stop=%d config=%d start=%d, want stop before config before start: %q", stopIndex, configIndex, startIndex, calls)
+	}
+}
+
+func TestInstallPlatformFailsWhenServiceDoesNotRunNewConfig(t *testing.T) {
+	prior := `"C:\old\print-pc.exe" -config "C:\old\print-pc.json"`
+	configPath := setupInstallTest(t)
+	var calls []string
+	fake := installTestRunner(&calls, true, true, false, false, prior)
+	runWindowsCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "sc.exe" && len(args) > 0 && args[0] == "qc" {
+			calls = append(calls, name+" "+strings.Join(args, " "))
+			return []byte(serviceConfigOutput(prior, "demand")), nil
+		}
+		return fake(ctx, name, args...)
+	}
+	err := installPlatform(configPath)
+	if err == nil {
+		t.Fatal("installPlatform() = nil, want error")
+	}
+	if !strings.Contains(err.Error(), "not running the new configuration") {
+		t.Errorf("installPlatform() error = %v, want new configuration failure", err)
+	}
+	joined := strings.Join(calls, "\n")
+	wantRestore := "sc.exe config " + serviceName + " binPath= " + prior + " start= demand"
+	if !strings.Contains(joined, wantRestore) {
+		t.Errorf("rollback calls %q do not restore prior configuration %q", joined, wantRestore)
+	}
+	if !strings.Contains(joined, "sc.exe start "+serviceName) {
+		t.Errorf("rollback calls %q do not restart the previously running service", joined)
+	}
+}
+
+func TestUninstallPlatformRestoresLogState(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		state         string
+		statePresent  bool
+		deleteErr     error
+		queryOutput   string
+		queryErr      error
+		wantErr       bool
+		wantLogOff    bool
+		wantStateKept bool
+	}{
+		{
+			name:         "enabled by install",
+			state:        "enabled-by-install\n",
+			statePresent: true,
+			wantLogOff:   true,
+		},
+		{
+			name:         "already enabled",
+			state:        "already-enabled\n",
+			statePresent: true,
+			wantLogOff:   false,
+		},
+		{
+			name:         "missing state",
+			statePresent: false,
+			wantLogOff:   false,
+		},
+		{
+			name:         "service absent 1060 repeat",
+			statePresent: false,
+			deleteErr:    errors.New("exit status 1060"),
+			queryOutput:  "FAILED 1060: The specified service does not exist as an installed service.",
+			queryErr:     errors.New("exit status 1060"),
+			wantLogOff:   false,
+		},
+		{
+			name:         "service absent 1060 restores saved state",
+			state:        "enabled-by-install\n",
+			statePresent: true,
+			deleteErr:    errors.New("exit status 1060"),
+			queryOutput:  "FAILED 1060: The specified service does not exist as an installed service.",
+			queryErr:     errors.New("exit status 1060"),
+			wantLogOff:   true,
+		},
+		{
+			name:          "delete fails and query fails",
+			state:         "enabled-by-install\n",
+			statePresent:  true,
+			deleteErr:     errors.New("access denied"),
+			queryErr:      errors.New("query failed"),
+			wantErr:       true,
+			wantStateKept: true,
+		},
+		{
+			name:          "delete fails and query reports other error",
+			state:         "enabled-by-install\n",
+			statePresent:  true,
+			deleteErr:     errors.New("access denied"),
+			queryOutput:   "FAILED 5: Access is denied.",
+			wantErr:       true,
+			wantStateKept: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("ProgramData", filepath.Join(root, "programdata"))
+			statePath := installStatePath()
+			if tc.statePresent {
+				if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(statePath, []byte(tc.state), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			oldRunner := runWindowsCommand
+			t.Cleanup(func() { runWindowsCommand = oldRunner })
+			var calls []string
+			runWindowsCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				calls = append(calls, name+" "+strings.Join(args, " "))
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				switch {
+				case name == "sc.exe" && len(args) > 0:
+					switch args[0] {
+					case "stop":
+						return nil, nil
+					case "delete":
+						if tc.deleteErr != nil {
+							return []byte("delete failed"), tc.deleteErr
+						}
+						return nil, nil
+					case "query":
+						if tc.queryErr != nil || tc.queryOutput != "" {
+							return []byte(tc.queryOutput), tc.queryErr
+						}
+						return []byte("STATE              : 1  STOPPED"), nil
+					}
+				case strings.HasSuffix(strings.ToLower(name), "wevtutil.exe") && len(args) > 0 && args[0] == "sl":
+					return nil, nil
+				}
+				return nil, errors.New("unexpected command: " + name + " " + strings.Join(args, " "))
+			}
+			err := uninstallPlatform()
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("uninstallPlatform() error = %v, wantErr %v", err, tc.wantErr)
+			}
+			joined := strings.Join(calls, "\n")
+			wantLogCall := "sl " + printServiceLog + " /e:false"
+			if hasLogOff := strings.Contains(joined, wantLogCall); hasLogOff != tc.wantLogOff {
+				t.Errorf("log restore called = %v, want %v; calls %q", hasLogOff, tc.wantLogOff, joined)
+			}
+			_, statErr := os.Stat(statePath)
+			stateExists := statErr == nil
+			if tc.wantStateKept {
+				if !stateExists {
+					t.Errorf("state file was removed after failed uninstall")
+				}
+			} else if stateExists {
+				t.Errorf("state file remains after uninstall")
 			}
 		})
 	}

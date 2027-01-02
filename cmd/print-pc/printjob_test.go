@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/litehq-open/open-print-room/internal/protocol"
 )
@@ -111,10 +112,14 @@ type fakeSpooler struct {
 	dataType string
 	data     []byte
 	err      error
+	delay    time.Duration
 }
 
 func (f *fakeSpooler) Spool(queue, docName, dataType string, data []byte) error {
 	f.calls++
+	if f.delay > 0 {
+		time.Sleep(f.delay)
+	}
 	f.queue = queue
 	f.docName = docName
 	f.dataType = dataType

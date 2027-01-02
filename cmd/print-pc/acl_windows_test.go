@@ -247,6 +247,9 @@ func TestAceDisallowedRead(t *testing.T) {
 		{"write access for Everyone", buildACE(accessAllowedAceType, writeOnly, sidEveryone), true, true},
 		{"directory delete child for Everyone", buildACE(accessAllowedAceType, fileDeleteChild, sidEveryone), true, true},
 		{"synchronize for Everyone", buildACE(accessAllowedAceType, synchronize, sidEveryone), true, true},
+		{"generic execute for Everyone", buildACE(accessAllowedAceType, genericExecute, sidEveryone), true, true},
+		{"generic execute for Users", buildACE(accessAllowedAceType, genericExecute, sidUsers), true, true},
+		{"system security for Everyone", buildACE(accessAllowedAceType, accessSystemSecurity, sidEveryone), true, true},
 		{"deny Everyone", buildACE(accessDeniedAceType, read, sidEveryone), false, true},
 		{"callback allow Everyone", buildACE(accessAllowedCallbackAceType, read, sidEveryone), true, true},
 		{"callback allow SYSTEM", buildACE(accessAllowedCallbackAceType, read, sidSystem), false, true},
@@ -354,6 +357,21 @@ func TestCheckTokenFileACL(t *testing.T) {
 		})
 	}
 
+	t.Run("Users with generic execute refused", func(t *testing.T) {
+		path := newConfigFile(t)
+		lockToAllowedAccounts(t, path)
+		setOwner(t, path, "*S-1-5-18")
+		runICACLS(t, path, "/grant", "*S-1-5-32-545:(GE)")
+
+		err := CheckTokenFileACL(path)
+		if err == nil {
+			t.Fatalf("CheckTokenFileACL(Users has generic execute) = nil, want refusal\n%s", icaclsListing(path))
+		}
+		if !strings.Contains(err.Error(), "icacls") {
+			t.Errorf("refusal error = %q, want it to name the icacls command", err)
+		}
+	})
+
 	for _, tc := range []struct {
 		name      string
 		directory bool
@@ -395,6 +413,34 @@ func TestCheckTokenFileACL(t *testing.T) {
 			t.Fatalf("CheckTokenFileACL(Everyone and Users can read) = nil, want refusal\n%s", icaclsListing(path))
 		}
 		fix := fixCommand(t, err)
+		cmd := exec.Command("cmd")
+		cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `cmd /C ` + fix}
+		out, runErr := cmd.CombinedOutput()
+		if runErr != nil {
+			t.Fatalf("printed fix %q failed: %v: %s\n%s", fix, runErr, out, icaclsListing(path))
+		}
+		if err := CheckTokenFileACL(path); err != nil {
+			t.Errorf("CheckTokenFileACL(after printed fix) = %v, want nil\n%s", err, icaclsListing(path))
+		}
+	})
+
+	t.Run("printed fix repairs directory ACEs", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "protected")
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		lockToAllowedAccounts(t, path)
+		setOwner(t, path, "*S-1-5-18")
+		runICACLS(t, path, "/grant", "*S-1-1-0:(R)")
+
+		err := CheckTokenFileACL(path)
+		if err == nil {
+			t.Fatalf("CheckTokenFileACL(directory readable by Everyone) = nil, want refusal\n%s", icaclsListing(path))
+		}
+		fix := fixCommand(t, err)
+		if !strings.Contains(fix, "(OI)(CI)(F)") {
+			t.Fatalf("directory fix command %q does not grant (OI)(CI)(F)", fix)
+		}
 		cmd := exec.Command("cmd")
 		cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `cmd /C ` + fix}
 		out, runErr := cmd.CombinedOutput()

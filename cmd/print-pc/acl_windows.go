@@ -5,6 +5,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os"
 	"syscall"
 	"unsafe"
 )
@@ -40,8 +41,8 @@ const (
 	fileReadEA                          = 0x00000008
 	fileWriteEA                         = 0x00000010
 	fileAppendData                      = 0x00000004
-	fileExecute                          = 0x00000020
-	fileDeleteChild                      = 0x00000040
+	fileExecute                         = 0x00000020
+	fileDeleteChild                     = 0x00000040
 	fileReadAttributes                  = 0x00000080
 	fileWriteAttributes                 = 0x00000100
 	deleteAccess                        = 0x00010000
@@ -52,7 +53,13 @@ const (
 	genericRead                         = 0x80000000
 	genericWrite                        = 0x40000000
 	genericAll                          = 0x10000000
-	readAccessMask                      = fileReadData | fileWriteData | fileAppendData | fileExecute | fileDeleteChild | fileReadEA | fileWriteEA | fileReadAttributes | fileWriteAttributes | deleteAccess | readControl | writeDACL | writeOwner | synchronize | genericRead | genericWrite | genericAll
+	genericExecute                      = 0x20000000
+	accessSystemSecurity                = 0x01000000
+	readAccessMask                      = fileReadData | fileWriteData | fileAppendData |
+		fileExecute | fileDeleteChild | fileReadEA | fileWriteEA |
+		fileReadAttributes | fileWriteAttributes | deleteAccess | readControl |
+		writeDACL | writeOwner | synchronize | genericRead | genericWrite |
+		genericAll | genericExecute | accessSystemSecurity
 	allowedSIDRevision                  = 1
 	maxSIDSubAuthorities                = 15
 	ntAuthority                         = 5
@@ -199,9 +206,13 @@ func aceDisallowedRead(raw []byte) (disallowed bool, ok bool) {
 }
 
 func aclRefusal(path string) error {
+	permissions := "(F)"
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		permissions = "(OI)(CI)(F)"
+	}
 	return fmt.Errorf(
-		"the protected path is readable or writable by an account other than SYSTEM or Administrators; fix it with: icacls \"%s\" /reset && icacls \"%s\" /inheritance:r /grant:r \"*S-1-5-18:(F)\" \"*S-1-5-32-544:(F)\"",
-		path, path,
+		"the protected path is readable or writable by an account other than SYSTEM or Administrators; fix it with: icacls \"%s\" /reset && icacls \"%s\" /inheritance:r /grant:r \"*S-1-5-18:%s\" \"*S-1-5-32-544:%s\"",
+		path, path, permissions, permissions,
 	)
 }
 

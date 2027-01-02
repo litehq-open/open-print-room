@@ -571,12 +571,19 @@ anywhere in those trees. `winspool.drv` is loaded only from the Windows system
 folder (System32) reported by `GetSystemDirectoryW`, never from an environment
 variable; if Windows cannot report the folder the load fails closed.
 `print-pc -uninstall-all` asks first, then removes the service and restores the
-event log, removes the data folder and program files, waits for the bounded
-self-delete and verifies the program files are gone, and removes the Installed
-apps entry
+event log, removes the data folder, removes every program file except the
+running executable, and starts a detached cleanup helper from a fresh random
+temporary folder secured for SYSTEM and Administrators only before the copy is
+placed. The helper accepts only a numeric parent process id, finds the program
+and data folders itself, waits up to 60 seconds for `-uninstall-all` to exit,
+removes the remaining executable and the program folder, checks that both are
+gone, and only then removes the Installed apps entry
 (`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\OpenPrintRoom`,
-display name and publisher `Open Print Room`) last. Any error is shown in a
-window and returned; an earlier failure keeps the entry.
+display name and publisher `Open Print Room`); it removes its own copy and
+folder after it exits. Any error is shown in a window and returned; a failure
+before the entry is removed keeps the entry, and `-uninstall-all` keeps the
+entry when the helper cannot be started. Once the helper has started,
+`-uninstall-all` prints `Finishing removal.` and exits 0.
 
 Heartbeats carry the program `version`. The admin page shows each computer's
 printer name, its label when set, its version and last-seen time in the

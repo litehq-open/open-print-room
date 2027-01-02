@@ -1362,7 +1362,7 @@ func readIPPCollectionWire(wire []byte, pos int, count *int, depth int) (int, bo
 		if len(wire)-pos < 4 { return pos, false }
 		nameLen := int(binary.BigEndian.Uint16(wire[pos:])); pos += 2
 		if nameLen > len(wire)-pos { return pos, false }
-		name := wire[pos:pos+nameLen]; pos += nameLen
+		pos += nameLen
 		valueLen := int(binary.BigEndian.Uint16(wire[pos:])); pos += 2
 		if valueLen > len(wire)-pos { return pos, false }
 		value := wire[pos:pos+valueLen]; pos += valueLen

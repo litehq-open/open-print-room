@@ -1792,16 +1792,19 @@ func TestIPPCreateJobSendDocument(t *testing.T) {
 
 	// A replay identity is independent of job-id. A conflict must leave a
 	// different pending job available for a fresh request-id.
+	rateSafe()
 	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(4, "application/pdf"))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 	if id := ippResponseJobID(t, resp); id != 2 {
 		t.Fatalf("second Create-Job job-id = %d, want 2", id)
 	}
 	before = env.ippSnapshot()
+	rateSafe()
 	ippExpectDocStatus(t, env, token, ippSendDocumentRequest(2, 2, true, ""), pdf, ipp.StatusClientErrorBadRequest)
 	if after := env.ippSnapshot(); after.pending != before.pending || after.jobs != before.jobs || after.files != before.files {
 		t.Fatalf("different-job replay conflict changed state: before %+v after %+v", before, after)
 	}
+	rateSafe()
 	_, _, resp = ippDoDoc(t, env, token, ippSendDocumentRequest(5, 2, true, ""), pdf)
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 	if id := ippResponseJobID(t, resp); id != 2 {
@@ -1826,7 +1829,8 @@ func TestIPPCreateJobSendDocument(t *testing.T) {
 	}
 	env.ippAssertSnapshotUnchanged(before, "Create-Job retry")
 	// Same request-id, different options, is a conflicting retry.
-	rateSafe()
+	clock.Tick(2 * time.Minute)
+	sent = 0
 	ippExpectDocStatus(t, env, token, ippCreateJobRequest(1, "application/pdf", ippReqInteger("copies", 5)), nil, ipp.StatusClientErrorBadRequest)
 
 	// Missing or false last-document is refused and drops the pending job.
@@ -1983,15 +1987,15 @@ func TestIPPCreateJobPendingExpiry(t *testing.T) {
 	}
 	env.ippAssertNoTempFiles()
 
-	// The Create-Job replay record outlives the pending job, so an exact retry
-	// of Create-Job still answers with the same job-id.
+	// Expiry drops the Create-Job replay too, so a later request can reserve a
+	// new pending job instead of returning an unusable old job-id.
 	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(1, "application/pdf"))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
-	if id := ippResponseJobID(t, resp); id != 1 {
-		t.Errorf("Create-Job retry after expiry job-id = %d, want 1", id)
+	if id := ippResponseJobID(t, resp); id != 2 {
+		t.Errorf("Create-Job retry after expiry job-id = %d, want 2", id)
 	}
-	if snap := env.ippSnapshot(); snap.pending != 0 {
-		t.Errorf("Create-Job retry after expiry created a pending job: %+v", snap)
+	if snap := env.ippSnapshot(); snap.pending != 1 {
+		t.Errorf("Create-Job retry after expiry pending state = %+v, want one new pending job", snap)
 	}
 }
 
@@ -3216,8 +3220,8 @@ func TestIPPStatePersistsAcrossRestart(t *testing.T) {
 		t.Errorf("Print-Job retry after restart job-uri = %q, want %q", uri, printerURI+"/1")
 	}
 	env2.ippAssertSnapshotUnchanged(before, "Print-Job retry after restart")
-	if before.jobs != 1 || before.files != 1 || before.replays != 2 || before.pending != 0 || before.nextID != 3 {
-		t.Errorf("after restart snapshot = %+v, want 1 job, 1 file, 2 replays, 0 pending, next id 3", before)
+	if before.jobs != 1 || before.files != 1 || before.replays != 2 || before.pending != 1 || before.nextID != 3 {
+		t.Errorf("after restart snapshot = %+v, want 1 job, 1 file, 2 replays, 1 pending, next id 3", before)
 	}
 
 	// The job-id mapping survived: Get-Job-Attributes works for job 1.
@@ -3257,8 +3261,8 @@ func TestIPPStatePersistsAcrossRestart(t *testing.T) {
 	if id := ippResponseJobID(t, resp); id != 2 {
 		t.Errorf("Send-Document after Create-Job restart job-id = %d, want 2", id)
 	}
-	if snap := env2.ippSnapshot(); snap.pending != 0 || snap.jobs != 2 {
-		t.Errorf("after Send-Document following restart = %+v, want 0 pending, 2 jobs", snap)
+	if snap := env2.ippSnapshot(); snap.pending != 0 || snap.jobs != 3 {
+		t.Errorf("after Send-Document following restart = %+v, want 0 pending, 3 jobs", snap)
 	}
 	env2.ippAssertNoTempFiles()
 	env.ippAssertNoTempFiles()

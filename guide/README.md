@@ -9,6 +9,7 @@ This folder is the contract between the print service, the print PC, a connected
 | Print PC | the Windows PC beside the printer | outbound HTTPS only, never listens |
 | Connected system | the office software that knows who may print | HTTPS to `/connected/v1/...` |
 | Member | the person printing, in a browser | HTTPS pages at `/`, `/enter`, `/jobs` |
+| IPP client | a phone, computer or other IPP client | HTTPS IPP at `/print/{token}` |
 | Admin | the person who runs the service, in a browser | HTTPS pages at `/admin/...` |
 
 The service never calls the print PC or the connected system. The print PC makes the calls, so nothing outside needs a way into the building.
@@ -20,6 +21,7 @@ The service never calls the print PC or the connected system. The print PC makes
 - A file is private: the service never logs its name or its contents. The file is deleted once it has printed, failed for good or run out of time.
 - Never print twice: after a lost connection the print PC asks the service what happened before doing anything else. Only the member's "print again" makes a new job id.
 - PDF up to 50 MB. A locked or unreadable PDF is refused at upload in plain words.
+- A member can also print through a personal IPP address made in the admin page. The address is shown once and can be replaced or withdrawn.
 - Errors use `{"error":{"code":"...","message":"..."}}` with plain-word messages.
 - Every API path carries the `v1` prefix.
 
@@ -44,6 +46,8 @@ There are two ways in, both through `POST /enter` with the credential in the for
 2. **Personal link** in standalone mode. The admin makes a link per person; it can be reused until the admin withdraws it.
 
 Either way the service sets a member session cookie and sends the member to `GET /`. A pass is never accepted from a URL.
+
+An IPP client sends jobs directly to its personal printer address. The supported IPP operations, job rules and printer attributes are in [protocol.md](protocol.md#35-ipp-personal-printer-address).
 
 ## How a job runs
 

@@ -841,19 +841,26 @@ func collMemberNested(name string, body []byte) []byte {
 	return b
 }
 
-func mediaSizeBody(x, y int) []byte {
+func mediaSizeMembers(x, y int) []byte {
 	body := collMemberValue("x-dimension", ipp.TagInteger, be32(x))
 	body = append(body, collMemberValue("y-dimension", ipp.TagInteger, be32(y))...)
 	return body
 }
 
+func mediaSizeBody(x, y int) []byte {
+	body := mediaSizeMembers(x, y)
+	body = append(body, byte(ipp.TagEndCollection), 0, 0, 0, 0)
+	return body
+}
+
 func mediaColBody(x, y int) []byte {
-	body := collMemberNested("media-size", mediaSizeBody(x, y))
+	body := collMemberNested("media-size", mediaSizeMembers(x, y))
 	body = append(body, collMemberValue("media-bottom-margin", ipp.TagInteger, be32(0))...)
 	body = append(body, collMemberValue("media-left-margin", ipp.TagInteger, be32(0))...)
 	body = append(body, collMemberValue("media-right-margin", ipp.TagInteger, be32(0))...)
 	body = append(body, collMemberValue("media-top-margin", ipp.TagInteger, be32(0))...)
 	body = append(body, collMemberValue("media-source", ipp.TagKeyword, []byte("auto"))...)
 	body = append(body, collMemberValue("media-type", ipp.TagKeyword, []byte("stationery"))...)
+	body = append(body, byte(ipp.TagEndCollection), 0, 0, 0, 0)
 	return body
 }

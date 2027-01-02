@@ -737,7 +737,7 @@ func TestIPPProbeMalformedAndUnsupportedVersion(t *testing.T) {
 		{name: "short header", body: []byte{2, 0, 0, 2}, wantStatus: ipp.StatusClientErrorBadRequest, wantID: 1},
 		{name: "truncated attributes", body: append(header(2, 0, uint16(ipp.OpPrintJob), 5), 0x41, 0, 5, 'a', 'b', 'c'), wantStatus: ipp.StatusClientErrorBadRequest, wantID: 5},
 		{name: "missing end tag", body: header(2, 0, uint16(ipp.OpGetPrinterAttributes), 6), wantStatus: ipp.StatusClientErrorBadRequest, wantID: 6},
-		{name: "unsupported version", body: append(header(9, 9, uint16(ipp.OpGetPrinterAttributes), 42), byte(ipp.DelimiterEndOfAttributes)), wantStatus: ipp.StatusServerErrorVersionNotSupported, wantID: 42},
+		{name: "unsupported version", body: append(header(200, 0, uint16(ipp.OpGetPrinterAttributes), 42), byte(ipp.DelimiterEndOfAttributes)), wantStatus: ipp.StatusServerErrorVersionNotSupported, wantID: 42},
 		{name: "version zero", body: append(header(0, 0, uint16(ipp.OpPrintJob), 43), byte(ipp.DelimiterEndOfAttributes)), wantStatus: ipp.StatusServerErrorVersionNotSupported, wantID: 43},
 	}
 

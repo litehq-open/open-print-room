@@ -864,7 +864,9 @@ type addPrinterPageData struct {
 }
 
 // renderAddPrinterPage builds the add-printer page shared by the one-time
-// address page and GET /print/<token>. Every value is HTML-escaped. The page
+// address page and GET /print/<token>. Every value is HTML-escaped, and the
+// Add-Printer command shown for the Windows script is quoted with the same
+// powerShellSingleQuoted function as the script before HTML escaping. The page
 // has no external resource, and the inline copy script reads the address from
 // the page text so the token never appears in a script, a request or a
 // referrer.
@@ -874,6 +876,7 @@ func renderAddPrinterPage(d addPrinterPageData) string {
 	windowsScriptURL := html.EscapeString(d.Address + windowsScriptSuffix)
 	appleProfileURL := html.EscapeString(d.Address + appleProfileSuffix)
 	printerName := html.EscapeString(d.PrinterName)
+	scriptCommand := html.EscapeString("Add-Printer -IppURL " + powerShellSingleQuoted(d.Address) + " -Name " + powerShellSingleQuoted(cleanXMLText(d.PrinterName)))
 	addressName := html.EscapeString(d.AddressName)
 	kindLabel := html.EscapeString(d.KindLabel)
 	var b strings.Builder
@@ -904,7 +907,7 @@ func renderAddPrinterPage(d addPrinterPageData) string {
 `)
 	}
 	b.WriteString(addPrinterDiagramSVG())
-	b.WriteString(addPrinterStepsHTML(printerName, address, kindLabel))
+	b.WriteString(addPrinterStepsHTML(printerName, address, kindLabel, scriptCommand))
 	b.WriteString(addPrinterCopyScript())
 	b.WriteString("</body>\n</html>\n")
 	return b.String()
@@ -941,10 +944,10 @@ func addPrinterDiagramSVG() string {
 // profiles on iPhone" and the printing steps follow Apple's support page "Use
 // AirPrint to print from your iPhone or iPad". The Windows script and the
 // Apple profile are the one-click downloads offered on the page.
-func addPrinterStepsHTML(printerName, address, kindLabel string) string {
+func addPrinterStepsHTML(printerName, address, kindLabel, scriptCommand string) string {
 	return `<h2>Windows 10 and 11</h2>
 <ol>
-<li>Click Download Windows script above, right-click the downloaded <code>open-print-room-printer.ps1</code> file and choose Run with PowerShell. The script runs <code>Add-Printer -IppURL '` + address + `' -Name '` + printerName + `'</code> for your own account. A non-admin account can add the printer where Windows policy allows it; if policy refuses the script, use the steps below.</li>
+<li>Click Download Windows script above, right-click the downloaded <code>open-print-room-printer.ps1</code> file and choose Run with PowerShell. The script runs <code>` + scriptCommand + `</code> for your own account. A non-admin account can add the printer where Windows policy allows it; if policy refuses the script, use the steps below.</li>
 <li>Or open PowerShell and run <code>Add-Printer -IppURL "` + address + `"</code>. The printer appears under the name ` + printerName + ` with the built-in Microsoft IPP Class Driver. Nothing is downloaded.</li>
 <li>Or open Settings &gt; Bluetooth &amp; devices &gt; Printers &amp; scanners (Windows 11) or Settings &gt; Devices &gt; Printers &amp; scanners (Windows 10), choose Add device (or Add a printer or scanner), then Add manually and enter this address with device type IPP.</li>
 <li>To print from Word or another program, choose File &gt; Print (Ctrl+P) and pick ` + printerName + `.</li>

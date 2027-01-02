@@ -62,7 +62,7 @@ func TestPairingCodeSingleUseAndTokenHashStored(t *testing.T) {
 func TestPairingPrinterNameRules(t *testing.T) {
 	accepted := []string{
 		"Desk",
-		"Front office",
+		"Front desk",
 		"Front office color",
 		"Café",
 		"2nd floor",
@@ -132,8 +132,24 @@ func TestPairingPrinterNameRules(t *testing.T) {
 			if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
 				t.Errorf("pairing name %q Content-Type = %q, want application/json", name, ct)
 			}
-			if !strings.Contains(w.Body.String(), "A printer name is required.") {
-				t.Errorf("pairing name %q body = %q, want the plain name error", name, w.Body.String())
+			apiErr := decodeAPIError(t, w.Body.Bytes())
+			if apiErr.Error.Code != protocol.CodeBadRequest {
+				t.Errorf("pairing name %q error code = %q, want %q", name, apiErr.Error.Code, protocol.CodeBadRequest)
+			}
+			if name == "" {
+				if apiErr.Error.Message != "A printer name is required." {
+					t.Errorf("empty pairing name message = %q, want the plain required error", apiErr.Error.Message)
+				}
+			} else {
+				for _, want := range []string{
+					"printer name was refused",
+					"letters, digits, space and -_.()/&",
+					"at most 60 characters",
+				} {
+					if !strings.Contains(apiErr.Error.Message, want) {
+						t.Errorf("pairing name %q message = %q, want it to contain %q", name, apiErr.Error.Message, want)
+					}
+				}
 			}
 			env.svc.mu.Lock()
 			paired := len(env.svc.pairedPrinters)
@@ -142,7 +158,87 @@ func TestPairingPrinterNameRules(t *testing.T) {
 			if paired != 0 || printers != 3 {
 				t.Errorf("pairing name %q created a printer: paired %d, printers %d", name, paired, printers)
 			}
+			retry := pairExchangeNamed(t, env, code, "192.0.2.51:2", "Recovered desk")
+			if retry.Code != http.StatusOK {
+				t.Fatalf("pairing name %q: code was not usable after the 400 (status %d, body %s)", name, retry.Code, retry.Body.String())
+			}
 		})
+	}
+}
+
+func TestPairingRefusesDuplicateNewPrinterName(t *testing.T) {
+	env := newTestEnv(t, nil)
+	code, _, err := env.svc.issuePairing("", "new desk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"Front office", "fRoNt OfFiCe"} {
+		w := pairExchangeNamed(t, env, code, "192.0.2.52:1", name)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("duplicate config printer name %q status = %d, want 400 (body %s)", name, w.Code, w.Body.String())
+		}
+		apiErr := decodeAPIError(t, w.Body.Bytes())
+		if apiErr.Error.Code != protocol.CodeBadRequest || apiErr.Error.Message != "A printer with this name already exists." {
+			t.Errorf("duplicate config printer name %q error = %+v", name, apiErr.Error)
+		}
+	}
+	if w := pairExchangeNamed(t, env, code, "192.0.2.52:2", "Desk"); w.Code != http.StatusOK {
+		t.Fatalf("code after duplicate refusals status = %d, want 200 (body %s)", w.Code, w.Body.String())
+	}
+	pairedCode, _, err := env.svc.issuePairing("", "second desk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"Desk", "DESK"} {
+		w := pairExchangeNamed(t, env, pairedCode, "192.0.2.52:3", name)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("duplicate paired printer name %q status = %d, want 400 (body %s)", name, w.Code, w.Body.String())
+		}
+		apiErr := decodeAPIError(t, w.Body.Bytes())
+		if apiErr.Error.Message != "A printer with this name already exists." {
+			t.Errorf("duplicate paired printer name %q message = %q", name, apiErr.Error.Message)
+		}
+	}
+	if w := pairExchangeNamed(t, env, pairedCode, "192.0.2.52:4", "Desk 2"); w.Code != http.StatusOK {
+		t.Fatalf("code after paired duplicate refusals status = %d, want 200 (body %s)", w.Code, w.Body.String())
+	}
+	existingCode, _, err := env.svc.issuePairing("harbour-front", "front")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := pairExchangeNamed(t, env, existingCode, "192.0.2.52:5", "Desk 2")
+	if w.Code != http.StatusOK {
+		t.Fatalf("pairing an existing printer with a duplicate name status = %d, want 200 (body %s)", w.Code, w.Body.String())
+	}
+	var out pairResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.PrinterID != "harbour-front" || out.PrinterName != "Front office" {
+		t.Errorf("existing printer pairing = %+v, want harbour-front / Front office", out)
+	}
+}
+
+func TestPairingQueueTooLongIsNotANameError(t *testing.T) {
+	env := newTestEnv(t, nil)
+	code, _, err := env.svc.issuePairing("", "desk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(pairRequest{Code: code, Version: "1.0.0", Queue: strings.Repeat("q", 121), PrinterName: "Desk"})
+	r := httptest.NewRequest(http.MethodPost, "/print-pc/v1/pair", bytes.NewReader(body))
+	r.RemoteAddr = "192.0.2.53:1"
+	w := httptest.NewRecorder()
+	env.svc.handlePair(w, r)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("long queue status = %d, want 400 (body %s)", w.Code, w.Body.String())
+	}
+	apiErr := decodeAPIError(t, w.Body.Bytes())
+	if apiErr.Error.Message != "The printer queue name is too long." {
+		t.Errorf("long queue message = %q, want the plain queue error", apiErr.Error.Message)
+	}
+	if retry := pairExchangeNamed(t, env, code, "192.0.2.53:2", "Desk"); retry.Code != http.StatusOK {
+		t.Fatalf("code after long queue status = %d, want 200 (body %s)", retry.Code, retry.Body.String())
 	}
 }
 
@@ -1321,11 +1417,12 @@ func TestPairingAndEnterConcurrentNoRace(t *testing.T) {
 	for i := 0; i < workers; i++ {
 		code := codes[i]
 		remote := "192.0.2." + strconv.Itoa(100+i) + ":1234"
+		printerName := "Desk " + strconv.Itoa(i)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			<-start
-			body, _ := json.Marshal(pairRequest{Code: code, Version: "1.0.0", Queue: "Desk", PrinterName: "Desk"})
+			body, _ := json.Marshal(pairRequest{Code: code, Version: "1.0.0", Queue: "Desk", PrinterName: printerName})
 			r := httptest.NewRequest(http.MethodPost, "/print-pc/v1/pair", bytes.NewReader(body))
 			r.RemoteAddr = remote
 			w := httptest.NewRecorder()

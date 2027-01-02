@@ -265,7 +265,7 @@ func windowsPrinterScript(address, printerName string) string {
 	b.WriteString("$ErrorActionPreference = " + powerShellSingleQuoted("Stop") + "\n")
 	b.WriteString("$existing = Get-Printer -Name " + powerShellSingleQuoted(printerName) + " -ErrorAction SilentlyContinue\n")
 	b.WriteString("if ($existing) {\n")
-	b.WriteString("    Write-Host " + powerShellSingleQuoted("A printer with this name already exists. Nothing was changed.") + "\n")
+	b.WriteString("    Write-Host " + powerShellSingleQuoted("A printer with this name already exists. Nothing was changed. If it is an old one, remove it in Settings and run this again.") + "\n")
 	b.WriteString("    Read-Host -Prompt " + powerShellSingleQuoted("Press Enter to close") + "\n")
 	b.WriteString("    exit\n")
 	b.WriteString("}\n")

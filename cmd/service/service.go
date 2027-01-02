@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -258,6 +259,16 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 	publicURL := cfg.PublicURL
 	if publicURL == "" {
 		publicURL = defaultPublicURL
+	}
+	parsedPublicURL, err := url.Parse(publicURL)
+	if err != nil || !strings.EqualFold(parsedPublicURL.Scheme, "https") || parsedPublicURL.Hostname() == "" {
+		return nil, errors.New("public_url must be an https URL with a host, for example https://prints.example")
+	}
+	if strings.TrimRight(parsedPublicURL.Path, "/") != "" {
+		return nil, errors.New("public_url must not contain a path; use only the scheme and host, for example https://prints.example")
+	}
+	if parsedPublicURL.User != nil || parsedPublicURL.RawQuery != "" || parsedPublicURL.Fragment != "" {
+		return nil, errors.New("public_url must use only the scheme and host, for example https://prints.example")
 	}
 	publicURL = strings.TrimRight(publicURL, "/")
 

@@ -42,7 +42,8 @@ Samples use Harbour House and the placeholder service address
   not share it. If a computer is lost, ask the admin to withdraw that address;
   the file then stops working. The service makes each file in memory, sends it
   with `Cache-Control: no-store` as an attachment, and never writes, caches or
-  logs it. If the service's public address is not https with a host, or the
+  logs it. The service refuses to start when its public address is not https
+  with a host or contains a path (only the scheme and host are allowed). If the
   printer display name has a control character or line/paragraph separator,
   both downloads answer a plain `500` and make nothing. The profile identifiers
   and UUIDs are derived from the address record id, so the same address always
@@ -56,9 +57,11 @@ none are shown here.
 1. Click **Download Windows script**, right-click the downloaded
    `open-print-room-printer.ps1` file and choose **Run with PowerShell**. The
    script runs `Add-Printer -IppURL` with this personal address and the printer
-   name shown on the page for your own account. A non-admin account can add
-   the printer where Windows policy allows it; if policy refuses the script,
-   use the manual steps below.
+   name shown on the page for your own account. The command shown on the page
+   is quoted with the same PowerShell single-quote function as the script and
+   then HTML-escaped, so copying it is safe for any printer name. A non-admin
+   account can add the printer where Windows policy allows it; if policy
+   refuses the script, use the manual steps below.
 2. Or open PowerShell and run:
 
    ```powershell
@@ -88,9 +91,10 @@ documented on Microsoft Learn. The script starts with a UTF-8 byte order mark,
 quotes every value as a PowerShell single-quoted string and doubles every
 single-quote character (U+0027, U+2018, U+2019, U+201A and U+201B), so a
 printer name cannot add a command. It leaves an existing printer with the same
-name untouched, adds the printer inside try/catch, prints the result and waits
-for a key before closing. The Settings route and the print dialog options
-follow the Windows built-in IPP support.
+name untouched, says that nothing was changed and that an old printer should
+be removed in Settings and the script run again, adds the printer inside
+try/catch, prints the result and waits for a key before closing. The Settings
+route and the print dialog options follow the Windows built-in IPP support.
 
 ## Mac
 

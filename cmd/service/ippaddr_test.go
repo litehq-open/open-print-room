@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"html"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -1488,7 +1490,7 @@ func TestPersonalAddressTokensNotInLogsAndAddPrinterPage(t *testing.T) {
 		"Front office color",
 		"Office laptop",
 		"color",
-		"Add-Printer -IppURL '" + address + "' -Name 'Front office color'",
+		"Add-Printer -IppURL &#39;" + address + "&#39; -Name &#39;Front office color&#39;",
 		"Microsoft IPP Class Driver",
 		"System Settings &gt; Printers &amp; Scanners",
 		"Add Printer",
@@ -1753,7 +1755,7 @@ func assertWindowsScriptSafe(t *testing.T, script string) {
 		"try {",
 		"} catch {",
 		"$_.Exception.Message",
-		"already exists. Nothing was changed.",
+		"A printer with this name already exists. Nothing was changed. If it is an old one, remove it in Settings and run this again.",
 		"The printer was added.",
 		"The printer could not be added: ",
 		"Read-Host -Prompt 'Press Enter to close'",
@@ -1916,6 +1918,79 @@ func TestWindowsScriptDoublesAllPowerShellSingleQuotes(t *testing.T) {
 			}
 			if strings.Contains(script, "Harbour "+tc.quote+" office") {
 				t.Errorf("Windows script contains an undoubled %q from the printer name", tc.quote)
+			}
+		})
+	}
+}
+
+func pageScriptCommand(t *testing.T, page string) string {
+	t.Helper()
+	const marker = "<code>Add-Printer -IppURL "
+	start := strings.Index(page, marker)
+	if start < 0 {
+		t.Fatalf("page has no Add-Printer script command: %s", page)
+	}
+	start += len("<code>")
+	end := strings.Index(page[start:], "</code>")
+	if end < 0 {
+		t.Fatalf("page Add-Printer script command is not closed")
+	}
+	return page[start : start+end]
+}
+
+func TestAddPrinterPageQuotesScriptCommand(t *testing.T) {
+	cases := []struct {
+		name  string
+		quote string
+	}{
+		{"U+0027", "'"},
+		{"U+2018", "\u2018"},
+		{"U+2019", "\u2019"},
+		{"U+201A", "\u201a"},
+		{"U+201B", "\u201b"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "Harbour " + tc.quote + " office"
+			env := newTestEnv(t, func(cfg *Config) {
+				cfg.Printers = append(cfg.Printers, protocol.Printer{
+					ID: "harbour-quote", Name: name, Paper: []string{"A4"},
+				})
+			})
+			adminCookie, adminCSRF := env.adminLogin()
+			resp, body := env.createAddressNamed(adminCookie, adminCSRF, "member-001", "harbour-quote", "", "Office laptop")
+			if resp.StatusCode != http.StatusCreated {
+				t.Fatalf("create address status = %d, want 201 (body %s)", resp.StatusCode, body)
+			}
+			token := extractAddressToken(t, body)
+			address := "https://prints.harbour-house.example/print/" + token
+
+			resp, pageBody := env.do(http.MethodGet, "/print/"+token, "", nil, nil, "")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("GET /print/<token> status = %d, want 200 (body %s)", resp.StatusCode, pageBody)
+			}
+			rawCommand := pageScriptCommand(t, string(pageBody))
+			wantCommand := "Add-Printer -IppURL " + powerShellSingleQuoted(address) + " -Name " + powerShellSingleQuoted(name)
+			if got := html.UnescapeString(rawCommand); got != wantCommand {
+				t.Errorf("page command = %q, want %q", got, wantCommand)
+			}
+			if strings.Contains(rawCommand, "'") {
+				t.Errorf("page command contains a raw ASCII single quote: %q", rawCommand)
+			}
+			undoubled := "Harbour " + tc.quote + " office"
+			if strings.Contains(rawCommand, undoubled) || strings.Contains(rawCommand, html.EscapeString(undoubled)) {
+				t.Errorf("page command contains an undoubled quote %q: %q", tc.quote, rawCommand)
+			}
+			script, _ := downloadScript(t, env, token)
+			assertWindowsScriptSafe(t, script)
+			doubled := tc.quote + tc.quote
+			for _, want := range []string{
+				"$existing = Get-Printer -Name 'Harbour " + doubled + " office' -ErrorAction SilentlyContinue",
+				"Add-Printer -IppURL '" + address + "' -Name 'Harbour " + doubled + " office'",
+			} {
+				if !strings.Contains(script, want) {
+					t.Errorf("Windows script is missing %q", want)
+				}
 			}
 		})
 	}
@@ -2462,17 +2537,20 @@ func TestAppleProfilePortFromPublicURL(t *testing.T) {
 
 func TestPrintDownloadsRequireHTTPSPublicURL(t *testing.T) {
 	for _, publicURL := range []string{"http://prints.harbour-house.example", "https://"} {
-		env := newTestEnv(t, func(cfg *Config) {
-			cfg.PublicURL = publicURL
-		})
+		env := newTestEnv(t, nil)
 		adminCookie, adminCSRF := env.adminLogin()
 		resp, body := env.createAddressNamed(adminCookie, adminCSRF, "member-001", "harbour-front", "", "Office laptop")
 		if resp.StatusCode != http.StatusCreated {
 			t.Fatalf("public URL %q: create status = %d, want 201 (body %s)", publicURL, resp.StatusCode, body)
 		}
 		token := extractAddressToken(t, body)
+		env.svc.publicURL = publicURL
 		for _, suffix := range []string{windowsScriptSuffix, appleProfileSuffix} {
-			resp, body = env.do(http.MethodGet, "/print/"+token+suffix, "", nil, nil, "")
+			r := httptest.NewRequest(http.MethodGet, "/print/"+token+suffix, nil)
+			w := httptest.NewRecorder()
+			env.svc.handlePrintDownload(w, r)
+			resp := w.Result()
+			body := w.Body.Bytes()
 			if resp.StatusCode != http.StatusInternalServerError {
 				t.Errorf("public URL %q %s: status = %d, want 500 (body %s)", publicURL, suffix, resp.StatusCode, body)
 			}

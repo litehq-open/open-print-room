@@ -84,6 +84,9 @@ func TestPairPrintPCExchange(t *testing.T) {
 			if strings.Contains(err.Error(), "private detail") || strings.Contains(err.Error(), "token") {
 				t.Fatalf("error leaked server detail: %v", err)
 			}
+			if err.Error() != "pairing code is not valid or could not be used" {
+				t.Errorf("pairing failure error = %q, want the plain old message", err.Error())
+			}
 			after, readErr := os.ReadFile(configPath)
 			if readErr != nil || string(after) != string(original) {
 				t.Fatalf("config changed on failure: %s %v", after, readErr)
@@ -128,6 +131,65 @@ func TestPairPrintPCExchange(t *testing.T) {
 			t.Fatal("redirect target was reached")
 		}
 	})
+}
+
+func TestPairPrintPCPrinterNameRefusedOn400(t *testing.T) {
+	cases := []struct {
+		name           string
+		serviceMessage string
+		queue          string
+		want           []string
+		reject         []string
+	}{
+		{
+			name:           "printer name refused",
+			serviceMessage: "The printer name was refused. Use only letters, digits, space and -_.()/&, at most 60 characters.",
+			queue:          "HP LaserJet [5A2F]",
+			want:           []string{"printer name", "letters, digits, space and -_.()/&", "-name", "pairing code was not used", "still good"},
+		},
+		{
+			name:           "different 400 message included",
+			serviceMessage: "The printer queue name is too long.",
+			queue:          "Desk",
+			want:           []string{"The printer queue name is too long.", "pairing code was not used", "still good"},
+			reject:         []string{"printer name was refused"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]string{"code": "bad_request", "message": tc.serviceMessage},
+				})
+			}))
+			defer server.Close()
+			dir := t.TempDir()
+			caPath := filepath.Join(dir, "ca.pem")
+			if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600); err != nil {
+				t.Fatal(err)
+			}
+			configPath := filepath.Join(dir, "config.json")
+			err := pairPrintPC(context.Background(), server.URL, "23456-789AB", configPath, tc.queue, "", false)
+			if err == nil {
+				t.Fatal("pairing 400 returned nil")
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("pairing 400 error = %q, want it to mention %q", err.Error(), want)
+				}
+			}
+			for _, bad := range tc.reject {
+				if strings.Contains(err.Error(), bad) {
+					t.Errorf("pairing 400 error = %q, should not mention %q", err.Error(), bad)
+				}
+			}
+			if _, statErr := os.Stat(configPath); !os.IsNotExist(statErr) {
+				t.Fatalf("config was written on 400: %v", statErr)
+			}
+		})
+	}
 }
 
 func TestPairPrintPCRefusesUnwritableConfigFolderBeforeUsingCode(t *testing.T) {

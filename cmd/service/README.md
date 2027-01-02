@@ -106,7 +106,10 @@ links and steps for Windows, Mac and iPhone/iPad; the `Add-Printer` command
 shown for the Windows script is quoted with the same PowerShell single-quote
 function as the script and then HTML-escaped; the page is `no-store`, the
 copy script reads the address from the page text, and the token is never in a
-script, a referrer or a log. `GET /print/<token>/windows-script.ps1` makes the
+script, a referrer or a log. The IPP `printer-uuid` is a version 4 RFC 4122
+shaped URN derived deterministically from the address record id, never from
+the printer id or the token, so each address has its own stable identity and
+two addresses of one printer differ. `GET /print/<token>/windows-script.ps1` makes the
 Windows PowerShell script on request and
 `GET /print/<token>/apple-profile.mobileconfig` makes the unsigned Apple
 configuration profile on request. Both are generated in memory, sent with

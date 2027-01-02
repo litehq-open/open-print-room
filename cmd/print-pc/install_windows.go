@@ -687,7 +687,7 @@ func checkInstallPaths(configDir, tempDir, journalDir, installRoot, dataRoot str
 }
 
 func installPathError(what, installRoot, dataRoot string) error {
-	return fmt.Errorf("print-pc install only changes files inside %s and %s, so %s must be inside one of those folders", installRoot, dataRoot, what)
+	return fmt.Errorf("print-pc only uses files inside %s and %s, so %s must be inside one of those folders", installRoot, dataRoot, what)
 }
 
 func pathInsideAny(path string, roots ...string) bool {

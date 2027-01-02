@@ -17,6 +17,7 @@ The service never calls the print PC or the connected system. The print PC makes
 ## The rules in one place
 
 - HTTPS only, certificate checking on.
+- On Windows: In our test Windows 11 added the printer although it had no reason to trust the certificate. Do not rely on Windows to warn you. Use a publicly trusted certificate and a trusted network.
 - One bearer token per print PC and one per connected system. Stored hashed at rest, compared in constant time, never in a URL, never in a log.
 - A file is private: the service never logs its name or its contents. The file is deleted once it has printed, failed for good or run out of time.
 - Never print twice: after a lost connection the print PC asks the service what happened before doing anything else. Only the member's "print again" makes a new job id.

@@ -899,6 +899,7 @@ func renderAddPrinterPage(d addPrinterPageData) string {
 <h2>Add it for you</h2>
 <p><a href="` + windowsScriptURL + `" download>Download Windows script</a><br>
 <a href="` + appleProfileURL + `" download>Download Apple profile (Mac, iPhone, iPad)</a></p>
+<p>On Windows, ` + sharedComputerWarning + `.</p>
 <p>These files contain your private personal printer address. Treat it like a password and do not share it. If a computer is lost, ask the admin to withdraw that address; the file then stops working.</p>
 <p>Treat this address like a password. Do not share it. If a computer is lost, ask the admin to withdraw that address; your other addresses keep working.</p>
 `)
@@ -947,7 +948,7 @@ func addPrinterDiagramSVG() string {
 func addPrinterStepsHTML(printerName, address, kindLabel, scriptCommand string) string {
 	return `<h2>Windows 10 and 11</h2>
 <ol>
-<li>Click Download Windows script above, right-click the downloaded <code>open-print-room-printer.ps1</code> file and choose Run with PowerShell. The script runs <code>` + scriptCommand + `</code> for your own account. A non-admin account can add the printer where Windows policy allows it; if policy refuses the script, use the steps below.</li>
+<li>Click Download Windows script above, right-click the downloaded <code>open-print-room-printer.ps1</code> file and choose Run with PowerShell. The script runs <code>` + scriptCommand + `</code>. On Windows, ` + sharedComputerWarning + `. A non-admin account can add the printer where Windows policy allows it; if policy refuses the script, use the steps below.</li>
 <li>Or open PowerShell and run <code>Add-Printer -IppURL "` + address + `"</code>. The printer appears under the name ` + printerName + ` with the built-in Microsoft IPP Class Driver. Nothing is downloaded.</li>
 <li>Or open Settings &gt; Bluetooth &amp; devices &gt; Printers &amp; scanners (Windows 11) or Settings &gt; Devices &gt; Printers &amp; scanners (Windows 10), choose Add device (or Add a printer or scanner), then Add manually and enter this address with device type IPP.</li>
 <li>To print from Word or another program, choose File &gt; Print (Ctrl+P) and pick ` + printerName + `.</li>

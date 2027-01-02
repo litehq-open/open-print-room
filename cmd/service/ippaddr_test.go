@@ -1596,9 +1596,35 @@ func TestAddPrinterPageMatchesGuide(t *testing.T) {
 		"Copy address",
 		"withdraw",
 		"replace",
+		sharedComputerWarningText,
 	} {
 		if !strings.Contains(guide, want) {
 			t.Errorf("guide/add-printer.md is missing %q", want)
+		}
+	}
+	if strings.Contains(guide, "for your own account") {
+		t.Error("guide/add-printer.md says the printer is added for your own account")
+	}
+	guideWords := strings.Join(strings.Fields(guide), " ")
+	for _, want := range []string{
+		"In our test Windows 11 added the printer although it had no reason to trust the certificate. Do not rely on Windows to warn you.",
+		"Use a publicly trusted certificate and a trusted network.",
+	} {
+		if !strings.Contains(guideWords, want) {
+			t.Errorf("guide/add-printer.md is missing the certificate note %q", want)
+		}
+	}
+	readmeData, err := os.ReadFile(filepath.Join("..", "..", "guide", "README.md"))
+	if err != nil {
+		t.Fatalf("read guide/README.md error = %v", err)
+	}
+	readmeWords := strings.Join(strings.Fields(string(readmeData)), " ")
+	for _, want := range []string{
+		"In our test Windows 11 added the printer although it had no reason to trust the certificate. Do not rely on Windows to warn you.",
+		"Use a publicly trusted certificate and a trusted network.",
+	} {
+		if !strings.Contains(readmeWords, want) {
+			t.Errorf("guide/README.md is missing the certificate note %q", want)
 		}
 	}
 	for _, want := range []string{
@@ -1615,6 +1641,7 @@ func TestAddPrinterPageMatchesGuide(t *testing.T) {
 		"Front office color",
 		"Office laptop",
 		"Copy address",
+		sharedComputerWarningText,
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("add-printer page is missing %q from the guide", want)
@@ -1636,6 +1663,7 @@ func TestAddPrinterPageMatchesGuide(t *testing.T) {
 		"name",
 		"replace",
 		"withdraw",
+		"`printer-uuid` is a version 4 RFC 4122 shaped URN derived deterministically from a SHA-256 of a fixed domain string plus the address record id, never from the printer id or the token",
 	} {
 		if !strings.Contains(protocolDoc, want) {
 			t.Errorf("guide/protocol.md is missing %q", want)
@@ -1646,6 +1674,8 @@ func TestAddPrinterPageMatchesGuide(t *testing.T) {
 // --- One-click downloads on the Add the printer page ------------------------
 
 const hostileOneClickPrinterName = "O'Brien $(calc) \"x\" <tag> \x60x; &"
+
+const sharedComputerWarningText = "everyone who uses this computer can print with it and the pages are counted for you; on a shared computer use the web page"
 
 func assertDownloadHeaders(t *testing.T, resp *http.Response, wantType, wantFilename string) {
 	t.Helper()
@@ -1759,10 +1789,14 @@ func assertWindowsScriptSafe(t *testing.T, script string) {
 		"The printer was added.",
 		"The printer could not be added: ",
 		"Read-Host -Prompt 'Press Enter to close'",
+		sharedComputerWarningText,
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("Windows script is missing %q", want)
 		}
+	}
+	if strings.Contains(script, "for your own account") {
+		t.Error("Windows script says the printer is added for your own account")
 	}
 	get := strings.Index(script, "Get-Printer -Name '")
 	add := strings.Index(script, "Add-Printer -IppURL '")
@@ -2814,10 +2848,14 @@ func assertAddPrinterDownloadLinks(t *testing.T, page, address, token string) {
 		"Settings &gt; General &gt; VPN &amp; Device Management: select the old profile and tap Remove Profile",
 		"Install or remove configuration profiles on iPhone",
 		"Profile Downloaded",
+		sharedComputerWarningText,
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("add-printer page is missing %q", want)
 		}
+	}
+	if strings.Contains(page, "for your own account") {
+		t.Error("add-printer page says the printer is added for your own account")
 	}
 	script := extractScript(t, []byte(page))
 	if strings.Contains(script, token) {

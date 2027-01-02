@@ -148,8 +148,15 @@ func (s *Service) handlePageCounts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, protocol.CodeBadRequest, "The from date must not be after the to date.")
 		return
 	}
-	// toExclusive is the first instant of the local date after to.
-	nextDate := to.AddDate(0, 0, 1).Format("2006-01-02")
+	// toExclusive is the first instant of the local date after to. The next
+	// date is computed from the date string itself, not from to, because a
+	// nonexistent next local midnight can normalize back to the same date.
+	toDate, err := time.Parse("2006-01-02", toStr)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, protocol.CodeBadRequest, "The to date is not a valid date.")
+		return
+	}
+	nextDate := toDate.AddDate(0, 0, 1).Format("2006-01-02")
 	toExclusive, err := localDayStart(nextDate, loc)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, protocol.CodeBadRequest, "The to date is not a valid date.")

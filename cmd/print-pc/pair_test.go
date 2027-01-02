@@ -358,7 +358,7 @@ func TestPairIgnoresUntrustedExistingConfig(t *testing.T) {
 				checkFile := checkConfigFile
 				t.Cleanup(func() { checkConfigFile = checkFile })
 				checkConfigFile = func(path, dir string) error {
-					if samePath(path, configPath) {
+					if strings.EqualFold(filepath.Clean(path), filepath.Clean(configPath)) {
 						return errors.New("config file is owned by an account other than SYSTEM or Administrators")
 					}
 					return checkFile(path, dir)
@@ -379,7 +379,7 @@ func TestPairIgnoresUntrustedExistingConfig(t *testing.T) {
 				checkFile := checkConfigFile
 				t.Cleanup(func() { checkConfigFile = checkFile })
 				checkConfigFile = func(path, dir string) error {
-					if samePath(path, configPath) {
+					if strings.EqualFold(filepath.Clean(path), filepath.Clean(configPath)) {
 						return errors.New("config file is a link")
 					}
 					return checkFile(path, dir)

@@ -689,8 +689,10 @@ func TestUninstallAllPlatformStartsClockAfterConfirmation(t *testing.T) {
 		return true
 	}
 	var stepsCtx context.Context
+	var stepsErr error
 	uninstallStepsFunc = func(ctx context.Context) error {
 		stepsCtx = ctx
+		stepsErr = ctx.Err()
 		return oldSteps(ctx)
 	}
 	runWindowsCommand = recordingRunner(env, nil)
@@ -702,8 +704,8 @@ func TestUninstallAllPlatformStartsClockAfterConfirmation(t *testing.T) {
 	if stepsCtx == nil {
 		t.Fatal("uninstall steps did not receive a context")
 	}
-	if err := stepsCtx.Err(); err != nil {
-		t.Fatalf("steps context was already expired after a slow confirmation: %v", err)
+	if stepsErr != nil {
+		t.Fatalf("steps context was already expired after a slow confirmation: %v", stepsErr)
 	}
 	deadline, ok := stepsCtx.Deadline()
 	if !ok {

@@ -642,7 +642,7 @@ func writeMessage(w io.Writer, ver Version, code uint16, requestID int32, groups
 			}
 		}
 	}
-	if _, err := bw.WriteByte(byte(DelimiterEndOfAttributes)); err != nil {
+	if err := bw.WriteByte(byte(DelimiterEndOfAttributes)); err != nil {
 		return err
 	}
 	return bw.Flush()

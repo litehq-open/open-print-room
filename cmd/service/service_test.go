@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -636,6 +637,48 @@ func TestUploadValidationAndCounting(t *testing.T) {
 	resp, body = env.upload(memberCookie, uploadOpts{printer: "harbour-front", pdf: makeTestPDF(1)})
 	if resp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Errorf("oversize upload status = %d, want 413 (body %s)", resp.StatusCode, body)
+	}
+}
+
+func TestNewServicePublicURLValidation(t *testing.T) {
+	refused := []struct {
+		name      string
+		publicURL string
+		want      string
+	}{
+		{"path", "https://h.example/prints", "path"},
+		{"path with trailing slash", "https://h.example/prints/", "path"},
+		{"http scheme", "http://h.example", "https"},
+		{"missing host", "https://", "host"},
+		{"query", "https://h.example?x=1", "scheme and host"},
+	}
+	for _, tc := range refused {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig(t, t.TempDir())
+			cfg.PublicURL = tc.publicURL
+			svc, err := NewService(cfg, log.New(io.Discard, "", 0))
+			if err == nil {
+				svc.Close()
+				t.Fatalf("NewService accepted public_url %q", tc.publicURL)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("NewService public_url %q error = %q, want it to mention %q", tc.publicURL, err.Error(), tc.want)
+			}
+		})
+	}
+	for _, publicURL := range []string{"https://h.example", "https://h.example/", "https://h.example:8443/"} {
+		t.Run("accept "+publicURL, func(t *testing.T) {
+			cfg := testConfig(t, t.TempDir())
+			cfg.PublicURL = publicURL
+			svc, err := NewService(cfg, log.New(io.Discard, "", 0))
+			if err != nil {
+				t.Fatalf("NewService public_url %q error = %v", publicURL, err)
+			}
+			svc.Close()
+			if got := strings.TrimRight(publicURL, "/"); svc.publicURL != got {
+				t.Errorf("service publicURL = %q, want %q", svc.publicURL, got)
+			}
+		})
 	}
 }
 

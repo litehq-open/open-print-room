@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -121,6 +122,22 @@ func pairPrintPC(ctx context.Context, service, code, configPath, queue, name str
 		return errors.New("pair request failed")
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusBadRequest {
+		var apiErr struct {
+			Error struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&apiErr)
+		message := strings.TrimSpace(apiErr.Error.Message)
+		if strings.Contains(strings.ToLower(message), "printer name") {
+			return errors.New("the printer name was refused; use only letters, digits, space and -_.()/& (at most 60 characters), and pass a simple name with -name. The pairing code was not used and is still good.")
+		}
+		if message != "" {
+			return errors.New("pairing was refused: " + message + " The pairing code was not used and is still good.")
+		}
+		return errors.New("pairing was refused. The pairing code was not used and is still good.")
+	}
 	if resp.StatusCode != http.StatusOK {
 		return errors.New("pairing code is not valid or could not be used")
 	}

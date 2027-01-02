@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/litehq-open/open-print-room/internal/protocol"
 )
@@ -24,8 +26,16 @@ const pairingAlphabet = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
 const pairingRateWindow = time.Minute
 const pairingRateLimit = 10
 const pairingFailureIPs = 1024
+const maxPairedPrinterNameLength = 60
 
 var errTooManyPairingCodes = errors.New("too many pairing codes")
+
+const (
+	pairPrinterNameRequiredMessage = "A printer name is required."
+	pairPrinterNameRefusedMessage  = "The printer name was refused. Use only letters, digits, space and -_.()/&, at most 60 characters."
+	pairPrinterQueueTooLongMessage = "The printer queue name is too long."
+	pairPrinterNameExistsMessage   = "A printer with this name already exists."
+)
 
 type pairingRecord struct {
 	Hash    string    `json:"hash"`
@@ -401,6 +411,34 @@ func (s *Service) uniquePrinterIDLocked() (string, error) {
 	}, s.generateIDRaw)
 }
 
+// validPairedPrinterName reports whether name is an acceptable new printer
+// name sent by a print computer at pairing. It may contain only letters,
+// digits, the space character and -_.()/&, and at most 60 characters. Go's
+// standard library has no Unicode normalisation package, so combining marks
+// (Mn, Mc, Me) are refused: decomposed names and names in scripts that need
+// combining marks, such as Thai and Hindi, are refused. Accepted names are
+// not guaranteed to be in one canonical form; for example U+212B and the
+// invisible U+3164 are letters and are accepted.
+func validPairedPrinterName(name string) bool {
+	if utf8.RuneCountInString(name) > maxPairedPrinterNameLength {
+		return false
+	}
+	for _, r := range name {
+		if unicode.In(r, unicode.Mn, unicode.Mc, unicode.Me) {
+			return false
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == ' ' {
+			continue
+		}
+		switch r {
+		case '-', '_', '.', '(', ')', '/', '&':
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func (s *Service) issuePairing(printer, label string) (string, time.Time, error) {
 	code, e := randomPairCode()
 	if e != nil {
@@ -481,10 +519,27 @@ func (s *Service) handlePair(w http.ResponseWriter, r *http.Request) {
 		}
 		printerName = p.Name
 	} else {
-		if len(req.PrinterName) == 0 || len(req.PrinterName) > 120 || len(req.Queue) > 120 || strings.TrimSpace(req.PrinterName) != req.PrinterName || strings.ContainsAny(req.PrinterName, "\r\n\t") {
+		if len(req.PrinterName) == 0 {
 			s.mu.Unlock()
-			writeError(w, 400, protocol.CodeBadRequest, "A printer name is required.")
+			writeError(w, 400, protocol.CodeBadRequest, pairPrinterNameRequiredMessage)
 			return
+		}
+		if len(req.Queue) > 120 {
+			s.mu.Unlock()
+			writeError(w, 400, protocol.CodeBadRequest, pairPrinterQueueTooLongMessage)
+			return
+		}
+		if strings.TrimSpace(req.PrinterName) != req.PrinterName || strings.ContainsAny(req.PrinterName, "\r\n\t") || !validPairedPrinterName(req.PrinterName) {
+			s.mu.Unlock()
+			writeError(w, 400, protocol.CodeBadRequest, pairPrinterNameRefusedMessage)
+			return
+		}
+		for _, existing := range s.printersSnapshotLocked() {
+			if strings.EqualFold(existing.Name, req.PrinterName) {
+				s.mu.Unlock()
+				writeError(w, 400, protocol.CodeBadRequest, pairPrinterNameExistsMessage)
+				return
+			}
 		}
 		var e error
 		printerID, e = s.uniquePrinterIDLocked()

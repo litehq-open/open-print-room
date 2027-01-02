@@ -512,16 +512,24 @@ Codes are valid for 15 minutes and stored only as SHA-256 hashes in
 service uppercases and removes separators before hashing, and rejects other
 characters. The admin page shows the code once, its expiry and the service
 URL. The print computer exchanges the code for a 128-bit bearer token; only
-the token hash is stored in `print_pcs.json`. The print computer record is
-saved before the pairing record is marked used. Unknown, expired and used
+the token hash is stored in `print_pcs.json`. The print computer, any new
+paired printer record and the consumed code hash are committed together in
+`print_pcs.json`, so a failed commit leaves neither change durable. If the code
+remains in `pairing.json` after a restart, the consumed hash takes precedence;
+cleanup of that file is best effort. Unknown, expired and used
 codes all return the same `404 not_found` response. Attempts are reserved
 before verification and limited to 10 per client IP per minute. Inactive IP
 entries expire and the in-memory table is bounded.
 
-Withdrawing a paired print computer immediately revokes its token. Waiting
-jobs for its printer that have not been reported printed become failed with
-the detail `printer removed`; they cannot be claimed by another print
-computer. Jobs already reported printed keep their state and page counts.
+Withdrawing a paired print computer first commits its revocation, withdrawal
+record and any paired printer removal in one atomic write. Waiting jobs for
+that printer that have not been reported printed become failed with the detail
+`printer removed`; interrupted job saves are retried at startup and when the
+admin queue is viewed. The job record is saved before its private file is
+deleted. Jobs already reported printed keep their state and page counts.
+Paired printer ownership is stored apart from the creating computer: a paired
+printer is removed when no paired print computer remains bound to it, and
+config-file printers remain.
 
 `POST /print-pc/v1/pair` has no bearer authentication. A new printer request
 uses this shape:

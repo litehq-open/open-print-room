@@ -85,6 +85,11 @@ type Service struct {
 	peopleOrder   []string
 	printPCs      []PrintPCConfig
 	pairings      []pairingRecord
+	usedPairingCodes []usedPairingCode
+	withdrawals []printerWithdrawal
+	pairedPrinters   []pairedPrinterRecord
+	pairedPrinterIDs map[string]bool
+	newIDSecret      func() (string, error)
 	pairFailures  map[string][]time.Time
 	connectedHash string
 	adminHash     string
@@ -294,6 +299,8 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 		peopleSet:           peopleSet,
 		peopleOrder:         peopleOrder,
 		printPCs:            printPCs,
+		pairedPrinterIDs:    make(map[string]bool),
+		newIDSecret:         randomPairSecret,
 		pairFailures:        make(map[string][]time.Time),
 		connectedHash:       connectedHash,
 		adminHash:           cfg.AdminPasswordHash,
@@ -393,6 +400,31 @@ func (s *Service) Sweep() {
 func (s *Service) sweepLocked(now time.Time) {
 	expiredNow := 0
 	for _, j := range s.jobs {
+		removed := false
+		for _, event := range s.withdrawals {
+			if event.Printer == j.Printer && !j.CreatedAt.After(event.At) {
+				removed = true
+				break
+			}
+		}
+		if removed && !j.Reported && (j.State == protocol.StateQueued || j.State == protocol.StateOffered || j.State == protocol.StatePrinting || j.State == protocol.StateUnknown) {
+			updated := *j
+			updated.State = protocol.StateFailed
+			updated.Detail = "printer removed"
+			oldFile := updated.FileID
+			updated.FileID = ""
+			if err := s.saveJobLocked(&updated); err != nil {
+				// The withdrawal is already durable. Keep the job out of the
+				// queue and leave the blob id for the next sweep to retry.
+				j.State = protocol.StateFailed
+				j.Detail = "printer removed"
+				s.logger.Printf("a job record could not be saved")
+				continue
+			}
+			*j = updated
+			s.removeBlobLocked(oldFile)
+			continue
+		}
 		updated := *j
 		changed := false
 		expired := false
@@ -439,7 +471,9 @@ func (s *Service) sweepLocked(now time.Time) {
 
 	referenced := make(map[string]bool)
 	for _, j := range s.jobs {
-		if j.State != protocol.StateExpired && j.State != protocol.StatePrinted && j.State != protocol.StateFailed && j.FileID != "" {
+		// Keep a blob while any job record still points at it, including a
+		// terminal record whose updated save has not succeeded yet.
+		if j.FileID != "" {
 			referenced[j.FileID+".pdf"] = true
 		}
 	}

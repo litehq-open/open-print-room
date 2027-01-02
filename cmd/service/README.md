@@ -92,11 +92,17 @@ Pairing codes have ten characters in two groups of five, drawn with
 31-character alphabet gives about 49.5 bits of entropy. Lowercase input and
 optional dashes or spaces are accepted. Codes are normalized before hashing,
 and only their SHA-256 hashes are stored in `pairing.json`; they are single-use
-and expire after 15 minutes. Paired print computers are stored in
-`print_pcs.json` with token hashes, version and last-seen time. Both files are
-written atomically. The print computer record is saved before the code is
-marked used. Withdrawing a computer revokes its token and marks waiting jobs
-failed with the detail `printer removed`, so they cannot be offered elsewhere.
+and expire after 15 minutes. Paired print computers, paired printer records,
+consumed code hashes and withdrawal records are stored together in
+`print_pcs.json`. The exchange writes the new computer, any new paired printer
+and the consumed code in one atomic commit. On startup, consumed hashes take
+precedence if an outstanding code remains in `pairing.json`; that file is
+cleaned up on a best-effort basis. Waiting jobs for a withdrawn printer are
+marked failed with the detail `printer removed` after revocation. Job records
+are saved before their private files are deleted, and startup or admin queue
+sweeps retry interrupted job updates. Paired printer ownership is kept apart
+from the creating computer: a paired printer is removed when no paired print
+computer remains bound to it, and config-file printers stay.
 Heartbeat version/last-seen state is written no more than once per minute.
 
 Run `print-pc -pair -service <https-url> -code <code> -config <path>` at the

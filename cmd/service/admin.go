@@ -139,6 +139,7 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	}
 	csrf := html.EscapeString(s.csrfForSession(as.Sid))
 	s.mu.Lock()
+	s.sweepLocked(s.now())
 	links := make([]LinkRecord, 0, len(s.links))
 	for _, l := range s.links {
 		links = append(links, *l)
@@ -454,25 +455,61 @@ func (s *Service) readAdminFormSession(w http.ResponseWriter,r *http.Request) (a
 	var zero adminSession; as,ok:=s.readAdminSession(r);if !ok {writePlain(w,401,"Please sign in as admin.");return zero,false};r.Body=http.MaxBytesReader(w,r.Body,maxJSONBody);if r.ParseForm()!=nil||!constantTimeEqual(r.PostForm.Get("csrf"),s.csrfForSession(as.Sid)){writePlain(w,403,"That form could not be accepted.");return zero,false};return as,true
 }
 
-func (s *Service) handleAdminWithdrawPC(w http.ResponseWriter,r *http.Request) {
-	if r.Method!=http.MethodPost {writePlain(w,405,"That method is not allowed here.");return}
-	if _,ok:=s.readAdminFormSession(w,r);!ok{return}
-	id:=strings.TrimSuffix(strings.TrimPrefix(r.URL.Path,"/admin/print-pcs/"),"/withdraw")
-	s.mu.Lock();defer s.mu.Unlock()
-	for i,pc:=range s.printPCs { if pc.ID!=id||!pc.Paired { continue }
-		// Fail every not-yet-printed job assigned to this computer's printer
-		// before revoking it. Failed jobs cannot be claimed by another computer.
-		for _,job:=range s.jobs { if job.Printer==pc.Printer && !job.Reported && (job.State==protocol.StateQueued||job.State==protocol.StateOffered||job.State==protocol.StatePrinting) {
-			updated:=*job; updated.State=protocol.StateFailed; updated.Detail="printer removed"; oldFile:=updated.FileID; updated.FileID=""
-			if err:=s.saveJobLocked(&updated);err!=nil { writePlain(w,500,"Something went wrong.");return }; *job=updated; s.removeBlobLocked(oldFile)
-		} }
-		old:=append([]PrintPCConfig(nil),s.printPCs...); s.printPCs=append(s.printPCs[:i],s.printPCs[i+1:]...)
-		if err:=s.savePrintPCsLocked();err!=nil { s.printPCs=old; writePlain(w,500,"Something went wrong.");return }
-		used:=false;for _,other:=range s.printPCs {if other.Printer==pc.Printer {used=true}}
-		if !used&&pc.CreatedPrinter {delete(s.printersByID,pc.Printer);s.removePrinterLocked(pc.Printer)}
-		w.Header().Set("Location","/admin");w.WriteHeader(http.StatusSeeOther);return
+func (s *Service) handleAdminWithdrawPC(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writePlain(w, 405, "That method is not allowed here.")
+		return
 	}
-	writePlain(w,404,"Print computer not found.")
+	if _, ok := s.readAdminFormSession(w, r); !ok {
+		return
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/admin/print-pcs/"), "/withdraw")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, pc := range s.printPCs {
+		if pc.ID != id || !pc.Paired {
+			continue
+		}
+		newPCs := append(append([]PrintPCConfig(nil), s.printPCs[:i]...), s.printPCs[i+1:]...)
+		newWithdrawals := append(append([]printerWithdrawal(nil), s.withdrawals...), printerWithdrawal{Printer: pc.Printer, PrintPC: pc.ID, At: s.now()})
+		stillBound := false
+		for _, other := range newPCs {
+			if other.Paired && other.Printer == pc.Printer {
+				stillBound = true
+				break
+			}
+		}
+		removePrinter := !stillBound && s.pairedPrinterIDs[pc.Printer]
+		newPairedPrinters := s.pairedPrinters
+		if removePrinter {
+			kept := make([]pairedPrinterRecord, 0, len(s.pairedPrinters))
+			for _, p := range s.pairedPrinters {
+				if p.ID != pc.Printer {
+					kept = append(kept, p)
+				}
+			}
+			newPairedPrinters = kept
+		}
+		// The revocation and withdrawal record are one atomic commit. The
+		// token is dead as soon as this returns.
+		if err := s.writePrintPCStoreLocked(printPCStore{PrintPCs: newPCs, PairedPrinters: newPairedPrinters, UsedCodes: s.usedPairingCodes, Withdrawals: newWithdrawals}); err != nil {
+			writePlain(w, 500, "Something went wrong.")
+			return
+		}
+		s.printPCs = newPCs
+		s.withdrawals = newWithdrawals
+		s.pairedPrinters = newPairedPrinters
+		if removePrinter {
+			delete(s.pairedPrinterIDs, pc.Printer)
+			s.removePrinterLocked(pc.Printer)
+		}
+		// Waiting jobs are failed after revocation and retried on every sweep.
+		s.sweepLocked(s.now())
+		w.Header().Set("Location", "/admin")
+		w.WriteHeader(http.StatusSeeOther)
+		return
+	}
+	writePlain(w, 404, "Print computer not found.")
 }
 
 func (s *Service) handleAdminLogout(w http.ResponseWriter, r *http.Request) {

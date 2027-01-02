@@ -48,7 +48,7 @@ func TestSecureProtectedDirectoryCreatesBeforeACL(t *testing.T) {
 	if secured != path {
 		t.Fatalf("ACL applied to %q, want %q", secured, path)
 	}
-	if len(commands) < 2 || !strings.Contains(commands[0], "/reset") || !strings.Contains(commands[1], "/inheritance:r") || !strings.Contains(commands[1], "*S-1-5-18:(OI)(CI)(F)") || !strings.Contains(commands[1], "*S-1-5-32-544:(OI)(CI)(F)") {
+	if len(commands) < 3 || !strings.Contains(commands[0], "/setowner") || !strings.Contains(commands[1], "/reset") || !strings.Contains(commands[2], "/inheritance:r") || !strings.Contains(commands[2], "*S-1-5-18:(OI)(CI)(F)") || !strings.Contains(commands[2], "*S-1-5-32-544:(OI)(CI)(F)") {
 		t.Fatalf("new directory ACL was not reset then locked: %v", commands)
 	}
 }

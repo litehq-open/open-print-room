@@ -376,10 +376,11 @@ Base path `/connected/v1`. Every request carries `Authorization: Bearer <connect
 Returns `200`:
 
 ```json
-[{"person":"member-001"}]
+[{"person":"member-001","company":"Harbour House"}]
 ```
 
-- Person numbers only, never a name or email.
+- `person` is a person number, never a name or email. `company` is plain text and may be empty.
+- Person numbers are unique. A config file with the same person number twice is refused at start, and the error names the duplicate number.
 - An empty list is `[]`.
 
 ### 5.2 GET /connected/v1/printers
@@ -404,16 +405,18 @@ Query: `?from=2027-01-01&to=2027-01-31`.
 - Returns `200`:
 
 ```json
-[{"person":"member-001","pages":42,"jobs":7,"split":[{"color":true,"paper":"A4","pages":30,"jobs":5},{"color":false,"paper":"A4","pages":8,"jobs":1},{"color":false,"paper":"A3","pages":4,"jobs":1}]}]
+[{"person":"member-001","pages":3,"jobs":1,"two_sided_sheets":1,"one_sided_sheets":1,"split":[{"company":"Harbour House","printer":"harbour-front","paper":"A4","color":true,"sides":"two-sided","pages":3,"jobs":1,"two_sided_sheets":1,"one_sided_sheets":1}],"days":[{"date":"2027-01-01","pages":3,"jobs":1,"two_sided_sheets":1,"one_sided_sheets":1,"split":[{"company":"Harbour House","printer":"harbour-front","paper":"A4","color":true,"sides":"two-sided","pages":3,"jobs":1,"two_sided_sheets":1,"one_sided_sheets":1}]}],"weeks":[{"week_start":"2027-01-01","week_end":"2027-01-03","pages":3,"jobs":1,"two_sided_sheets":1,"one_sided_sheets":1,"split":[{"company":"Harbour House","printer":"harbour-front","paper":"A4","color":true,"sides":"two-sided","pages":3,"jobs":1,"two_sided_sheets":1,"one_sided_sheets":1}]}]}]
 ```
 
 - `pages` = pages x copies of that person's `printed` jobs in the period. `jobs` = number of `printed` jobs in the period.
-- `split` has one entry per `color`/`paper` combination with at least one printed page in the period. Each entry has `color`, `paper`, `pages` and `jobs`.
+- `split` has one entry per `company`/`printer`/`paper`/`color`/`sides` combination with printed jobs. Each bucket has `pages`, `jobs`, `two_sided_sheets` and `one_sided_sheets`. `days` contains those totals and a split for each local date. `weeks` contains the same totals and split with `week_start` and `week_end`.
+- Weeks start Monday and never cross a month boundary. The first and last weeks are clipped to the month and requested date range. January 2027 starts with January 1 to 3, then January 4 to 10.
 - `color` `true` is color and `false` is black and white. `paper` is `A4` or `A3`.
 - For each split entry, `pages` = pages x copies of that person's `printed` jobs in the period with those options, and `jobs` = number of those printed jobs.
-- Split entries are in a fixed order: `color` true before false, and within each color `paper` `A4` before `A3`.
+- Split entries are ordered by company, printer, paper, color (`true` before `false`) and sides. Days and weeks are ascending.
 - The sum of `split[].pages` equals `pages`, and the sum of `split[].jobs` equals `jobs`.
-- Options come from the job's stored options (`color`, `paper`). Copies are already included in pages x copies.
+- Options and printer come from the stored job. Company is snapshotted when the job is accepted. Copies are included in pages and sheet totals.
+- A one-sided job contributes pages x copies one-sided sheets. A two-sided job contributes floor(pages / 2) two-sided sheets and pages mod 2 one-sided sheets per copy.
 - Only printed jobs count. Queued, failed, unknown and expired jobs are never counted.
 - People with no printed jobs in the period are omitted.
 
@@ -439,11 +442,12 @@ The admin runs the settings page. The admin session cookie is `opr_admin`, separ
 ### 6.3 GET /admin
 
 - Auth: `opr_admin` session cookie. Without a valid session: `401`, a plain message, no settings data. A member session (`opr_member`) never gets the admin page.
-- Returns the HTML settings page: people, printers, print PCs, connected system, personal links, the building time zone, the job queue and page counts per person.
+- Returns the HTML settings page: people and their companies, printers, print PCs, connected system, personal links, the building time zone, the job queue and page counts per person.
+- Each person has a company form at `POST /admin/people/{person}/company`. It requires the admin session and `csrf`; the company is plain text, may be empty, and is saved as an override in `data_dir/settings.json`. Saving the time zone alone stores no companies. An override wins over the company in the config file, including an explicit empty override saved by submitting an empty company. There is no admin control to remove an override; to follow the config file again, remove the person's entry from `companies` in `settings.json` and restart. Invalid control characters or text over 200 bytes is refused.
 - The building time zone is an admin setting: an IANA time zone name, for example `Pacific/Auckland`. The default is `UTC`. Page counts use it to decide which local date a job belongs to and which local dates `from` and `to` cover (section 5.3).
 - The settings page has a form `POST /admin/settings/timezone` with hidden field `csrf` and field `time_zone`. Success: `303 See Other` to `/admin`. An invalid or unknown time zone name is refused in the settings with `400` and a plain message, and the setting is not changed. An unknown zone is refused, never guessed.
 - The job queue lists all jobs, newest first, with ties broken by job id so the order is always the same. Each job shows its job id, person, printer, options (`color`, `paper`, copies), `pages`, total pages = pages x copies, state (an `offered` job is shown as `printing`), created time and, when printed, printed time. Times are shown in the building time zone. The queue never shows a file name or file content.
-- The page counts section has a form `GET /admin` with query fields `from` and `to`, ISO dates `YYYY-MM-DD`, local calendar dates in the building time zone, both inclusive. With neither field the period is the current month in the building time zone. The numbers follow the same rules as `GET /connected/v1/page-counts` (section 5.3): per person `pages` = pages x copies of printed jobs in the period, `jobs` = number of printed jobs in the period, and the split by `color`/`paper` with the same sums and fixed order. People with no printed jobs in the period are omitted.
+- The page counts section uses the same helper and response totals, split dimensions, per-day and per-week sums as `GET /connected/v1/page-counts` (section 5.3). People with no printed jobs in the period are omitted.
 - A missing `from` or `to` (one given and the other absent), an invalid date, or `from` after `to` gives `400` with a plain message and no data.
 - The page renders without JavaScript and everything shown is HTML-escaped.
 - The personal printer addresses section lists each address and offers make, replace and withdraw forms. There is one active address per person and printer. Making or replacing one shows the new address once on a `201` page; that page links back to `/admin` and is not cached. Only the SHA-256 token hash is stored. Withdrawal takes effect at once.
@@ -493,6 +497,6 @@ Paths are relative to the service address. Every API path has the `v1` prefix.
 | GET | `/print-pc/v1/jobs/{job_id}/state` | Print PC the job was offered to | Bearer print PC token | `200` job state (`queued`, `offered`, `printing`, `printed`, `failed`, `unknown`, `expired`) |
 | POST | `/print-pc/v1/jobs/{job_id}/report` | Print PC the job was offered to | Bearer print PC token | `200` stored result (`printed`, `failed` or `unknown`, `pages_printed`, `event_pages`, `mismatch`); first report wins |
 | POST | `/print-pc/v1/heartbeat` | Print PC | Bearer print PC token | `200` `{"print_pc":"...","ok":true}` |
-| GET | `/connected/v1/people` | Connected system | Bearer connected-system token | `200` list of person numbers only |
+| GET | `/connected/v1/people` | Connected system | Bearer connected-system token | `200` list of `person` and `company` objects |
 | GET | `/connected/v1/printers` | Connected system | Bearer connected-system token | `200` list of printers with `paper`, `color`, `duplex` and `pdf_direct` |
-| GET | `/connected/v1/page-counts` | Connected system | Bearer connected-system token | `200` list of `person`, `pages` (pages x copies of printed jobs in the period), `jobs`, and `split` per `color`/`paper` combination; dates are local to the building time zone |
+| GET | `/connected/v1/page-counts` | Connected system | Bearer connected-system token | `200` list of `person`, `pages`, `jobs`, `two_sided_sheets`, `one_sided_sheets`, and `split` buckets by `company`/`printer`/`paper`/`color`/`sides`, each with `pages`, `jobs`, `two_sided_sheets` and `one_sided_sheets`; `days` and `weeks` use the same totals and buckets, with weeks clipped to the requested date range; dates are local to the building time zone |

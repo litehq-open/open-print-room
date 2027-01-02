@@ -16,6 +16,7 @@ import (
 type JobRecord struct {
 	ID           string           `json:"id"`
 	Person       string           `json:"person"`
+	Company      string           `json:"company,omitempty"`
 	Printer      string           `json:"printer"`
 	Options      protocol.Options `json:"options"`
 	Pages        int              `json:"pages"`

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/litehq-open/open-print-room/internal/ipp"
 	"github.com/litehq-open/open-print-room/internal/protocol"
@@ -2019,6 +2020,99 @@ func TestAppleProfileHostilePrinterName(t *testing.T) {
 	}
 	if !bytes.Contains(body, []byte("&lt;tag&gt;")) {
 		t.Error("profile does not contain the escaped hostile printer name")
+	}
+}
+
+// assertValidXMLText fails when text is not valid UTF-8 or contains a rune
+// that XML 1.0 does not allow in character data.
+func assertValidXMLText(t *testing.T, label, text string) {
+	t.Helper()
+	if !utf8.ValidString(text) {
+		t.Errorf("%s is not valid UTF-8", label)
+	}
+	for i := 0; i < len(text); {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		i += size
+		if r == utf8.RuneError && size == 1 {
+			t.Errorf("%s contains an invalid UTF-8 byte", label)
+			continue
+		}
+		allowed := r == 0x09 ||
+			r == 0x0A ||
+			r == 0x0D ||
+			(r >= 0x20 && r <= 0xD7FF) ||
+			(r >= 0xE000 && r <= 0xFFFD) ||
+			(r >= 0x10000 && r <= 0x10FFFF)
+		if !allowed {
+			t.Errorf("%s contains XML-illegal rune %U", label, r)
+		}
+	}
+}
+
+func TestPrintDownloadsDropXMLIllegalPrinterNameCharacters(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     string
+		cleaned string
+	}{
+		{"start of heading", "Harbour \x01 printer", "Harbour  printer"},
+		{"vertical tab and form feed", "Harbour \x0b\x0c printer", "Harbour  printer"},
+		{"unit separator", "Harbour \x1f printer", "Harbour  printer"},
+		{"noncharacters", "Harbour \ufffe\uffff printer", "Harbour  printer"},
+		{"lone invalid UTF-8", "Harbour \xff printer", "Harbour  printer"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t, func(cfg *Config) {
+				cfg.Printers = append(cfg.Printers, protocol.Printer{
+					ID: "harbour-odd", Name: tc.raw, Paper: []string{"A4"},
+				})
+			})
+			adminCookie, adminCSRF := env.adminLogin()
+			resp, body := env.createAddressNamed(adminCookie, adminCSRF, "member-001", "harbour-odd", "", "Office laptop")
+			if resp.StatusCode != http.StatusCreated {
+				t.Fatalf("create address status = %d, want 201 (body %s)", resp.StatusCode, body)
+			}
+			token := extractAddressToken(t, body)
+			address := "https://prints.harbour-house.example/print/" + token
+			wantPrinterLine := "Printer: " + tc.cleaned + " (B&amp;W)"
+			if !strings.Contains(string(body), wantPrinterLine) {
+				t.Errorf("one-time page does not show the cleaned printer name %q", tc.cleaned)
+			}
+
+			resp, pageBody := env.do(http.MethodGet, "/print/"+token, "", nil, nil, "")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("GET /print/<token> status = %d, want 200 (body %s)", resp.StatusCode, pageBody)
+			}
+			if !strings.Contains(string(pageBody), wantPrinterLine) {
+				t.Errorf("Add the printer page does not show the cleaned printer name %q", tc.cleaned)
+			}
+
+			resp, scriptBody := env.do(http.MethodGet, "/print/"+token+windowsScriptSuffix, "", nil, nil, "")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("GET %s status = %d, want 200 (body %s)", windowsScriptSuffix, resp.StatusCode, scriptBody)
+			}
+			assertDownloadHeaders(t, resp, "text/plain", windowsScriptFilename)
+			script := string(scriptBody)
+			assertValidXMLText(t, "Windows script", script)
+			wantLine := "Add-Printer -IppURL '" + address + "' -Name '" + tc.cleaned + "'"
+			lines := scriptCommandLines(script)
+			if len(lines) != 1 {
+				t.Fatalf("Windows script has %d command lines, want 1: %q", len(lines), lines)
+			}
+			if lines[0] != wantLine {
+				t.Errorf("Windows script command = %q, want %q", lines[0], wantLine)
+			}
+
+			resp, profileBody := env.do(http.MethodGet, "/print/"+token+appleProfileSuffix, "", nil, nil, "")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("GET %s status = %d, want 200 (body %s)", appleProfileSuffix, resp.StatusCode, profileBody)
+			}
+			assertDownloadHeaders(t, resp, "application/x-apple-aspen-config", appleProfileFilename)
+			assertValidXMLText(t, "Apple profile", string(profileBody))
+			assertAppleProfile(t, profileBody,
+				"prints.harbour-house.example", "/print/"+token, tc.cleaned)
+		})
 	}
 }
 

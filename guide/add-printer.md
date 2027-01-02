@@ -14,7 +14,10 @@ Samples use Harbour House and the placeholder service address
 
 - The printer display name. For a configured printer named `Front office`, a
   B&W address shows `Front office` and a color address shows
-  `Front office color`.
+  `Front office color`. Characters that XML 1.0 does not allow in text
+  (control characters and invalid UTF-8) are dropped from the display name
+  first, so the page, the Windows script and the Apple profile show the same
+  cleaned name.
 - The address name the admin gave it, for example `Office laptop`. An address
   made before names existed is shown as `Printer address`.
 - The kind, `B&W` or `color`. A B&W address prints black and white only. A
@@ -106,6 +109,8 @@ The Apple profile is an unsigned XML property list with a `com.apple.airprint`
 payload; the payload keys follow Apple's Device Management schema at
 <https://developer.apple.com/documentation/devicemanagement/airprint> and
 <https://developer.apple.com/documentation/devicemanagement/airprint/airprintitem>.
+Every text value is XML-escaped after XML-illegal characters are dropped, so
+the profile is always well-formed XML.
 
 ## iPhone and iPad
 

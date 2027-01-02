@@ -77,9 +77,44 @@ func addressDisplayName(name string) string {
 	return name
 }
 
+// isXMLChar reports whether r is allowed in XML 1.0 character data: #x9,
+// #xA, #xD, #x20-#xD7FF, #xE000-#xFFFD and #x10000-#x10FFFF.
+func isXMLChar(r rune) bool {
+	return r == 0x09 ||
+		r == 0x0A ||
+		r == 0x0D ||
+		(r >= 0x20 && r <= 0xD7FF) ||
+		(r >= 0xE000 && r <= 0xFFFD) ||
+		(r >= 0x10000 && r <= 0x10FFFF)
+}
+
+// cleanXMLText drops invalid UTF-8 bytes and characters that XML 1.0 does not
+// allow in character data. A configured printer name is cleaned with it before
+// the page, the Windows script and the Apple profile are made, so all three
+// show the same valid text and the profile is always well-formed XML.
+func cleanXMLText(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for len(s) > 0 {
+		r, size := utf8.DecodeRuneInString(s)
+		s = s[size:]
+		if r == utf8.RuneError && size == 1 {
+			continue
+		}
+		if !isXMLChar(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 // addressPrinterName is the printer name the IPP endpoint and the pages show
 // for an address. A color address adds " color" to the configured name.
+// XML-illegal characters and invalid UTF-8 are dropped first so the page, the
+// Windows script and the Apple profile show the same cleaned display name.
 func addressPrinterName(name, kind string) string {
+	name = cleanXMLText(name)
 	if addressKind(kind) == "color" {
 		return name + " color"
 	}
@@ -179,8 +214,11 @@ func powerShellSingleQuoted(s string) string {
 // hostname or IP address for the directed discovery of an IPP (Internet
 // Printing Protocol) printer to add to the specified computer") and sets the
 // printer name to the display name shown on the page. Both values are quoted
-// as PowerShell single-quoted strings and nothing else is interpolated.
+// as PowerShell single-quoted strings and nothing else is interpolated. The
+// printer name has XML-illegal characters dropped so the script matches the
+// page and the Apple profile.
 func windowsPrinterScript(address, printerName string) string {
+	printerName = cleanXMLText(printerName)
 	var b strings.Builder
 	b.WriteString("# Open Print Room: add this printer for your own account.\n")
 	b.WriteString("# This file contains your private printer address. Treat it like a password and do not share it.\n")
@@ -222,12 +260,14 @@ func publicURLHost(publicURL string) (string, error) {
 
 const appleProfileDescription = "Adds the Open Print Room printer for your own account. This profile contains your private printer address; do not share it."
 
-// writePlistString writes a key and a string value with XML escaping.
+// writePlistString writes a key and a string value as XML 1.0 character data.
+// XML-illegal characters and invalid UTF-8 are dropped before escaping so
+// every value written into the plist is valid XML.
 func writePlistString(b *bytes.Buffer, key, value string) {
 	b.WriteString("<key>")
-	_ = xml.EscapeText(b, []byte(key))
+	_ = xml.EscapeText(b, []byte(cleanXMLText(key)))
 	b.WriteString("</key>\n<string>")
-	_ = xml.EscapeText(b, []byte(value))
+	_ = xml.EscapeText(b, []byte(cleanXMLText(value)))
 	b.WriteString("</string>\n")
 }
 
@@ -241,9 +281,10 @@ func writePlistString(b *bytes.Buffer, key, value string) {
 // optional, iOS 11 and later):
 // https://developer.apple.com/documentation/devicemanagement/airprint
 // https://developer.apple.com/documentation/devicemanagement/airprint/airprintitem
-// The profile is unsigned: no certificate is bought. Every text value is
-// XML-escaped, and the PayloadUUID and PayloadIdentifier values are fresh
-// random UUID v4 values for every request.
+// The profile is unsigned: no certificate is bought. Every text value has
+// XML-illegal characters and invalid UTF-8 dropped and is XML-escaped, and
+// the PayloadUUID and PayloadIdentifier values are fresh random UUID v4 values
+// for every request.
 func appleProfile(host, resourcePath, printerName string) ([]byte, error) {
 	profileUUID, err := newUUIDv4()
 	if err != nil {

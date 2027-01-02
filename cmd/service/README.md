@@ -111,7 +111,10 @@ configuration profile on request. Both are generated in memory, sent with
 `Content-Disposition: attachment` filename with no token or printer name, and
 are never written to disk, cached or logged. The script has comment lines and
 one `Add-Printer -IppURL` line with the address and printer display name as
-PowerShell single-quoted strings (every `'` doubled). The profile has a
+PowerShell single-quoted strings (every `'` doubled). XML-illegal control
+characters and invalid UTF-8 are dropped from the printer display name for the
+page, the script and the profile, and every profile text value is XML-escaped.
+The profile has a
 `Configuration` payload and one `com.apple.airprint` payload whose `AirPrint`
 item has the public URL host name, `ResourcePath` `/print/<token>`, `Port` 443
 and `ForceTLS` true, per Apple's Device Management schema; if the public URL is

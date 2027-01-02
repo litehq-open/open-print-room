@@ -1417,6 +1417,172 @@ func TestIPPGetPrinterAttributes(t *testing.T) {
 	env.ippAssertNoTempFiles()
 }
 
+// ippPrinterUUIDAttr reads printer-uuid from one Get-Printer-Attributes answer
+// for token, optionally with requested-attributes.
+func ippPrinterUUIDAttr(t *testing.T, env *testEnv, token string, reqID int32, requested ...string) string {
+	t.Helper()
+	_, _, resp := ippDo(t, env, token, ippGetPrinterRequest(reqID, requested...))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	g := ippPrinterGroup(t, resp)
+	v, ok := g.URI("printer-uuid")
+	if !ok {
+		t.Fatalf("Get-Printer-Attributes (requested %v) has no printer-uuid", requested)
+	}
+	return v
+}
+
+func TestIPPPrinterUUIDFromAddressRecordID(t *testing.T) {
+	env := newIPPEnv(t, nil)
+	adminCookie, adminCSRF := env.adminLogin()
+
+	colorID, colorToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-001", "harbour-front", "color")
+	_, bwToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-001", "harbour-front", "monochrome")
+	_, otherToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-002", "harbour-front", "color")
+	_, sameKindToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-001", "harbour-front", "color")
+
+	colorUUID := ippPrinterUUIDAttr(t, env, colorToken, 1)
+	bwUUID := ippPrinterUUIDAttr(t, env, bwToken, 2)
+	otherUUID := ippPrinterUUIDAttr(t, env, otherToken, 3)
+	sameKindUUID := ippPrinterUUIDAttr(t, env, sameKindToken, 4)
+
+	// Every answer is urn:uuid with a version 4 RFC 4122 UUID body.
+	for name, u := range map[string]string{
+		"color":        colorUUID,
+		"B&W":          bwUUID,
+		"other person": otherUUID,
+		"same kind":    sameKindUUID,
+	} {
+		body, ok := strings.CutPrefix(u, "urn:uuid:")
+		if !ok || !isUUIDv4(body) {
+			t.Errorf("%s printer-uuid = %q, want urn:uuid with a version 4 UUID", name, u)
+		}
+	}
+
+	// Two addresses of one printer have different uuids, whether they differ
+	// by kind, by person, or in neither.
+	if colorUUID == bwUUID {
+		t.Errorf("color and B&W addresses of one printer share printer-uuid %q", colorUUID)
+	}
+	if colorUUID == otherUUID {
+		t.Errorf("two people's color addresses of one printer share printer-uuid %q", colorUUID)
+	}
+	if colorUUID == sameKindUUID {
+		t.Errorf("two color addresses for one person and printer share printer-uuid %q", colorUUID)
+	}
+
+	// The same address answers with the same uuid every time and in every
+	// requested-attributes answer that includes it.
+	if again := ippPrinterUUIDAttr(t, env, colorToken, 5); again != colorUUID {
+		t.Errorf("second answer printer-uuid = %q, want %q", again, colorUUID)
+	}
+	for i, requested := range [][]string{
+		{"printer-uuid"},
+		{"all"},
+		{"printer-description"},
+		{"printer-description", "job-template"},
+	} {
+		if got := ippPrinterUUIDAttr(t, env, colorToken, int32(10+i), requested...); got != colorUUID {
+			t.Errorf("requested-attributes %v printer-uuid = %q, want %q", requested, got, colorUUID)
+		}
+	}
+	_, _, tmplResp := ippDo(t, env, colorToken, ippGetPrinterRequest(20, "job-template"))
+	ippExpectStatus(t, tmplResp, ipp.StatusSuccessfulOK)
+	if ippPrinterGroup(t, tmplResp).Get("printer-uuid") != nil {
+		t.Error("job-template requested-attributes includes printer-uuid")
+	}
+
+	// The uuid is not built from the token or the public address.
+	for name, pair := range map[string]struct {
+		uuid  string
+		token string
+	}{
+		"color": {uuid: colorUUID, token: colorToken},
+		"B&W":   {uuid: bwUUID, token: bwToken},
+	} {
+		if strings.Contains(pair.uuid, pair.token) {
+			t.Errorf("%s printer-uuid contains the token", name)
+		}
+		if strings.Contains(pair.uuid, "prints.harbour-house.example") || strings.Contains(pair.uuid, "/print/") {
+			t.Errorf("%s printer-uuid contains the public address", name)
+		}
+	}
+
+	// Changing only the address record id, with the same token, changes the
+	// uuid: the record id is the only input.
+	env.svc.mu.Lock()
+	rec := env.svc.addrByHash[protocol.HashToken(colorToken)]
+	if rec == nil || rec.ID != colorID {
+		env.svc.mu.Unlock()
+		t.Fatalf("stored address record for the color token = %+v, want id %q", rec, colorID)
+	}
+	rec.ID = "addr-changed-only"
+	env.svc.mu.Unlock()
+	if changed := ippPrinterUUIDAttr(t, env, colorToken, 30); changed == colorUUID {
+		t.Errorf("printer-uuid did not change when only the address record id changed: %q", changed)
+	}
+}
+
+func TestIPPPrinterNameAndInfoMatchAddressKind(t *testing.T) {
+	env := newIPPEnv(t, nil)
+	adminCookie, adminCSRF := env.adminLogin()
+	_, colorToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-001", "harbour-front", "color")
+	_, bwToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-001", "harbour-front", "monochrome")
+	_, monoToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-001", "harbour-copy", "monochrome")
+
+	for _, tc := range []struct {
+		name  string
+		token string
+		want  string
+	}{
+		{"color address of a color printer", colorToken, "Front office color"},
+		{"B&W address of a color printer", bwToken, "Front office"},
+		{"B&W address of a B&W printer", monoToken, "Copy room"},
+	} {
+		_, _, resp := ippDo(t, env, tc.token, ippGetPrinterRequest(1))
+		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+		g := ippPrinterGroup(t, resp)
+		nameAttr := g.Get("printer-name")
+		if nameAttr == nil {
+			t.Errorf("%s has no printer-name", tc.name)
+		} else if v, ok := nameAttr.StringValue(); !ok || v != tc.want {
+			t.Errorf("%s printer-name = (%q, %v), want %q", tc.name, v, ok, tc.want)
+		}
+		if v, ok := g.Text("printer-info"); !ok || v != tc.want {
+			t.Errorf("%s printer-info = (%q, %v), want %q", tc.name, v, ok, tc.want)
+		}
+	}
+}
+
+func TestIPPPrinterUUIDStableAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	env1 := newTestEnvInDir(t, dir, nil)
+	adminCookie, adminCSRF := env1.adminLogin()
+	resp, body := env1.createAddressNamed(adminCookie, adminCSRF, "member-001", "harbour-front", "color", "Office laptop")
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create address status = %d, want 201 (body %s)", resp.StatusCode, body)
+	}
+	token := extractAddressToken(t, body)
+	rec := env1.activeAddressKind("member-001", "harbour-front", "color")
+	if rec == nil {
+		t.Fatal("created color address was not stored")
+	}
+	before := ippPrinterUUIDAttr(t, env1, token, 1)
+
+	env1.svc.Close()
+	_ = env1.srv.Close()
+	_ = env1.ln.Close()
+
+	env2 := newTestEnvInDir(t, dir, nil)
+	after := ippPrinterUUIDAttr(t, env2, token, 1)
+	if after != before {
+		t.Errorf("printer-uuid after restart = %q, want %q (address record id %q)", after, before, rec.ID)
+	}
+	recs := env2.addressRecords()
+	if len(recs) != 1 || recs[0].ID != rec.ID {
+		t.Fatalf("address records after restart = %+v, want id %q", recs, rec.ID)
+	}
+}
+
 func TestIPPCollectionRFC8010MemberEncodingAndMacOSA3Fixture(t *testing.T) {
 	wantMember := []byte{0x4a, 0, 0, 0, 15}
 	wantMember = append(wantMember, []byte("media-size-name")...)

@@ -255,7 +255,7 @@ func windowsPrinterScript(address, printerName string) string {
 	printerName = cleanXMLText(printerName)
 	var b strings.Builder
 	b.WriteString("\ufeff")
-	b.WriteString("# Open Print Room: add this printer for your own account.\n")
+	b.WriteString("# Open Print Room: add this printer. On Windows, " + sharedComputerWarning + ".\n")
 	b.WriteString("# This file contains your private printer address. Treat it like a password and do not share it.\n")
 	b.WriteString("# To run it: right-click this file and choose Run with PowerShell.\n")
 	b.WriteString("# If Windows policy refuses the script, use the manual steps on the Add the printer page,\n")
@@ -317,6 +317,12 @@ func publicURLHostPort(publicURL string) (string, int, error) {
 }
 
 const appleProfileDescription = "Adds the Open Print Room printer for your own account. This profile contains your private printer address; do not share it."
+
+// sharedComputerWarning says that Add-Printer -IppURL adds the printer to the
+// computer, not to the signed-in account: the printer is created for all
+// users of that Windows computer, and pages printed from it are counted for
+// the address holder. On a shared computer the web page is the safer route.
+const sharedComputerWarning = "everyone who uses this computer can print with it and the pages are counted for you; on a shared computer use the web page"
 
 // writePlistString writes a key and a string value as XML 1.0 character data.
 // XML-illegal characters and invalid UTF-8 are dropped before escaping so

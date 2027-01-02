@@ -48,6 +48,7 @@ Samples use Harbour House and the placeholder service address
   both downloads answer a plain `500` and make nothing. The profile identifiers
   and UUIDs are derived from the address record id, so the same address always
   makes the same profile and a different address makes a different one.
+  On Windows, everyone who uses this computer can print with it and the pages are counted for you; on a shared computer use the web page.
 
 Real device screenshots can be added later from a real-device test if wanted;
 none are shown here.
@@ -57,7 +58,9 @@ none are shown here.
 1. Click **Download Windows script**, right-click the downloaded
    `open-print-room-printer.ps1` file and choose **Run with PowerShell**. The
    script runs `Add-Printer -IppURL` with this personal address and the printer
-   name shown on the page for your own account. The command shown on the page
+   name shown on the page.
+   On Windows, everyone who uses this computer can print with it and the pages are counted for you; on a shared computer use the web page.
+   The command shown on the page
    is quoted with the same PowerShell single-quote function as the script and
    then HTML-escaped, so copying it is safe for any printer name. A non-admin
    account can add the printer where Windows policy allows it; if policy
@@ -95,6 +98,12 @@ name untouched, says that nothing was changed and that an old printer should
 be removed in Settings and the script run again, adds the printer inside
 try/catch, prints the result and waits for a key before closing. The Settings
 route and the print dialog options follow the Windows built-in IPP support.
+
+On Windows, the built-in Microsoft IPP Class Driver did not check the server
+certificate in our real test: a self-signed certificate that was not trusted
+on that PC was accepted and printed to. A self-signed or untrusted certificate
+therefore does not protect the personal address against someone in the middle
+on Windows. Use a publicly trusted certificate and a trusted network.
 
 ## Mac
 

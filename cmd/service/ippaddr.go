@@ -33,7 +33,9 @@ func (s *Service) savePrintAddressesLocked() error {
 	for _, a := range s.printAddresses {
 		list = append(list, a)
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].ID < list[j].ID
+	})
 	data, err := json.MarshalIndent(list, "", "  ")
 	if err != nil {
 		return err
@@ -82,6 +84,8 @@ func (s *Service) makeAddressIDLocked() (string, error) {
 }
 
 func addressKind(kind string) string {
-	if kind == "color" { return "color" }
+	if kind == "color" {
+		return "color"
+	}
 	return "monochrome"
 }

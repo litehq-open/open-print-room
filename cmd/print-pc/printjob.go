@@ -352,10 +352,10 @@ func (p *JobPrinter) printAndReport(jobCtx, parentCtx context.Context, job proto
 	}
 
 	opts := protocol.Options{
-		Paper:  job.Paper,
-		Copies: job.Copies,
-		Color:  job.Color,
-		Duplex: job.Duplex,
+		Paper:         job.Paper,
+		Copies:        job.Copies,
+		Color:         job.Color,
+		Duplex:        job.Duplex,
 		DuplexBinding: job.DuplexBinding,
 	}
 	if err := opts.Validate(); err != nil {

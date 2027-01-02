@@ -577,6 +577,8 @@ func ippReplayKey(identity string, docSum []byte, opts protocol.Options, format,
 	} else {
 		h.Write([]byte{0})
 	}
+	h.Write([]byte{0})
+	h.Write([]byte(opts.DuplexBinding))
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -1002,7 +1004,9 @@ func (s *Service) ippGetJobs(req *ipp.Request, ctx *ippRequestContext) ippReply 
 	s.mu.Unlock()
 	s.ippMu.Unlock()
 	// Newest first, by IPP job-id descending.
-	sort.Slice(entries, func(i, j int) bool { return entries[i].id > entries[j].id })
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].id > entries[j].id
+	})
 	groups := []*ipp.Group{ippOperationGroup()}
 	for i := range entries {
 		g := ippJobDescriptionGroup(entries[i].id, ctx.printerURI, &entries[i].job, false)
@@ -1099,11 +1103,12 @@ func ippJobState(state protocol.State) (int, string) {
 	return 6, "none"
 }
 
-// RFC 8011 section 5.3.7.2 permits zero-second Job Retention and Job Removal.
-// Terminal print records stay durable for counts and the admin queue, while
-// their IPP view is removed immediately. The Microsoft IPP Class Driver's
-// documented job-management operations include Get-Jobs/Get-Job-Attributes;
-// this endpoint therefore ends that view by returning no job after completion.
+// RFC 8011 section 5.3.7.2 permits zero-second Job Retention and Job Removal
+// phases. No job-retention-period attribute is advertised. Terminal print
+// records stay durable for counts and the admin queue, while their IPP view is
+// removed immediately. The Microsoft IPP Class Driver's documented
+// job-management operations include Get-Jobs/Get-Job-Attributes; this endpoint
+// therefore ends that view by returning no job after completion.
 func ippJobVisible(j *JobRecord) bool {
 	if j == nil {
 		return false
@@ -1392,8 +1397,10 @@ func resolveIPPJob(op, job *ipp.Group, printer protocol.Printer, base protocol.O
 			switch string(a.Values[0]) {
 			case "one-sided":
 				opts.Duplex = false
+				opts.DuplexBinding = ""
 			case "two-sided-long-edge":
 				opts.Duplex = true
+				opts.DuplexBinding = ""
 			case "two-sided-short-edge":
 				opts.Duplex = true
 				opts.DuplexBinding = "short-edge"
@@ -1484,34 +1491,63 @@ func parseIPPCollectionMembersDepth(b []byte, depth int) ([]ippColMember, []byte
 	}
 	var out []ippColMember
 	for len(b) > 0 {
-		if len(out) >= 64 || len(b) < 5 { return nil, nil, false }
+		if len(out) >= 64 || len(b) < 5 {
+			return nil, nil, false
+		}
 		tag := ipp.ValueTag(b[0])
 		b = b[1:]
-		nameLen := int(binary.BigEndian.Uint16(b[:2])); b = b[2:]
-		if nameLen > len(b) { return nil, nil, false }
+		nameLen := int(binary.BigEndian.Uint16(b[:2]))
+		b = b[2:]
+		if nameLen > len(b) {
+			return nil, nil, false
+		}
 		b = b[nameLen:]
-		if len(b) < 2 { return nil, nil, false }
-		valLen := int(binary.BigEndian.Uint16(b[:2])); b = b[2:]
-		if valLen > len(b) { return nil, nil, false }
-		val := b[:valLen]; b = b[valLen:]
+		if len(b) < 2 {
+			return nil, nil, false
+		}
+		valLen := int(binary.BigEndian.Uint16(b[:2]))
+		b = b[2:]
+		if valLen > len(b) {
+			return nil, nil, false
+		}
+		val := b[:valLen]
+		b = b[valLen:]
 		if tag == ipp.TagEndCollection {
-			if nameLen != 0 || valLen != 0 { return nil, nil, false }
+			if nameLen != 0 || valLen != 0 {
+				return nil, nil, false
+			}
 			return out, b, true
 		}
-		if tag != 0x4A || nameLen != 0 || valLen == 0 || len(b) < 5 { return nil, nil, false }
+		if tag != 0x4A || nameLen != 0 || valLen == 0 || len(b) < 5 {
+			return nil, nil, false
+		}
 		memberName := string(val)
-		valueTag := ipp.ValueTag(b[0]); b = b[1:]
-		if valueTag < 0x10 || valueTag == ipp.TagEndCollection { return nil, nil, false }
-		valueNameLen := int(binary.BigEndian.Uint16(b[:2])); b = b[2:]
-		if valueNameLen != 0 || len(b) < 2 { return nil, nil, false }
-		valueLen := int(binary.BigEndian.Uint16(b[:2])); b = b[2:]
-		if valueLen > len(b) { return nil, nil, false }
-		value := b[:valueLen]; b = b[valueLen:]
+		valueTag := ipp.ValueTag(b[0])
+		b = b[1:]
+		if valueTag < 0x10 || valueTag == ipp.TagEndCollection {
+			return nil, nil, false
+		}
+		valueNameLen := int(binary.BigEndian.Uint16(b[:2]))
+		b = b[2:]
+		if valueNameLen != 0 || len(b) < 2 {
+			return nil, nil, false
+		}
+		valueLen := int(binary.BigEndian.Uint16(b[:2]))
+		b = b[2:]
+		if valueLen > len(b) {
+			return nil, nil, false
+		}
+		value := b[:valueLen]
+		b = b[valueLen:]
 		m := ippColMember{tag: valueTag, name: memberName, val: value}
 		if valueTag == ipp.TagBegCollection {
-			if valueLen != 0 { return nil, nil, false }
+			if valueLen != 0 {
+				return nil, nil, false
+			}
 			inner, rest, ok := parseIPPCollectionMembersDepth(b, depth+1)
-			if !ok { return nil, nil, false }
+			if !ok {
+				return nil, nil, false
+			}
 			m.col, b = inner, rest
 		}
 		out = append(out, m)
@@ -1628,10 +1664,6 @@ var ippJobTemplateAttrNames = map[string]bool{
 	"copies-supported":                    true,
 	"finishings-default":                  true,
 	"finishings-supported":                true,
-	"job-account-id-default":              true,
-	"job-account-id-supported":            true,
-	"job-accounting-user-id-default":      true,
-	"job-accounting-user-id-supported":    true,
 	"job-hold-until-default":              true,
 	"job-hold-until-supported":            true,
 	"job-priority-default":                true,
@@ -1714,63 +1746,58 @@ func selectIPPPrinterAttributes(all []ipp.Attribute, hasRequested bool, requeste
 // Printer Description Attributes) and Table 8 (Required Job Template
 // Attributes), plus the IPP Everywhere 1.1 additions (print-scaling,
 // job-hold-until, job-priority, job-sheets, number-up, pdl-override-supported
-// and printer-current-time). PWG 5100.14 Table 6 requires
-// ipp-features-supported, but this service does not claim the IPP Everywhere
-// profile (the only keyword defined by 5100.14 is ipp-everywhere), so it is
-// answered as no-value rather than with a feature it does not have. Required
-// names from Table 6:
+// and printer-current-time). The service names only the attributes it
+// implements: Table 6 attributes without a real value are omitted, except
+// where a standard out-of-band answer exists (no-value for the required
+// collection attributes, zero for document-password-supported, and the
+// keyword none for ipp-features-supported because the service does not claim
+// the IPP Everywhere profile). Required names answered:
 //
 //	charset-configured, charset-supported, color-supported,
 //	compression-supported, copies-default, copies-supported,
 //	document-format-default, document-format-supported,
-//	finishings-default, finishings-supported,
+//	document-password-supported, finishings-default, finishings-supported,
 //	generated-natural-language-supported, identify-actions-default,
 //	identify-actions-supported, ipp-features-supported,
-//	ipp-versions-supported, job-account-id-default, job-account-id-supported,
-//	job-accounting-user-id-default, job-accounting-user-id-supported,
-//	job-constraints-supported, job-creation-attributes-supported,
-//	job-ids-supported, job-password-encryption-supported, job-preferred-attributes-supported,
-//	job-resolvers-supported, media-bottom-margin-supported,
-//	media-col-database,
-//	media-col-default, media-col-ready,
-//	media-col-supported, media-default, media-left-margin-supported,
-//	media-ready, media-right-margin-supported, media-size-supported,
-//	media-source-supported, media-supported, media-top-margin-supported,
-//	media-type-supported, multiple-document-jobs-supported,
-//	multiple-operation-timeout, multiple-operation-timeout-action,
-//	natural-language-configured, operations-supported,
-//	orientation-requested-default, orientation-requested-supported,
-//	output-bin-default, output-bin-supported, overrides-supported,
-//	page-ranges-supported, pages-per-minute, pages-per-minute-color,
-//	print-color-mode-default, print-color-mode-supported,
-//	print-content-optimize-default, print-content-optimize-supported,
-//	print-rendering-intent-default, print-rendering-intent-supported,
-//	print-quality-default, print-quality-supported, printer-alert,
-//	printer-alert-description, printer-charge-info, printer-charge-info-uri,
+//	ipp-versions-supported, job-constraints-supported,
+//	job-creation-attributes-supported, job-ids-supported,
+//	job-preferred-attributes-supported, job-resolvers-supported,
+//	media-bottom-margin-supported, media-col-database, media-col-default,
+//	media-col-ready, media-col-supported, media-default,
+//	media-left-margin-supported, media-ready, media-right-margin-supported,
+//	media-size-supported, media-source-supported, media-supported,
+//	media-top-margin-supported, media-type-supported,
+//	multiple-document-jobs-supported, multiple-operation-timeout,
+//	multiple-operation-timeout-action, natural-language-configured,
+//	operations-supported, orientation-requested-default,
+//	orientation-requested-supported, output-bin-default,
+//	output-bin-supported, overrides-supported, page-ranges-supported,
+//	pages-per-minute, pages-per-minute-color, print-color-mode-default,
+//	print-color-mode-supported, print-content-optimize-default,
+//	print-content-optimize-supported, print-rendering-intent-default,
+//	print-rendering-intent-supported, print-quality-default,
+//	print-quality-supported, printer-alert, printer-alert-description,
 //	printer-config-change-date-time, printer-config-change-time,
 //	printer-device-id, printer-geo-location, printer-get-attributes-supported,
 //	printer-icc-profiles, printer-icons, printer-info,
 //	printer-is-accepting-jobs, printer-location, printer-make-and-model,
-//	printer-mandatory-job-attributes, printer-more-info, printer-name,
-//	printer-organization, printer-organizational-unit,
-//	printer-resolution-default, printer-resolution-supported, printer-state,
-//	printer-state-change-date-time, printer-state-change-time,
-//	printer-state-message, printer-state-reasons, printer-supply,
-//	printer-supply-description, printer-supply-info-uri, printer-up-time,
-//	printer-uri-supported, printer-uuid,
-//	pwg-raster-document-resolution-supported,
-//	pwg-raster-document-sheet-back, pwg-raster-document-type-supported,
-//	queued-job-count, sides-default, sides-supported, uri-security-supported,
-//	uri-authentication-supported, which-jobs-supported.
+//	printer-more-info, printer-name, printer-organization,
+//	printer-organizational-unit, printer-resolution-default,
+//	printer-resolution-supported, printer-state, printer-state-change-date-time,
+//	printer-state-change-time, printer-state-message, printer-state-reasons,
+//	printer-supply, printer-supply-description, printer-supply-info-uri,
+//	printer-up-time, printer-uri-supported, printer-uuid,
+//	pwg-raster-document-resolution-supported, pwg-raster-document-sheet-back,
+//	pwg-raster-document-type-supported, queued-job-count, sides-default,
+//	sides-supported, uri-security-supported, uri-authentication-supported,
+//	which-jobs-supported.
 func (s *Service) ippPrinterAttributes(person string, printer protocol.Printer, printerURI string) []ipp.Attribute {
 	now := s.now()
 	up := now.Unix()
 	defPaper := defaultPaperFor(printer)
 	colorSupported := []string{"monochrome"}
-	colorPPM := int32(0)
 	if printer.Color {
 		colorSupported = append(colorSupported, "color")
-		colorPPM = 1
 	}
 	rasterTypes := []string{"sgray_8", "srgb_8"}
 	if printer.Color {
@@ -1797,27 +1824,23 @@ func (s *Service) ippPrinterAttributes(person string, printer protocol.Printer, 
 		ippAttrRange("copies-supported", 1, protocol.MaxCopies),
 		ippAttrMime("document-format-default", "application/pdf"),
 		ippAttrMime("document-format-supported", "application/pdf", "image/pwg-raster"),
+		ippAttrInteger("document-password-supported", 0),
 		ippAttrEnum("finishings-default", 3),
 		ippAttrEnum("finishings-supported", 3),
 		ippAttrNaturalLanguage("generated-natural-language-supported", "en"),
 		ippAttrKeyword("identify-actions-default", "none"),
 		ippAttrKeyword("identify-actions-supported", "none"),
 		// PWG 5100.14 Table 6 requires the attribute, but the service does
-		// not claim the IPP Everywhere profile, so no feature keyword is set.
-		ippAttrNoValue("ipp-features-supported"),
+		// not claim the IPP Everywhere profile; the keyword none is the
+		// real "no feature" value, without ipp-everywhere.
+		ippAttrKeyword("ipp-features-supported", "none"),
 		ippAttrKeyword("ipp-versions-supported", "1.1", "2.0"),
-		ippAttrName("job-account-id-default", ""),
-		ippAttrName("job-account-id-supported", ""),
-		ippAttrName("job-accounting-user-id-default", ""),
-		ippAttrName("job-accounting-user-id-supported", ""),
 		ippAttrNoValue("job-constraints-supported"),
 		ippAttrKeyword("job-creation-attributes-supported",
 			"copies", "media", "media-col", "sides", "print-color-mode",
 			"print-quality", "printer-resolution", "orientation-requested",
 			"document-format", "job-name", "document-name"),
 		ippAttrBool("job-ids-supported", true),
-		ippAttrInteger("job-retention-period", 0),
-		ippAttrKeyword("job-password-encryption-supported", "none"),
 		ippAttrNoValue("job-preferred-attributes-supported"),
 		ippAttrNoValue("job-resolvers-supported"),
 		ippAttrInteger("media-bottom-margin-supported", 423),
@@ -1854,7 +1877,13 @@ func (s *Service) ippPrinterAttributes(person string, printer protocol.Printer, 
 		ippAttrNoValue("overrides-supported"),
 		ippAttrBool("page-ranges-supported", false),
 		ippAttrInteger("pages-per-minute", 1),
-		ippAttrInteger("pages-per-minute-color", colorPPM),
+	}
+	if printer.Color {
+		// RFC 8011 section 5.4.37: a monochrome printer MUST NOT support
+		// pages-per-minute-color.
+		attrs = append(attrs, ippAttrInteger("pages-per-minute-color", 1))
+	}
+	attrs = append(attrs,
 		ippAttrKeyword("print-color-mode-default", "monochrome"),
 		ippAttrKeyword("print-color-mode-supported", colorSupported...),
 		ippAttrKeyword("print-content-optimize-default", "auto"),
@@ -1865,8 +1894,6 @@ func (s *Service) ippPrinterAttributes(person string, printer protocol.Printer, 
 		ippAttrEnum("print-quality-supported", 3, 4, 5),
 		ippAttrNoValue("printer-alert"),
 		ippAttrNoValue("printer-alert-description"),
-		ippAttrText("printer-charge-info", ""),
-		ippAttrNoValue("printer-charge-info-uri"),
 		ippAttrDateTime("printer-config-change-date-time", s.startedAt),
 		ippAttrInteger("printer-config-change-time", int32(s.startedAt.Unix())),
 		ippAttrText("printer-device-id", "MANUFACTURER:Open Print Room;COMMAND SET:application/pdf,image/pwg-raster;MODEL:Open Print Room;"),
@@ -1878,7 +1905,6 @@ func (s *Service) ippPrinterAttributes(person string, printer protocol.Printer, 
 		ippAttrBool("printer-is-accepting-jobs", true),
 		ippAttrText("printer-location", ""),
 		ippAttrText("printer-make-and-model", printer.Name),
-		ippAttrNoValue("printer-mandatory-job-attributes"),
 		ippAttrURI("printer-more-info", s.publicURL),
 		ippAttrName("printer-name", printer.Name),
 		ippAttrText("printer-organization", ""),
@@ -1920,7 +1946,7 @@ func (s *Service) ippPrinterAttributes(person string, printer protocol.Printer, 
 		ippAttrInteger("number-up-supported", 1),
 		ippAttrKeyword("print-scaling-default", "auto"),
 		ippAttrKeyword("print-scaling-supported", "auto", "auto-fit", "fill", "fit", "none"),
-	}
+	)
 	return attrs
 }
 

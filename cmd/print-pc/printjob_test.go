@@ -185,15 +185,15 @@ func newTestPrinter(svc *fakeJobService, dir string, drv *fakeDriverVersion, sp 
 func makeTestJob(pdf []byte, jobID string, opts protocol.Options) protocol.Job {
 	sum := sha256.Sum256(pdf)
 	return protocol.Job{
-		JobID:     jobID,
-		PrinterID: "harbour-front",
-		Copies:    opts.Copies,
-		Color:     opts.Color,
-		Duplex:    opts.Duplex,
+		JobID:         jobID,
+		PrinterID:     "harbour-front",
+		Copies:        opts.Copies,
+		Color:         opts.Color,
+		Duplex:        opts.Duplex,
 		DuplexBinding: opts.DuplexBinding,
-		Paper:     opts.Paper,
-		Size:      int64(len(pdf)),
-		SHA256:    hex.EncodeToString(sum[:]),
+		Paper:         opts.Paper,
+		Size:          int64(len(pdf)),
+		SHA256:        hex.EncodeToString(sum[:]),
 	}
 }
 

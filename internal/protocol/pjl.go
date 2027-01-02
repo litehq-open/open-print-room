@@ -28,7 +28,9 @@ func BuildPJLHead(opts Options) ([]byte, error) {
 	if opts.Duplex {
 		duplex = "ON"
 	}
-	if opts.DuplexBinding == "short-edge" { binding = "SHORTEDGE" }
+	if opts.DuplexBinding == "short-edge" {
+		binding = "SHORTEDGE"
+	}
 	render := "GRAYSCALE"
 	if opts.Color {
 		render = "COLOR"

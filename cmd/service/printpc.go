@@ -125,16 +125,16 @@ func (s *Service) handleClaim(w http.ResponseWriter, r *http.Request, pc PrintPC
 			*found = updated
 			jobID := found.ID
 			resp := protocol.Job{
-				JobID:     jobID,
-				PrinterID: found.Printer,
-				Pages:     found.Pages,
-				Copies:    found.Options.Copies,
-				Color:     found.Options.Color,
-				Duplex:    found.Options.Duplex,
+				JobID:         jobID,
+				PrinterID:     found.Printer,
+				Pages:         found.Pages,
+				Copies:        found.Options.Copies,
+				Color:         found.Options.Color,
+				Duplex:        found.Options.Duplex,
 				DuplexBinding: found.Options.DuplexBinding,
-				Paper:     found.Options.Paper,
-				Size:      found.Size,
-				SHA256:    found.SHA256,
+				Paper:         found.Options.Paper,
+				Size:          found.Size,
+				SHA256:        found.SHA256,
 			}
 			s.mu.Unlock()
 			s.logger.Printf("job %s offered", jobID)

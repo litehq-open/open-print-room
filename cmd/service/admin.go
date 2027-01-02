@@ -391,7 +391,9 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 				kinds = append(kinds, "color")
 			}
 			for _, kind := range kinds {
-				if activeAddress[person+"\x00"+p.ID+"\x00"+kind] { continue }
+				if activeAddress[person+"\x00"+p.ID+"\x00"+kind] {
+					continue
+				}
 				b.WriteString("<form method=\"post\" action=\"/admin/people/" + html.EscapeString(person) + "/addresses\">")
 				b.WriteString("<input type=\"hidden\" name=\"csrf\" value=\"" + csrf + "\">")
 				b.WriteString("<input type=\"hidden\" name=\"printer\" value=\"" + html.EscapeString(p.ID) + "\">")
@@ -689,7 +691,8 @@ func (s *Service) handleCreateAddress(w http.ResponseWriter, r *http.Request, pe
 		writePlain(w, http.StatusBadRequest, "Choose a known printer.")
 		return
 	}
-	if (rawKind != "" && rawKind != "monochrome" && rawKind != "color") || (kind == "color" && !printer.Color) {
+	if (rawKind != "" && rawKind != "monochrome" && rawKind != "color") ||
+		(kind == "color" && !printer.Color) {
 		writePlain(w, http.StatusBadRequest, "Choose a supported address kind.")
 		return
 	}
@@ -770,7 +773,9 @@ func (s *Service) handleReplaceAddress(w http.ResponseWriter, person, addrID str
 		return
 	}
 	for _, a := range s.printAddresses {
-		if a.ID != old.ID && a.Person == old.Person && a.Printer == old.Printer && addressKind(a.Kind) == addressKind(old.Kind) && !a.Withdrawn {
+		sameKind := addressKind(a.Kind) == addressKind(old.Kind)
+		if a.ID != old.ID && a.Person == old.Person && a.Printer == old.Printer &&
+			sameKind && !a.Withdrawn {
 			s.mu.Unlock()
 			writePlain(w, http.StatusBadRequest, "That person already has an active address for that printer.")
 			return

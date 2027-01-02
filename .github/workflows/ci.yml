@@ -45,6 +45,14 @@ jobs:
           endpoint="$(cat "$endpoint_file")"
           ipptool --version | tee "$RUNNER_TEMP/ipptool-version.txt"
           timeout 30s ipptool -tv "$endpoint" /usr/share/cups/ipptool/get-printer-attributes.test | tee "$RUNNER_TEMP/get-printer-attributes.txt"
+          if ! grep -q 'ipp-features-supported.*= none' "$RUNNER_TEMP/get-printer-attributes.txt"; then
+            echo "ipp-features-supported is not the keyword none" >&2
+            exit 1
+          fi
+          if grep -q 'ipp-everywhere' "$RUNNER_TEMP/get-printer-attributes.txt"; then
+            echo "Get-Printer-Attributes response advertises ipp-everywhere" >&2
+            exit 1
+          fi
           echo "get-printer-attributes.test: PASS" >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           cat "$RUNNER_TEMP/ipptool-version.txt" "$RUNNER_TEMP/get-printer-attributes.txt" >> "$GITHUB_STEP_SUMMARY"

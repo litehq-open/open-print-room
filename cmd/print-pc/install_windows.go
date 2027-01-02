@@ -13,7 +13,12 @@ import (
 	"time"
 )
 
-const installDir = `C:\Program Files\Open Print Room`
+// installDir and executablePath are variables so tests can point the
+// installer at temporary paths.
+var (
+	installDir     = `C:\Program Files\Open Print Room`
+	executablePath = os.Executable
+)
 
 type commandRunner func(context.Context, string, ...string) ([]byte, error)
 
@@ -35,7 +40,7 @@ func installPlatform(configPath string) error {
 	if err != nil { return errors.New("cannot resolve config filesystem paths") }
 	if err := secureFolder(dataDir); err != nil { return err }
 	if err := secureFolder(installDir); err != nil { return err }
-	source, err := os.Executable()
+	source, err := executablePath()
 	if err != nil { return errors.New("cannot locate print-pc executable") }
 	target := filepath.Join(installDir, "print-pc.exe")
 	if filepath.Clean(source) != filepath.Clean(target) {
@@ -125,7 +130,11 @@ func queryServiceConfig(ctx context.Context, runner commandRunner) (*serviceConf
 			if len(fields) > 0 {
 				switch fields[0] {
 				case "2":
-					config.start = "auto"
+					if strings.Contains(strings.ToUpper(value), "DELAYED") {
+						config.start = "delayed-auto"
+					} else {
+						config.start = "auto"
+					}
 				case "3":
 					config.start = "demand"
 				case "4":
@@ -202,9 +211,30 @@ func installStatePath() string {
 }
 
 func secureFolder(path string) error {
-	if err := os.MkdirAll(path, 0o700); err != nil { return errors.New("cannot create protected data folder") }
+	clean := filepath.Clean(path)
+	var created []string
+	for dir := clean; ; dir = filepath.Dir(dir) {
+		if _, err := os.Stat(dir); err == nil {
+			break
+		} else if !os.IsNotExist(err) {
+			return errors.New("cannot create protected data folder")
+		}
+		created = append(created, dir)
+		if parent := filepath.Dir(dir); parent == dir {
+			break
+		}
+	}
+	if err := os.MkdirAll(clean, 0o700); err != nil { return errors.New("cannot create protected data folder") }
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second); defer cancel()
-	return applyACL(ctx, path, true)
+	if len(created) == 0 {
+		return applyACL(ctx, clean, true)
+	}
+	for i := len(created) - 1; i >= 0; i-- {
+		if err := applyACL(ctx, created[i], true); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func secureProtectedDirectory(path string) error {

@@ -42,6 +42,7 @@ func runApp(ctx context.Context, configPath string) error {
 	logPath := filepath.Join(logDir, "print-pc.log")
 	// Inspect every existing protected path before creating anything. A bad
 	// existing ACL must stop startup without partially preparing other paths.
+	var missingDirs []string
 	for _, dir := range dirs {
 		info, statErr := os.Stat(dir)
 		if statErr == nil {
@@ -51,7 +52,9 @@ func runApp(ctx context.Context, configPath string) error {
 			if err := CheckTokenFileACL(dir); err != nil {
 				return err
 			}
-		} else if !os.IsNotExist(statErr) {
+		} else if os.IsNotExist(statErr) {
+			missingDirs = append(missingDirs, dir)
+		} else {
 			return fmt.Errorf("cannot inspect protected directory")
 		}
 	}
@@ -64,7 +67,7 @@ func runApp(ctx context.Context, configPath string) error {
 			return fmt.Errorf("cannot inspect protected file permissions")
 		}
 	}
-	for _, dir := range dirs {
+	for _, dir := range missingDirs {
 		if err := secureProtectedDirectory(dir); err != nil {
 			return err
 		}

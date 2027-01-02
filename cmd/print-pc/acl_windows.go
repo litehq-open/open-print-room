@@ -207,7 +207,7 @@ func aclRefusal(path string) error {
 
 func aclOwnerRefusal(path string) error {
 	return fmt.Errorf(
-		"the config file is owned by an account other than SYSTEM (*S-1-5-18) or Administrators (*S-1-5-32-544); fix it with: icacls \"%s\" /setowner \"*S-1-5-18\"",
+		"the protected path is owned by an account other than SYSTEM (*S-1-5-18) or Administrators (*S-1-5-32-544); fix it with: icacls \"%s\" /setowner \"*S-1-5-18\"",
 		path,
 	)
 }

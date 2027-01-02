@@ -897,6 +897,9 @@ func (s *Service) dropOwnPending(jobID int32, ctx *ippRequestContext) {
 	p := s.ippPending[jobID]
 	if p != nil && p.TokenHash == ctx.tokenHash && p.Person == ctx.person && p.PrinterID == ctx.printer.ID {
 		delete(s.ippPending, jobID)
+		if err := s.saveIPPStateLocked(); err != nil {
+			s.ippPending[jobID] = p
+		}
 	}
 }
 
@@ -1019,6 +1022,10 @@ func (s *Service) ippCancelJob(req *ipp.Request, ctx *ippRequestContext) ippRepl
 		if p := s.ippPending[id]; p != nil {
 			if p.TokenHash == ctx.tokenHash && p.Person == ctx.person && p.PrinterID == ctx.printer.ID {
 				delete(s.ippPending, id)
+				if err := s.saveIPPStateLocked(); err != nil {
+					s.ippPending[id] = p
+					return ippErrorReply(ipp.StatusServerErrorInternalError)
+				}
 				return ippErrorReply(ipp.StatusSuccessfulOK)
 			}
 			return ippErrorReply(ipp.StatusClientErrorNotFound)

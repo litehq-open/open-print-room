@@ -1032,12 +1032,25 @@ func TestIPPGetPrinterAttributes(t *testing.T) {
 		t.Fatalf("media-col-default is not a parsable collection")
 	}
 	defaultMemberNames := map[string]bool{}
+	defaultMembersByName := map[string]ippColMember{}
 	for _, m := range defaultMembers {
 		defaultMemberNames[m.name] = true
+		defaultMembersByName[m.name] = m
 	}
-	for _, member := range []string{"media-size", "media-source", "media-type"} {
+	for _, member := range []string{"media-size", "media-size-name", "media-source", "media-type", "media-bottom-margin", "media-left-margin", "media-right-margin", "media-top-margin"} {
 		if !defaultMemberNames[member] {
 			t.Errorf("media-col-default members = %v, missing %q", defaultMemberNames, member)
+		}
+	}
+	for _, margin := range []string{"media-bottom-margin", "media-left-margin", "media-right-margin", "media-top-margin"} {
+		m := defaultMembersByName[margin]
+		if len(m.val) != 4 || int32(binary.BigEndian.Uint32(m.val)) != 423 {
+			t.Errorf("media-col-default %s = %v, want 423", margin, m.val)
+		}
+	}
+	for _, attr := range []string{"media-bottom-margin-supported", "media-left-margin-supported", "media-right-margin-supported", "media-top-margin-supported"} {
+		if values := g.Get(attr); values == nil || len(values.Values) != 1 || len(values.Values[0]) != 4 || int32(binary.BigEndian.Uint32(values.Values[0])) != 423 {
+			t.Errorf("%s = %+v, want only 423", attr, values)
 		}
 	}
 	colDB := g.Get("media-col-database")
@@ -1052,6 +1065,20 @@ func TestIPPGetPrinterAttributes(t *testing.T) {
 			continue
 		}
 		dbPapers = append(dbPapers, paper)
+		members, ok := parseIPPCollection(body)
+		if !ok {
+			t.Errorf("media-col-database value does not parse")
+			continue
+		}
+		for _, margin := range []string{"media-bottom-margin", "media-left-margin", "media-right-margin", "media-top-margin"} {
+			found := false
+			for _, m := range members {
+				if m.name == margin {
+					found = len(m.val) == 4 && int32(binary.BigEndian.Uint32(m.val)) == 423
+				}
+			}
+			if !found { t.Errorf("media-col-database %s missing value 423", margin) }
+		}
 	}
 	if !ippContainsString(dbPapers, "A4") || !ippContainsString(dbPapers, "A3") {
 		t.Errorf("media-col-database papers = %v, want A4 and A3", dbPapers)
@@ -1455,6 +1482,33 @@ func TestIPPPrintJobPDFAndOptions(t *testing.T) {
 	if j.Options != wantOpts {
 		t.Errorf("media-col dimensions options = %+v, want %+v", j.Options, wantOpts)
 	}
+
+	// Both standard paper names and short paper names are accepted. Client
+	// media-col sources, types and margins are tolerated; a size-less
+	// collection resolves to the printer's default paper.
+	rateSafe()
+	_, _, resp = ippDoDoc(t, env, token, ippPrintJobRequest(39, "application/pdf",
+		ippReqKeyword("media", "iso_a3_297x420mm")), makeTestPDF(1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if got := env.ippJobByID(ippResponseJobID(t, resp)).Options.Paper; got != protocol.PaperA3 {
+		t.Errorf("standard media keyword mapped to %q, want A3", got)
+	}
+	rateSafe()
+	colDefault := ippCollectionBody(
+		ippCollectionMember(ipp.TagKeyword, "media-source", []byte("main")),
+		ippCollectionMember(ipp.TagKeyword, "media-type", []byte("stationery")),
+		ippCollectionMember(ipp.TagInteger, "media-left-margin", ippIntValue(0)),
+	)
+	_, _, resp = ippDoDoc(t, env, token, ippPrintJobRequest(40, "application/pdf",
+		ipp.Attribute{Tag: ipp.TagBegCollection, Name: "media-col", Values: [][]byte{colDefault}}), makeTestPDF(1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if got := env.ippJobByID(ippResponseJobID(t, resp)).Options.Paper; got != protocol.PaperA4 {
+		t.Errorf("media-col without size mapped to %q, want default A4", got)
+	}
+	rateSafe()
+	badPaperCol := ippCollectionBody(ippCollectionMember(ipp.TagKeyword, "media-size-name", []byte("na_letter_8.5x11in")))
+	ippExpectDocStatus(t, env, token, ippPrintJobRequest(41, "application/pdf",
+		ipp.Attribute{Tag: ipp.TagBegCollection, Name: "media-col", Values: [][]byte{badPaperCol}}), makeTestPDF(1), ipp.StatusClientErrorAttributesOrValuesNotSupported)
 
 	// Explicit one-sided and colour on a duplex colour printer.
 	rateSafe()

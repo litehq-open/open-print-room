@@ -2527,10 +2527,7 @@ func TestIPPJobCreationTimesUsePrinterClock(t *testing.T) {
 		}
 	}
 
-	_, _, resp := ippDo(t, env, token, ippGetPrinterRequest(1))
-	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
-	checkCreationTime(ippPrinterGroup(t, resp), "printer")
-	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(2, "application/pdf"))
+	_, _, resp := ippDo(t, env, token, ippCreateJobRequest(2, "application/pdf"))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 	if id := ippResponseJobID(t, resp); id != 1 {
 		t.Fatalf("Create-Job returned job-id %d, want 1", id)

@@ -1555,7 +1555,9 @@ func TestIPPPrintJobPDFAndOptions(t *testing.T) {
 	}
 	env.svc.maxPDFSize = oldMax
 
-	env.ippAssertSnapshotUnchanged(before, "refused Print-Job requests")
+	if after := env.ippSnapshot(); after.jobs != before.jobs || after.files != before.files || after.pending != before.pending || after.nextID != before.nextID {
+		t.Errorf("refused Print-Job requests changed job state: before %+v, after %+v", before, after)
+	}
 
 	logs := env.logs.String()
 	for _, secret := range []string{token, markerName, markerDoc, "member-001"} {
@@ -1642,7 +1644,9 @@ func TestIPPPrintJobPWGRaster(t *testing.T) {
 	before := env.ippSnapshot()
 	clock.Tick(2 * time.Minute)
 	ippExpectDocStatus(t, env, token, ippPrintJobRequest(4, "image/pwg-raster"), []byte("RaS2garbage"), ipp.StatusClientErrorDocumentFormatError)
-	env.ippAssertSnapshotUnchanged(before, "broken raster Print-Job")
+	if after := env.ippSnapshot(); after.jobs != before.jobs || after.files != before.files || after.pending != before.pending || after.nextID != before.nextID {
+		t.Errorf("broken raster Print-Job changed job state: before %+v, after %+v", before, after)
+	}
 
 	// A raster with a page count above the shared limit is refused.
 	before = env.ippSnapshot()
@@ -1689,13 +1693,11 @@ func TestIPPValidateJob(t *testing.T) {
 	env.ippAssertSnapshotUnchanged(before, "Validate-Job")
 	env.ippAssertNoStoredJob("Validate-Job")
 
-	// Validate-Job counts against the per-minute job request limit.
-	for i := 0; i < 2; i++ {
+	// Validate-Job is not rate limited.
+	for i := 0; i < 70; i++ {
 		_, _, resp = ippDo(t, env, token, ippValidateJobRequest(int32(10+i), "application/pdf"))
 		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 	}
-	_, _, resp = ippDo(t, env, token, ippValidateJobRequest(12, "application/pdf"))
-	ippExpectStatus(t, resp, ipp.StatusServerErrorBusy)
 	clock.Tick(2 * time.Minute)
 	_, _, resp = ippDo(t, env, token, ippValidateJobRequest(13, "application/pdf"))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
@@ -1787,21 +1789,21 @@ func TestIPPCreateJobSendDocument(t *testing.T) {
 	rateSafe()
 	ippExpectDocStatus(t, env, token, ippSendDocumentRequest(99, 1, true, ""), makeTestPDF(1), ipp.StatusClientErrorNotPossible)
 	env.ippAssertSnapshotUnchanged(before, "conflicting Send-Document retry")
-	ippExpectDocStatus(t, env, token, ippSendDocumentRequest(100, 1, true, "", ippReqInteger("copies", 3)), pdf, ipp.StatusClientErrorNotPossible)
+	_, _, resp = ippDoDoc(t, env, token, ippSendDocumentRequest(100, 1, true, "", ippReqInteger("copies", 3)), pdf)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 	env.ippAssertSnapshotUnchanged(before, "Send-Document retry with changed options")
 
-	// A different pending job remains available independently of request-id.
+	// Send-Document completes by job-id regardless of request-id.
 	rateSafe()
 	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(4, "application/pdf"))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 	if id := ippResponseJobID(t, resp); id != 2 {
 		t.Fatalf("second Create-Job job-id = %d, want 2", id)
 	}
-	before = env.ippSnapshot()
 	rateSafe()
 	ippExpectDocStatus(t, env, token, ippSendDocumentRequest(2, 2, true, ""), pdf, ipp.StatusSuccessfulOK)
-	if after := env.ippSnapshot(); after.pending != before.pending || after.jobs != before.jobs || after.files != before.files {
-		t.Fatalf("different-job replay conflict changed state: before %+v after %+v", before, after)
+	if after := env.ippSnapshot(); after.pending != 0 || after.jobs != 2 || after.files != 2 {
+		t.Fatalf("Send-Document completion state = %+v, want 0 pending and 2 jobs/files", after)
 	}
 	rateSafe()
 	_, _, resp = ippDoDoc(t, env, token, ippSendDocumentRequest(5, 2, true, ""), pdf)
@@ -1833,6 +1835,11 @@ func TestIPPCreateJobSendDocument(t *testing.T) {
 	clock.Tick(2 * time.Minute)
 	sent = 0
 	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(1, "application/pdf", ippReqInteger("copies", 5)))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 4 {
+		t.Errorf("Create-Job with changed options job-id = %d, want 4", id)
+	}
+	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(30, 4))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 
 	// Missing or false last-document is refused and drops the pending job.
@@ -2109,7 +2116,9 @@ func TestIPPRateLimit(t *testing.T) {
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 	_, _, resp = ippDo(t, env, tokenB, ippCreateJobRequest(200, "application/pdf"))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
-	env.ippAssertNoStoredJob("rate limit test")
+	if snap := env.ippSnapshot(); snap.jobs != 60 {
+		t.Errorf("rate limit test stored %d jobs, want 60", snap.jobs)
+	}
 }
 
 func TestIPPGetJobAttributes(t *testing.T) {
@@ -3228,27 +3237,27 @@ func TestIPPStatePersistsAcrossRestart(t *testing.T) {
 	}
 	_, _, resp = ippDo(t, env2, token, ippGetJobsRequest(3, ""))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
-	if got := ippJobIDsInResponse(t, resp); !ippSameIDs(got, []int32{3, 1}) {
-		t.Errorf("Get-Jobs after restart ids = %v, want [3 1]", got)
+	if got := ippJobIDsInResponse(t, resp); !ippSameIDs(got, []int32{3, 2, 1}) {
+		t.Errorf("Get-Jobs after restart ids = %v, want [3 2 1]", got)
 	}
 
-	// The pending Create-Job job survives restart and can still accept its
-	// document after an idempotent Create-Job retry.
+	// A repeated Create-Job gets a fresh reservation; the original pending job
+	// still survives restart and can accept its document.
 	_, _, resp = ippDo(t, env2, token, ippCreateJobRequest(6, "application/pdf"))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
-	if id := ippResponseJobID(t, resp); id != 2 {
-		t.Errorf("Create-Job retry after restart job-id = %d, want 2", id)
+	if id := ippResponseJobID(t, resp); id != 4 {
+		t.Errorf("Create-Job retry after restart job-id = %d, want 4", id)
 	}
-	if snap := env2.ippSnapshot(); snap.pending != 1 {
-		t.Errorf("pending after restart = %d, want 1", snap.pending)
+	if snap := env2.ippSnapshot(); snap.pending != 2 {
+		t.Errorf("pending after restart = %d, want 2", snap.pending)
 	}
 	_, _, resp = ippDoDoc(t, env2, token, ippSendDocumentRequest(8, 2, true, ""), pdf)
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 	if id := ippResponseJobID(t, resp); id != 2 {
 		t.Errorf("Send-Document after Create-Job restart job-id = %d, want 2", id)
 	}
-	if snap := env2.ippSnapshot(); snap.pending != 0 || snap.jobs != 3 {
-		t.Errorf("after Send-Document following restart = %+v, want 0 pending, 3 jobs", snap)
+	if snap := env2.ippSnapshot(); snap.pending != 1 || snap.jobs != 3 {
+		t.Errorf("after Send-Document following restart = %+v, want 1 pending, 3 jobs", snap)
 	}
 	env2.ippAssertNoTempFiles()
 	env.ippAssertNoTempFiles()

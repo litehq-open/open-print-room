@@ -1143,14 +1143,14 @@ func TestIPPGetPrinterAttributes(t *testing.T) {
 			t.Errorf("which-jobs-supported = %v, missing %q", which, want)
 		}
 	}
-	if v, ok := g.Get("printer-name").StringValue(); !ok || v != "Front office" {
-		t.Errorf("printer-name = (%q, %v), want Front office", v, ok)
+	if v, ok := g.Get("printer-name").StringValue(); !ok || v != "Front office color" {
+		t.Errorf("printer-name = (%q, %v), want Front office color", v, ok)
 	}
-	if v, ok := g.Text("printer-info"); !ok || v != "Front office" {
-		t.Errorf("printer-info = (%q, %v), want Front office", v, ok)
+	if v, ok := g.Text("printer-info"); !ok || v != "Front office color" {
+		t.Errorf("printer-info = (%q, %v), want Front office color", v, ok)
 	}
-	if v, ok := g.Text("printer-make-and-model"); !ok || v != "Front office" {
-		t.Errorf("printer-make-and-model = (%q, %v), want Front office", v, ok)
+	if v, ok := g.Text("printer-make-and-model"); !ok || v != "Front office color" {
+		t.Errorf("printer-make-and-model = (%q, %v), want Front office color", v, ok)
 	}
 	if v, ok := g.Bool("printer-is-accepting-jobs"); !ok || !v {
 		t.Errorf("printer-is-accepting-jobs = (%v, %v), want true", v, ok)
@@ -1668,7 +1668,7 @@ func TestIPPPrintJobPDFAndOptions(t *testing.T) {
 	rateSafe()
 	ippExpectDocStatus(t, env, token, ippPrintJobRequest(24, "application/pdf", ippReqKeyword("copies", "two")), pdf, ipp.StatusClientErrorBadRequest)
 	rateSafe()
-	ippExpectDocStatus(t, env, token, ippPrintJobRequest(25, "application/pdf", ippReqKeyword("sides", "two-sided-short-edge")), pdf, ipp.StatusClientErrorAttributesOrValuesNotSupported)
+	ippExpectDocStatus(t, env, token, ippPrintJobRequest(25, "application/pdf", ippReqKeyword("sides", "two-sided-short-edge")), pdf, ipp.StatusSuccessfulOK)
 	rateSafe()
 	ippExpectDocStatus(t, env, token, ippPrintJobRequest(26, "application/pdf", ippReqInteger("sides", 1)), pdf, ipp.StatusClientErrorBadRequest)
 	rateSafe()
@@ -1849,7 +1849,7 @@ func TestIPPValidateJob(t *testing.T) {
 	_, _, resp = ippDo(t, env, token, ippValidateJobRequest(7, "application/pdf", ippReqKeyword("media", "Letter")))
 	ippExpectStatus(t, resp, ipp.StatusClientErrorAttributesOrValuesNotSupported)
 	_, _, resp = ippDo(t, env, token, ippValidateJobRequest(8, "application/pdf", ippReqKeyword("sides", "two-sided-short-edge")))
-	ippExpectStatus(t, resp, ipp.StatusClientErrorAttributesOrValuesNotSupported)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 
 	// Validate-Job never creates a job, a file, a pending job or a replay.
 	env.ippAssertSnapshotUnchanged(before, "Validate-Job")
@@ -3189,8 +3189,8 @@ func TestIPPWindows10Sequence(t *testing.T) {
 		)...)))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 	g := ippPrinterGroup(t, resp)
-	if v, ok := g.Get("printer-name").StringValue(); !ok || v != "Front office" {
-		t.Errorf("printer-name = (%q, %v), want Front office", v, ok)
+	if v, ok := g.Get("printer-name").StringValue(); !ok || v != "Front office color" {
+		t.Errorf("printer-name = (%q, %v), want Front office color", v, ok)
 	}
 
 	// Get-Printer-Attributes with requested-attributes.

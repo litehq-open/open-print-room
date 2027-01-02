@@ -98,3 +98,35 @@ The tests start a real TLS server with the test-only certificate in
 ```sh
 go vet ./... && go test ./...
 ```
+
+Pairing codes have ten characters in two groups of five, drawn with
+`crypto/rand` from digits 2-9 and letters A-Z except I, L and O. This readable
+31-character alphabet gives about 49.5 bits of entropy. Lowercase input and
+optional dashes or spaces are accepted. Codes are normalized before hashing,
+and only their SHA-256 hashes are stored in `pairing.json`; they are single-use
+and expire after 15 minutes. Paired print computers, paired printer records,
+consumed code hashes and withdrawal records are stored together in
+`print_pcs.json`. Only paired print computers are stored in full there;
+config-file print computers are stored only as their heartbeat version and
+last-seen time, merged by id on startup. A config-file print computer removed
+from the config file is therefore never resurrected, and a printer removed
+from the config file is not rebuilt as a paired printer. The exchange writes
+the new computer, any new paired printer and the consumed code in one atomic
+commit. On startup, consumed hashes take precedence if an outstanding code
+remains in `pairing.json`; that file is cleaned up on a best-effort basis.
+Waiting jobs for a withdrawn printer are marked failed with the detail
+`printer removed` after revocation. Job records are saved before their private
+files are deleted, and startup or admin queue sweeps retry interrupted job
+updates. Paired printer ownership is kept apart from the creating computer: a
+paired printer is removed when no paired print computer remains bound to it,
+and config-file printers stay. At most 32 pairing codes may be outstanding;
+making another returns `429` with a plain message. Heartbeat version/last-seen
+state is written no more than once per minute.
+
+Run `print-pc -pair -service <https-url> -code <code> -config <path>` at the
+computer being paired. `-queue` chooses the local print queue and `-name`
+sets the printer name; `-color` marks a newly paired printer as color capable.
+Pairing checks that the config folder can be written before it sends the
+code. A new config gets `temp_dir` set to the `tmp` folder next to the config
+file, plus defaults for timeout and polling interval. Existing config values
+are kept unless pairing replaces them.

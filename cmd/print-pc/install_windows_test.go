@@ -5,7 +5,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -378,8 +381,12 @@ func TestInstallPlatformRollsBackNewServiceFailure(t *testing.T) {
 			configPath := setupInstallTest(t)
 			var calls []string
 			runWindowsCommand = installTestRunner(&calls, false, false, tc.failLog, !tc.failLog, "")
-			if err := installPlatform(configPath); err == nil {
+			err := installPlatform(configPath)
+			if err == nil {
 				t.Fatal("installPlatform() = nil, want error")
+			}
+			if !strings.Contains(err.Error(), "the earlier version runs again") || strings.Contains(err.Error(), "sc.exe delete") {
+				t.Errorf("installPlatform() error = %v, want the rolled back message without service removal advice", err)
 			}
 			joined := strings.Join(calls, "\n")
 			for _, want := range []string{"sc.exe stop " + serviceName, "sc.exe delete " + serviceName} {
@@ -992,6 +999,9 @@ func TestInstallUpdateFailedStartRestoresOldExecutableAndService(t *testing.T) {
 	if err == nil {
 		t.Fatal("installPlatform() = nil, want error")
 	}
+	if !strings.Contains(err.Error(), "the earlier version runs again") || strings.Contains(err.Error(), "sc.exe delete") {
+		t.Errorf("installPlatform() error = %v, want the rolled back message without service removal advice", err)
+	}
 	if startCalls != 2 {
 		t.Fatalf("service starts = %d, want failed start then rollback start", startCalls)
 	}
@@ -1095,6 +1105,173 @@ func TestInstallUpdateRemovesOldExecutableOnlyAfterRunning(t *testing.T) {
 	}
 	if string(data) != "stub" {
 		t.Errorf("updated executable = %q, want stub", data)
+	}
+}
+
+func TestInstallFailedRollbackKeepsRepairMessage(t *testing.T) {
+	configPath := setupInstallTest(t)
+	var calls []string
+	fake := installTestRunner(&calls, false, false, false, true, "")
+	runWindowsCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "sc.exe" && len(args) > 0 && args[0] == "delete" {
+			calls = append(calls, name+" "+strings.Join(args, " "))
+			return nil, errors.New("delete failed")
+		}
+		return fake(ctx, name, args...)
+	}
+	err := installPlatform(configPath)
+	if err == nil {
+		t.Fatal("installPlatform() = nil, want error")
+	}
+	if !strings.Contains(err.Error(), "sc.exe delete") {
+		t.Errorf("installPlatform() error = %v, want the repair hint when rollback fails", err)
+	}
+	if strings.Contains(err.Error(), "the earlier version runs again") {
+		t.Errorf("installPlatform() error = %v, must not claim the earlier version runs again", err)
+	}
+}
+
+func TestInstallCopyFailureRemovesPartialNewExecutable(t *testing.T) {
+	configPath := setupInstallTest(t)
+	sourceDir := filepath.Join(filepath.Dir(configPath), "source-dir")
+	if err := os.Mkdir(sourceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	executablePath = func() (string, error) { return sourceDir, nil }
+	var calls []string
+	runWindowsCommand = installTestRunner(&calls, false, false, false, false, "")
+	err := installPlatform(configPath)
+	if err == nil {
+		t.Fatal("installPlatform() = nil, want copy failure")
+	}
+	if !strings.Contains(err.Error(), "cannot copy print-pc executable") {
+		t.Fatalf("installPlatform() error = %v, want copy failure", err)
+	}
+	newPath := filepath.Join(installDir, "print-pc.new.exe")
+	if _, statErr := os.Stat(newPath); !os.IsNotExist(statErr) {
+		t.Fatalf("half-written executable remains after copy failure: %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(installDir, "print-pc.exe")); !os.IsNotExist(statErr) {
+		t.Fatalf("installed executable exists after copy failure: %v", statErr)
+	}
+	if joined := strings.Join(calls, "\n"); strings.Contains(joined, "sc.exe") {
+		t.Errorf("install touched the service after copy failure: %q", calls)
+	}
+}
+
+func TestInstallSucceedsWhenOldExecutableCannotBeRemoved(t *testing.T) {
+	configPath := setupInstallTest(t)
+	target := filepath.Join(installDir, "print-pc.exe")
+	oldPath := filepath.Join(installDir, "print-pc.old.exe")
+	if err := os.MkdirAll(installDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("old-binary"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	prior := `"C:\old\print-pc.exe" -config "C:\old\print-pc.json"`
+	var calls []string
+	fake := installTestRunner(&calls, true, false, false, false, prior)
+	started := false
+	locked := false
+	runWindowsCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "sc.exe" && len(args) > 0 && args[0] == "qc" && started && !locked {
+			out, err := fake(ctx, name, args...)
+			if err == nil {
+				if removeErr := os.Remove(oldPath); removeErr != nil {
+					t.Errorf("remove old executable before locking it: %v", removeErr)
+				}
+				// A non-empty folder cannot be removed on any system, so the
+				// final cleanup of the old executable fails.
+				if mkdirErr := os.MkdirAll(filepath.Join(oldPath, "locked"), 0o700); mkdirErr != nil {
+					t.Errorf("make old executable undeletable: %v", mkdirErr)
+				}
+				locked = true
+			}
+			return out, err
+		}
+		if name == "sc.exe" && len(args) > 0 && args[0] == "start" {
+			started = true
+		}
+		return fake(ctx, name, args...)
+	}
+	if err := installPlatform(configPath); err != nil {
+		t.Fatalf("installPlatform() = %v, want nil", err)
+	}
+	if !locked {
+		t.Fatal("old executable was not locked before removal")
+	}
+	if _, statErr := os.Stat(oldPath); statErr != nil {
+		t.Fatalf("old executable should remain for the next install: %v", statErr)
+	}
+	data, readErr := os.ReadFile(target)
+	if readErr != nil {
+		t.Fatalf("read updated executable: %v", readErr)
+	}
+	if string(data) != "stub" {
+		t.Errorf("updated executable = %q, want stub", data)
+	}
+	joined := strings.Join(calls, "\n")
+	if strings.Contains(joined, "sc.exe stop "+serviceName) || strings.Contains(joined, "sc.exe delete "+serviceName) {
+		t.Errorf("install rolled back when only the old file could not be removed: %q", calls)
+	}
+}
+
+func TestPairedConfigPassesInstallPathCheck(t *testing.T) {
+	root := t.TempDir()
+	programData := filepath.Join(root, "programdata")
+	t.Setenv("ProgramData", programData)
+	dataDir := filepath.Join(programData, "Open Print Room")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(pairExchangeResponse{PrintPCID: "pc-test", PrinterID: "printer-test", Token: "token-test"})
+	}))
+	defer server.Close()
+	caPath := filepath.Join(root, "ca.pem")
+	pemData := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	if err := os.WriteFile(caPath, pemData, 0600); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(dataDir, "print-pc.json")
+	initial := Config{CAFile: caPath}
+	data, err := json.Marshal(initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := pairPrintPC(context.Background(), server.URL, "23456-789AB", configPath, "Local queue", "Desk", false); err != nil {
+		t.Fatalf("pairPrintPC() = %v", err)
+	}
+	cfg, err := LoadConfig(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = resolveConfigPaths(configPath, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	installRoot, dataRoot, err := installRoots()
+	if err != nil {
+		t.Fatal(err)
+	}
+	journalDir := dataDir
+	if err := checkInstallPaths(dataDir, cfg.TempDir, journalDir, installRoot, dataRoot); err != nil {
+		t.Fatalf("paired config refused by install path check: %v", err)
+	}
+	if cfg.TempDir != filepath.Join(dataDir, "tmp") {
+		t.Fatalf("paired temp_dir = %q, want %q", cfg.TempDir, filepath.Join(dataDir, "tmp"))
+	}
+	oldTemp := filepath.Join(os.TempDir(), "OpenPrintRoom", "files")
+	err = checkInstallPaths(dataDir, oldTemp, journalDir, installRoot, dataRoot)
+	if err == nil {
+		t.Fatalf("install path check accepted the old user temp folder %q", oldTemp)
+	}
+	if !strings.Contains(err.Error(), "temp_dir") || !strings.Contains(err.Error(), "must be inside") {
+		t.Fatalf("install path check error = %v, want temp_dir refusal", err)
 	}
 }
 

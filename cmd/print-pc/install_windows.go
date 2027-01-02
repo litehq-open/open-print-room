@@ -78,17 +78,17 @@ func installWithContext(ctx context.Context, configPath string) error {
 	newExecutable := filepath.Join(installDir, "print-pc.new.exe")
 	oldExecutable := filepath.Join(installDir, "print-pc.old.exe")
 	needExecutable := !samePath(source, target)
-	if needExecutable {
-		if err := copyExecutable(source, newExecutable); err != nil {
-			return err
-		}
-	}
 	replaced := false
 	defer func() {
 		if !replaced {
 			_ = os.Remove(newExecutable)
 		}
 	}()
+	if needExecutable {
+		if err := copyExecutable(source, newExecutable); err != nil {
+			return err
+		}
+	}
 	if err := secureFolder(filepath.Join(dataDir, "tmp")); err != nil {
 		return err
 	}
@@ -148,7 +148,7 @@ func installWithContext(ctx context.Context, configPath string) error {
 	backupReady := false
 	var priorService *serviceConfig
 	rollback := func(cause error) error {
-		rollbackInstall(runWindowsCommand, installRollback{
+		rolledBack := rollbackInstall(runWindowsCommand, installRollback{
 			serviceCreated:    serviceCreated,
 			priorService:      priorService,
 			serviceWasRunning: serviceWasRunning,
@@ -161,6 +161,9 @@ func installWithContext(ctx context.Context, configPath string) error {
 			oldPath:           oldExecutable,
 			backupReady:       backupReady,
 		})
+		if rolledBack {
+			return installRolledBack(cause.Error())
+		}
 		return installFailure(cause.Error(), statePath)
 	}
 	bin := serviceBinaryPath(target, configPath)
@@ -218,9 +221,9 @@ func installWithContext(ctx context.Context, configPath string) error {
 		return rollback(err)
 	}
 	if backupReady {
-		if err := os.Remove(oldExecutable); err != nil {
-			return rollback(errors.New("cannot remove the previous print-pc executable"))
-		}
+		// The previous executable is only a leftover now. The next install
+		// removes it; failing to remove it does not undo a working install.
+		_ = os.Remove(oldExecutable)
 	}
 	return nil
 }
@@ -238,6 +241,7 @@ func copyExecutable(source, target string) error {
 	_, copyErr := out.ReadFrom(in)
 	closeErr := out.Close()
 	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(target)
 		return errors.New("cannot copy print-pc executable")
 	}
 	return nil
@@ -387,31 +391,51 @@ type installRollback struct {
 	backupReady       bool
 }
 
-func rollbackInstall(runner commandRunner, state installRollback) {
+func rollbackInstall(runner commandRunner, state installRollback) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), rollbackTimeout)
 	defer cancel()
+	ok := true
 	if state.serviceCreated {
-		_ = stopService(ctx, runner)
-		_, _ = runner(ctx, "sc.exe", "delete", serviceName)
+		if err := stopService(ctx, runner); err != nil {
+			ok = false
+		}
+		if _, err := runner(ctx, "sc.exe", "delete", serviceName); err != nil {
+			ok = false
+		}
 	} else if state.serviceStarted {
-		_ = stopService(ctx, runner)
+		if err := stopService(ctx, runner); err != nil {
+			ok = false
+		}
 	}
 	if state.backupReady {
-		_ = os.Remove(state.targetPath)
-		_ = os.Rename(state.oldPath, state.targetPath)
+		if err := os.Remove(state.targetPath); err != nil && !os.IsNotExist(err) {
+			ok = false
+		}
+		if err := os.Rename(state.oldPath, state.targetPath); err != nil {
+			ok = false
+		}
 	}
 	if !state.serviceCreated && state.priorService != nil {
-		_, _ = runner(ctx, "sc.exe", "config", serviceName, "binPath=", state.priorService.binPath, "start=", state.priorService.start)
+		if _, err := runner(ctx, "sc.exe", "config", serviceName, "binPath=", state.priorService.binPath, "start=", state.priorService.start); err != nil {
+			ok = false
+		}
 		if state.serviceWasRunning {
-			_, _ = runner(ctx, "sc.exe", "start", serviceName)
+			if _, err := runner(ctx, "sc.exe", "start", serviceName); err != nil {
+				ok = false
+			}
 		}
 	}
 	if state.logChanged && !state.wasEnabled {
-		_, _ = runner(ctx, wevtutilPath(), "sl", printServiceLog, "/e:false")
+		if _, err := runner(ctx, wevtutilPath(), "sl", printServiceLog, "/e:false"); err != nil {
+			ok = false
+		}
 	}
 	if !state.stateExisted {
-		_ = os.Remove(state.statePath)
+		if err := os.Remove(state.statePath); err != nil && !os.IsNotExist(err) {
+			ok = false
+		}
 	}
+	return ok
 }
 
 func serviceBinaryPath(target, configPath string) string {
@@ -437,6 +461,10 @@ func writeInstallState(path string, data []byte) error {
 
 func installFailure(message, statePath string) error {
 	return fmt.Errorf("%s; repair state: %s; if needed remove the print-pc service with `sc.exe delete %s` and restore the event log with `wevtutil.exe sl %s /e:false`", message, statePath, serviceName, printServiceLog)
+}
+
+func installRolledBack(message string) error {
+	return fmt.Errorf("%s; the earlier version runs again", message)
 }
 
 func uninstallPlatform() error {

@@ -62,25 +62,15 @@ func (s *Service) acceptPass(pass string) (string, []string, string, bool) {
 		if payload.Exp <= now.Unix() || payload.Exp > now.Add(passMaxAhead).Unix() {
 			return "", nil, "", false
 		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		if !s.peopleSet[payload.Person] {
 			return "", nil, "", false
 		}
-		printers := make([]string, 0, len(payload.Printers))
-		seen := make(map[string]bool)
-		for _, id := range payload.Printers {
-			if _, ok := s.printersByID[id]; !ok {
-				return "", nil, "", false
-			}
-			if !seen[id] {
-				seen[id] = true
-				printers = append(printers, id)
-			}
-		}
-		if len(printers) == 0 {
+		printers, ok := allowedPrinters(payload.Printers, s.printersSnapshotLocked())
+		if !ok {
 			return "", nil, "", false
 		}
-		s.mu.Lock()
-		defer s.mu.Unlock()
 		if _, used := s.usedJTI[payload.JTI]; used {
 			return "", nil, "", false
 		}
@@ -102,21 +92,31 @@ func (s *Service) acceptPass(pass string) (string, []string, string, bool) {
 	if !s.peopleSet[link.Person] {
 		return "", nil, "", false
 	}
-	printers := make([]string, 0, len(link.Printers))
-	seen := make(map[string]bool)
-	for _, id := range link.Printers {
-		if _, ok := s.printersByID[id]; !ok {
-			return "", nil, "", false
-		}
-		if !seen[id] {
-			seen[id] = true
-			printers = append(printers, id)
-		}
-	}
-	if len(printers) == 0 {
+	printers, ok := allowedPrinters(link.Printers, s.printersSnapshotLocked())
+	if !ok {
 		return "", nil, "", false
 	}
 	return link.Person, printers, link.ID, true
+}
+
+// allowedPrinters keeps the allowed printer ids in order, without duplicates.
+// Every id must be in the snapshot and at least one must remain.
+func allowedPrinters(ids []string, printers []protocol.Printer) ([]string, bool) {
+	out := make([]string, 0, len(ids))
+	seen := make(map[string]bool)
+	for _, id := range ids {
+		if _, ok := printerIn(printers, id); !ok {
+			return nil, false
+		}
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
 }
 
 func (s *Service) handleLinkPage(w http.ResponseWriter, r *http.Request) {
@@ -159,6 +159,7 @@ func (s *Service) handleMemberPage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) renderMemberPage(ms memberSession) string {
 	s.mu.Lock()
+	printers := s.printersSnapshotLocked()
 	jobs := make([]JobRecord, 0)
 	printedPages := 0
 	for _, j := range s.jobs {
@@ -195,7 +196,7 @@ func (s *Service) renderMemberPage(ms memberSession) string {
 <input type="hidden" name="upload_id" value="` + html.EscapeString(uploadNumber) + `">
 <p><label>Printer <select name="printer">`)
 	for _, id := range ms.Printers {
-		printer, ok := s.printersByID[id]
+		printer, ok := printerIn(printers, id)
 		if !ok {
 			continue
 		}
@@ -286,7 +287,8 @@ func (s *Service) handleUpload(w http.ResponseWriter, r *http.Request) {
 		writePlain(w, http.StatusUnprocessableEntity, "That printer is not allowed for you.")
 		return
 	}
-	printer, ok := s.printersByID[printerID]
+	printers := s.printersSnapshot()
+	printer, ok := printerIn(printers, printerID)
 	if !ok {
 		writePlain(w, http.StatusUnprocessableEntity, "That printer is not known.")
 		return

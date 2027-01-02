@@ -144,9 +144,16 @@ func validCompany(value string) bool {
 // PrintPCConfig is one print PC machine: its id, the one printer it serves
 // and the SHA-256 hex hash of its bearer token.
 type PrintPCConfig struct {
-	ID          string `json:"id"`
-	Printer     string `json:"printer"`
-	TokenSHA256 string `json:"token_sha256"`
+	ID             string    `json:"id"`
+	Printer        string    `json:"printer"`
+	TokenSHA256    string    `json:"token_sha256"`
+	Paired         bool      `json:"paired,omitempty"`
+	CreatedPrinter bool      `json:"created_printer,omitempty"`
+	PrinterName    string    `json:"printer_name,omitempty"`
+	Label          string    `json:"label,omitempty"`
+	PrinterColor   bool      `json:"printer_color,omitempty"`
+	Version        string    `json:"version,omitempty"`
+	LastSeen       time.Time `json:"last_seen,omitempty"`
 }
 
 func loadConfig(path string) (Config, error) {

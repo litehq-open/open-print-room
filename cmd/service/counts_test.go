@@ -174,7 +174,8 @@ func TestClearedCompanyOverrideSurvivesRestart(t *testing.T) {
 	if got := restarted.jobs[job.ID].Company; got != "" {
 		t.Errorf("job company after restart = %q, want empty snapshot", got)
 	}
-	counts, message := restarted.pageCountsForPeriod(printed.Format("2006-01-02"), printed.Format("2006-01-02"), time.UTC)
+	date := printed.UTC().Format("2006-01-02")
+	counts, message := restarted.pageCountsForPeriod(date, date, time.UTC)
 	if message != "" || len(counts) != 1 || len(counts[0].Split) != 1 || counts[0].Split[0].Company != "" {
 		t.Errorf("counts after restart = %+v, message %q", counts, message)
 	}
@@ -404,7 +405,8 @@ func TestRemovedPersonCompanyOverrideDoesNotBlockRestart(t *testing.T) {
 	if got := effectiveCompany(restarted, "member-002"); got != "Harbour House C" {
 		t.Errorf("member-002 company after restart = %q, want Harbour House C", got)
 	}
-	counts, message := restarted.pageCountsForPeriod(printed.Format("2006-01-02"), printed.Format("2006-01-02"), time.UTC)
+	date := printed.UTC().Format("2006-01-02")
+	counts, message := restarted.pageCountsForPeriod(date, date, time.UTC)
 	if message != "" || len(counts) != 1 || counts[0].Person != "member-003" ||
 		len(counts[0].Split) != 1 || counts[0].Split[0].Company != "Harbour House B" {
 		t.Errorf("removed person's historical count = %+v, message %q", counts, message)

@@ -3,6 +3,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"unsafe"
 )
 
 var (
@@ -35,6 +38,87 @@ func icaclsListing(path string) string {
 		return fmt.Sprintf("icacls %s: %v: %s", path, err, out)
 	}
 	return string(out)
+}
+
+// daclSIDs reads the DACL of path through the Windows API and returns the SID
+// bytes of each access-allowed ACE.
+func daclSIDs(t *testing.T, path string) [][]byte {
+	t.Helper()
+	pathPtr, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatalf("UTF16PtrFromString(%q): %v", path, err)
+	}
+	var owner, group, dacl, sacl, sd unsafe.Pointer
+	r1, _, e1 := procGetNamedSecurityInfoW.Call(
+		uintptr(unsafe.Pointer(pathPtr)),
+		uintptr(seFileObject),
+		uintptr(daclSecurityInformation),
+		uintptr(unsafe.Pointer(&owner)),
+		uintptr(unsafe.Pointer(&group)),
+		uintptr(unsafe.Pointer(&dacl)),
+		uintptr(unsafe.Pointer(&sacl)),
+		uintptr(unsafe.Pointer(&sd)),
+	)
+	if r1 != 0 {
+		t.Fatalf("GetNamedSecurityInfoW(%q) failed: %v", path, e1)
+	}
+	if sd != nil {
+		defer procLocalFree.Call(uintptr(sd))
+	}
+	if dacl == nil {
+		return nil
+	}
+	var info [3]uint32
+	r1, _, e1 = procGetAclInformation.Call(
+		uintptr(dacl),
+		uintptr(unsafe.Pointer(&info[0])),
+		uintptr(unsafe.Sizeof(info)),
+		uintptr(aclSizeInformation),
+	)
+	if r1 == 0 {
+		t.Fatalf("GetAclInformation(%q) failed: %v", path, e1)
+	}
+	var sids [][]byte
+	for i := uint32(0); i < info[0]; i++ {
+		var ace unsafe.Pointer
+		r1, _, e1 = procGetAce.Call(uintptr(dacl), uintptr(i), uintptr(unsafe.Pointer(&ace)))
+		if r1 == 0 || ace == nil {
+			t.Fatalf("GetAce(%q, %d) failed: %v", path, i, e1)
+		}
+		header := unsafe.Slice((*byte)(ace), 4)
+		aceSize := int(header[2]) | int(header[3])<<8
+		if aceSize < 8 {
+			t.Fatalf("%q ACE %d is too small", path, i)
+		}
+		raw := unsafe.Slice((*byte)(ace), aceSize)
+		if raw[0] != accessAllowedAceType {
+			t.Fatalf("%q ACE %d has type %d, want access allowed", path, i, raw[0])
+		}
+		sids = append(sids, append([]byte(nil), raw[8:]...))
+	}
+	return sids
+}
+
+func assertOnlySystemAndAdministrators(t *testing.T, path string) {
+	t.Helper()
+	sids := daclSIDs(t, path)
+	if len(sids) != 2 {
+		t.Fatalf("%q DACL has %d ACEs, want only SYSTEM and Administrators:\n%s", path, len(sids), icaclsListing(path))
+	}
+	sawSystem, sawAdmins := false, false
+	for _, sid := range sids {
+		switch {
+		case bytes.Equal(sid, sidSystem):
+			sawSystem = true
+		case bytes.Equal(sid, sidAdmins):
+			sawAdmins = true
+		default:
+			t.Fatalf("%q DACL contains unexpected SID %v:\n%s", path, sid, icaclsListing(path))
+		}
+	}
+	if !sawSystem || !sawAdmins {
+		t.Fatalf("%q DACL = %v, want SYSTEM and Administrators:\n%s", path, sids, icaclsListing(path))
+	}
 }
 
 func currentPrincipal(t *testing.T) string {
@@ -160,7 +244,12 @@ func TestAceDisallowedRead(t *testing.T) {
 		{"allow SYSTEM", buildACE(accessAllowedAceType, read, sidSystem), false, true},
 		{"allow Everyone", buildACE(accessAllowedAceType, read, sidEveryone), true, true},
 		{"allow Users", buildACE(accessAllowedAceType, read, sidUsers), true, true},
-		{"allow Everyone without read", buildACE(accessAllowedAceType, writeOnly, sidEveryone), false, true},
+		{"write access for Everyone", buildACE(accessAllowedAceType, writeOnly, sidEveryone), true, true},
+		{"directory delete child for Everyone", buildACE(accessAllowedAceType, fileDeleteChild, sidEveryone), true, true},
+		{"synchronize for Everyone", buildACE(accessAllowedAceType, synchronize, sidEveryone), true, true},
+		{"generic execute for Everyone", buildACE(accessAllowedAceType, genericExecute, sidEveryone), true, true},
+		{"generic execute for Users", buildACE(accessAllowedAceType, genericExecute, sidUsers), true, true},
+		{"system security for Everyone", buildACE(accessAllowedAceType, accessSystemSecurity, sidEveryone), true, true},
 		{"deny Everyone", buildACE(accessDeniedAceType, read, sidEveryone), false, true},
 		{"callback allow Everyone", buildACE(accessAllowedCallbackAceType, read, sidEveryone), true, true},
 		{"callback allow SYSTEM", buildACE(accessAllowedCallbackAceType, read, sidSystem), false, true},
@@ -179,6 +268,68 @@ func TestAceDisallowedRead(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestApplyACLRemovesExplicitNonAdminGrants(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		directory bool
+	}{
+		{"directory", true},
+		{"file", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "protected")
+			if tc.directory {
+				if err := os.Mkdir(path, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(path, []byte("content"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for _, grant := range []string{
+				"*S-1-5-32-545:(W)",
+				"*S-1-5-11:(W)",
+				"*S-1-1-0:(W)",
+			} {
+				runICACLS(t, path, "/grant", grant)
+			}
+			if err := applyACL(context.Background(), path, tc.directory); err != nil {
+				t.Fatal(err)
+			}
+			if err := CheckTokenFileACL(path); err != nil {
+				t.Fatalf("protected path ACL check after applyACL: %v\n%s", err, icaclsListing(path))
+			}
+			listing := icaclsListing(path)
+			for _, bad := range []string{"S-1-5-32-545", "S-1-5-11", "S-1-1-0"} {
+				if strings.Contains(listing, bad) {
+					t.Fatalf("non-admin grant %s remains after applyACL:\n%s", bad, listing)
+				}
+			}
+			assertOnlySystemAndAdministrators(t, path)
+		})
+	}
+}
+
+func TestSecureFolderRemovesExplicitNonAdminGrants(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "data")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, grant := range []string{
+		"*S-1-5-32-545:(W)",
+		"*S-1-5-11:(W)",
+		"*S-1-1-0:(W)",
+	} {
+		runICACLS(t, path, "/grant", grant)
+	}
+	if err := secureFolder(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckTokenFileACL(path); err != nil {
+		t.Fatalf("secured data folder ACL check: %v\n%s", err, icaclsListing(path))
+	}
+	assertOnlySystemAndAdministrators(t, path)
 }
 
 func TestCheckTokenFileACL(t *testing.T) {
@@ -206,6 +357,50 @@ func TestCheckTokenFileACL(t *testing.T) {
 		})
 	}
 
+	t.Run("Users with generic execute refused", func(t *testing.T) {
+		path := newConfigFile(t)
+		lockToAllowedAccounts(t, path)
+		setOwner(t, path, "*S-1-5-18")
+		runICACLS(t, path, "/grant", "*S-1-5-32-545:(GE)")
+
+		err := CheckTokenFileACL(path)
+		if err == nil {
+			t.Fatalf("CheckTokenFileACL(Users has generic execute) = nil, want refusal\n%s", icaclsListing(path))
+		}
+		if !strings.Contains(err.Error(), "icacls") {
+			t.Errorf("refusal error = %q, want it to name the icacls command", err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name      string
+		directory bool
+	}{
+		{"file", false},
+		{"directory", true},
+	} {
+		t.Run("Synchronize only refused/"+tc.name, func(t *testing.T) {
+			path := newConfigFile(t)
+			if tc.directory {
+				path = filepath.Join(t.TempDir(), "protected")
+				if err := os.Mkdir(path, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			lockToAllowedAccounts(t, path)
+			setOwner(t, path, "*S-1-5-18")
+			runICACLS(t, path, "/grant", "*S-1-5-32-545:(S)")
+
+			err := CheckTokenFileACL(path)
+			if err == nil {
+				t.Fatalf("CheckTokenFileACL(Users has synchronize) = nil, want refusal\n%s", icaclsListing(path))
+			}
+			if !strings.Contains(err.Error(), "icacls") {
+				t.Errorf("refusal error = %q, want it to name the icacls command", err)
+			}
+		})
+	}
+
 	t.Run("printed fix repairs explicit ACEs", func(t *testing.T) {
 		path := newConfigFile(t)
 		lockToAllowedAccounts(t, path)
@@ -218,6 +413,34 @@ func TestCheckTokenFileACL(t *testing.T) {
 			t.Fatalf("CheckTokenFileACL(Everyone and Users can read) = nil, want refusal\n%s", icaclsListing(path))
 		}
 		fix := fixCommand(t, err)
+		cmd := exec.Command("cmd")
+		cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `cmd /C ` + fix}
+		out, runErr := cmd.CombinedOutput()
+		if runErr != nil {
+			t.Fatalf("printed fix %q failed: %v: %s\n%s", fix, runErr, out, icaclsListing(path))
+		}
+		if err := CheckTokenFileACL(path); err != nil {
+			t.Errorf("CheckTokenFileACL(after printed fix) = %v, want nil\n%s", err, icaclsListing(path))
+		}
+	})
+
+	t.Run("printed fix repairs directory ACEs", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "protected")
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		lockToAllowedAccounts(t, path)
+		setOwner(t, path, "*S-1-5-18")
+		runICACLS(t, path, "/grant", "*S-1-1-0:(R)")
+
+		err := CheckTokenFileACL(path)
+		if err == nil {
+			t.Fatalf("CheckTokenFileACL(directory readable by Everyone) = nil, want refusal\n%s", icaclsListing(path))
+		}
+		fix := fixCommand(t, err)
+		if !strings.Contains(fix, "(OI)(CI)(F)") {
+			t.Fatalf("directory fix command %q does not grant (OI)(CI)(F)", fix)
+		}
 		cmd := exec.Command("cmd")
 		cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `cmd /C ` + fix}
 		out, runErr := cmd.CombinedOutput()

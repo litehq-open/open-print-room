@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/litehq-open/open-print-room/internal/protocol"
 )
@@ -111,10 +112,14 @@ type fakeSpooler struct {
 	dataType string
 	data     []byte
 	err      error
+	delay    time.Duration
 }
 
 func (f *fakeSpooler) Spool(queue, docName, dataType string, data []byte) error {
 	f.calls++
+	if f.delay > 0 {
+		time.Sleep(f.delay)
+	}
 	f.queue = queue
 	f.docName = docName
 	f.dataType = dataType
@@ -515,8 +520,8 @@ func TestJobPrinterEventPagesAndMismatch(t *testing.T) {
 		wantEvent     *int
 		wantDifferent bool
 	}{
-		{"readable count matches", "job-4f2a", eventXML, nil, intPtr(4), false},
-		{"mismatch reports both", "job-4f2a", mismatchXML, nil, intPtr(7), true},
+		{"readable event is ignored", "job-4f2a", eventXML, nil, nil, false},
+		{"mismatch event is ignored", "job-4f2a", mismatchXML, nil, nil, false},
 		{"event not found is null", "job-absent", eventXML, nil, nil, false},
 		{"log unreadable is null", "job-4f2a", nil, errors.New("log unreadable"), nil, false},
 	}
@@ -545,8 +550,8 @@ func TestJobPrinterEventPagesAndMismatch(t *testing.T) {
 			} else if rep.EventPages == nil || *rep.EventPages != *tc.wantEvent {
 				t.Errorf("event_pages = %v, want %d", rep.EventPages, *tc.wantEvent)
 			}
-			if ev.docName != tc.jobID {
-				t.Errorf("event log doc name = %q, want %q", ev.docName, tc.jobID)
+			if ev.docName != "" {
+				t.Errorf("event log was queried for %q; event_pages must never be read", ev.docName)
 			}
 			gotDifferent := strings.Contains(strings.ToLower(rep.Detail), "different")
 			if gotDifferent != tc.wantDifferent {

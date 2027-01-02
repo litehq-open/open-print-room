@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -16,6 +17,11 @@ const (
 // runApp loads the config, opens the log and runs the poll loop until ctx is
 // cancelled.
 func runApp(ctx context.Context, configPath string) error {
+	var err error
+	configPath, err = filepath.Abs(configPath)
+	if err != nil {
+		return fmt.Errorf("cannot resolve config path: %w", err)
+	}
 	if err := CheckTokenFileACL(configPath); err != nil {
 		return err
 	}
@@ -23,8 +29,49 @@ func runApp(ctx context.Context, configPath string) error {
 	if err != nil {
 		return err
 	}
-
-	logPath := filepath.Join(filepath.Dir(configPath), "logs", "print-pc.log")
+	cfg, err = resolveConfigPaths(configPath, cfg)
+	if err != nil {
+		return err
+	}
+	journalPath := strings.TrimSpace(cfg.JournalPath)
+	if journalPath == "" {
+		journalPath = filepath.Join(filepath.Dir(configPath), "journal.json")
+	}
+	logDir := filepath.Join(filepath.Dir(configPath), "logs")
+	dirs := []string{filepath.Dir(os.Args[0]), filepath.Dir(configPath), cfg.TempDir, filepath.Dir(journalPath), logDir}
+	logPath := filepath.Join(logDir, "print-pc.log")
+	// Inspect every existing protected path before creating anything. A bad
+	// existing ACL must stop startup without partially preparing other paths.
+	var missingDirs []string
+	for _, dir := range dirs {
+		info, statErr := os.Stat(dir)
+		if statErr == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("protected path is not a directory")
+			}
+			if err := CheckTokenFileACL(dir); err != nil {
+				return err
+			}
+		} else if os.IsNotExist(statErr) {
+			missingDirs = append(missingDirs, dir)
+		} else {
+			return fmt.Errorf("cannot inspect protected directory")
+		}
+	}
+	for _, path := range []string{logPath, journalPath} {
+		if _, statErr := os.Stat(path); statErr == nil {
+			if err := CheckTokenFileACL(path); err != nil {
+				return err
+			}
+		} else if !os.IsNotExist(statErr) {
+			return fmt.Errorf("cannot inspect protected file permissions")
+		}
+	}
+	for _, dir := range missingDirs {
+		if err := secureProtectedDirectory(dir); err != nil {
+			return err
+		}
+	}
 	logger, err := NewLogger(logPath, logMaxBytes, logMaxFiles, cfg.Token)
 	if err != nil {
 		return err
@@ -41,12 +88,7 @@ func runApp(ctx context.Context, configPath string) error {
 	logger.Info(fmt.Sprintf("starting print-pc %s print_pc=%s printer=%s", programVersion, cfg.PrintPCID, cfg.PrinterID))
 
 	events := winEventLog{}
-	enablePrintLog(ctx, events, logger)
 
-	journalPath := strings.TrimSpace(cfg.JournalPath)
-	if journalPath == "" {
-		journalPath = filepath.Join(filepath.Dir(configPath), "journal.json")
-	}
 	journal := NewJournal(journalPath)
 
 	printer := &JobPrinter{
@@ -75,9 +117,8 @@ func runApp(ctx context.Context, configPath string) error {
 	return err
 }
 
-// enablePrintLog switches on the print service event log at service start.
-// A failure is logged and does not stop printing; event_pages then stays null.
-// When the log was actually switched on, one plain line records that fact.
+// enablePrintLog is retained for focused event log tests. Service startup
+// does not call it; the install command owns event log state.
 func enablePrintLog(ctx context.Context, events eventLog, logger *Logger) {
 	if events == nil {
 		return

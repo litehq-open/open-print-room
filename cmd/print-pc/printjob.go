@@ -475,37 +475,20 @@ func (p *JobPrinter) printAndReport(jobCtx, parentCtx context.Context, job proto
 		return
 	}
 
+	// Windows reports one page for every job on this route. Keep event_pages
+	// null and count only the PDF pages multiplied by copies.
 	var eventPages *int
-	if p.Events != nil {
-		eventPages, err = p.Events.PagesForJob(jobCtx, job.JobID)
-		if err != nil {
-			eventPages = nil
-			if jobCtx.Err() != nil {
-				p.reportUnknownWithDetail(parentCtx, job.JobID, sent, "The print PC ran out of time and cannot tell whether the page came out.")
-				return
-			}
-			p.logInfo("event 307 was not readable job_id=" + job.JobID)
-		}
-	}
 	if parentCtx.Err() != nil {
 		p.removeTemp(tempBase)
 		p.logWarn("job stopped before report job_id=" + job.JobID)
 		return
 	}
 
-	detail := "Printed on the configured printer."
-	if eventPages != nil && *eventPages != pagesPrinted {
-		detail = "Printed, but the printer reported a different page count."
-		p.logInfo(fmt.Sprintf(
-			"page count differs job_id=%s pages_printed=%d event_pages=%d",
-			job.JobID, pagesPrinted, *eventPages,
-		))
-	}
 	p.finishReport(parentCtx, job.JobID, tempBase, protocol.Report{
 		Result:       protocol.ResultPrinted,
 		PagesPrinted: pagesPrinted,
 		EventPages:   eventPages,
-		Detail:       detail,
+		Detail:       "Printed on the configured printer.",
 	})
 }
 
@@ -631,8 +614,11 @@ func (p *JobPrinter) resendReport(ctx context.Context, jobID string, entry journ
 	report := protocol.Report{
 		Result:       result,
 		PagesPrinted: entry.PagesPrinted,
-		EventPages:   entry.EventPages,
+		EventPages:   nil,
 		Detail:       detail,
+	}
+	if result == protocol.ResultPrinted && strings.Contains(strings.ToLower(report.Detail), "different page count") {
+		report.Detail = "Printed on the configured printer."
 	}
 	err := p.reportWithRetry(ctx, jobID, report)
 	if err != nil {

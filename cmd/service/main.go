@@ -60,8 +60,30 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	hashTokenFlag := fs.Bool("hash-token", false, "read a token from stdin and print its SHA-256 hex hash for the config file")
 	genSecretFlag := fs.Bool("gen-secret", false, "print a fresh random pass_secret")
 	genTokenFlag := fs.Bool("gen-token", false, "print a fresh random bearer or personal link token")
+	ippProbeFlag := fs.String("ipp-probe", "", "path to a log file; enables IPP probe mode")
+	probeListenFlag := fs.String("listen", "127.0.0.1:631", "listen address in IPP probe mode")
+	probeCertFlag := fs.String("cert", "", "TLS certificate path in IPP probe mode")
+	probeKeyFlag := fs.String("key", "", "TLS key path in IPP probe mode")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+
+	probeSet := false
+	configSet := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "ipp-probe":
+			probeSet = true
+		case "config":
+			configSet = true
+		}
+	})
+	if probeSet {
+		if configSet {
+			fmt.Fprintln(stderr, "service: -ipp-probe cannot be used with -config")
+			return 1
+		}
+		return runIPPProbe(*ippProbeFlag, *probeListenFlag, *probeCertFlag, *probeKeyFlag, stderr)
 	}
 
 	if *genSecretFlag {

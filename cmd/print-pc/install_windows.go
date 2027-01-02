@@ -147,7 +147,7 @@ func installWithContext(ctx context.Context, configPath string) error {
 			}
 			return installFailure("cannot read existing print-pc service configuration", statePath)
 		}
-		running, stateErr := serviceRunning(ctx, runWindowsCommand)
+		running, stateErr := serviceIsRunning(ctx, runWindowsCommand)
 		if stateErr != nil {
 			return rollback(errors.New("cannot read print-pc service state"))
 		}
@@ -168,7 +168,7 @@ func installWithContext(ctx context.Context, configPath string) error {
 	}
 	logChanged = !wasEnabled
 	if _, err := runWindowsCommand(ctx, "sc.exe", "start", serviceName); err != nil {
-		if running, queryErr := serviceRunning(ctx, runWindowsCommand); queryErr == nil && running {
+		if running, queryErr := serviceIsRunning(ctx, runWindowsCommand); queryErr == nil && running {
 			serviceStarted = true
 		}
 		return rollback(errors.New("cannot start print-pc service"))
@@ -266,7 +266,7 @@ func queryServiceState(ctx context.Context, runner commandRunner) (string, error
 	return "", errors.New("service state is not readable")
 }
 
-func serviceRunning(ctx context.Context, runner commandRunner) (bool, error) {
+func serviceIsRunning(ctx context.Context, runner commandRunner) (bool, error) {
 	state, err := queryServiceState(ctx, runner)
 	if err != nil {
 		return false, err

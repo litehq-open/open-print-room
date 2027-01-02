@@ -18,7 +18,7 @@ the settings file holds their SHA-256 hex hashes.
 |---|---|
 | `listen` | listen address, for example `127.0.0.1:8443` |
 | `cert`, `key` | PEM certificate and key paths; HTTPS only, there is no plain HTTP |
-| `data_dir` | folder for jobs, uploaded files, links, used passes and the session key |
+| `data_dir` | folder for jobs, uploaded files, links, printer addresses, used passes and the session key |
 | `public_url` | base URL shown in personal links |
 | `connected_system_token_sha256` | SHA-256 hex hash of the connected-system bearer token |
 | `pass_secret` | shared secret the connected system uses to sign member passes, at least 32 characters |
@@ -89,6 +89,21 @@ press does not make a second job. Uploads have a 5 minute limit.
 All pages send `Content-Security-Policy` with `frame-ancestors 'none'` and
 `Referrer-Policy: no-referrer`. Admin sign-in accepts at most 5 wrong
 passwords in 15 minutes for the whole service.
+
+Personal printer addresses are stored in `data_dir/print_addresses.json`, with
+only the SHA-256 token hash. Each record keeps its person, printer, kind
+(`monochrome` or `color`), optional name, created time, withdrawn flag and
+last-used time. Several active addresses per person, printer and kind are
+allowed; each address can be replaced or withdrawn on its own, at once.
+Replacing keeps the name and kind and withdraws the old address. Old state
+files without names or kinds load; those addresses are treated as monochrome
+and shown as `Printer address`. Jobs already accepted from a withdrawn or
+replaced address and their page counts stay. `GET /print/<token>` serves the
+Add the printer page with the address, a Copy address button and steps for
+Windows, Mac and iPhone/iPad; the page is `no-store`, the copy script reads the
+address from the page text, and the token is never in a script, a referrer or a
+log. Unknown and withdrawn tokens get the same plain `404` and the same IPP
+`0x0403` answer.
 
 ## Tests
 

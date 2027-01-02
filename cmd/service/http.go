@@ -128,7 +128,11 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			s.handleAdminPeoplePath(w, r)
 		}
 	case strings.HasPrefix(path, "/print/"):
-		s.handleIPP(w, r)
+		if r.Method == http.MethodGet {
+			s.handlePrintAddressPage(w, r)
+		} else {
+			s.handleIPP(w, r)
+		}
 	case strings.HasPrefix(path, "/print-pc/"):
 		if path == "/print-pc/v1/pair" {
 			s.handlePair(w, r)

@@ -217,27 +217,34 @@ func newIPPClockEnv(t *testing.T, modify func(*Config)) (*testEnv, *ippClock) {
 	return env, clock
 }
 
-// ippCreateAddress makes a personal printer address and returns its record id
-// and clear token.
-func (e *testEnv) ippCreateAddress(adminCookie, adminCSRF, person, printer string) (string, string) {
+// ippCreateAddress makes a personal printer address of the given kind through
+// the admin form and returns its record id and clear token.
+func (e *testEnv) ippCreateAddress(adminCookie, adminCSRF, person, printer, kind string) (string, string) {
 	e.t.Helper()
-	resp, body := e.createAddress(adminCookie, adminCSRF, person, printer)
+	resp, body := e.createAddressKind(adminCookie, adminCSRF, person, printer, kind)
 	if resp.StatusCode != http.StatusCreated {
-		e.t.Fatalf("create address status = %d, want 201 (body %s)", resp.StatusCode, body)
+		e.t.Fatalf("create %s address status = %d, want 201 (body %s)", kind, resp.StatusCode, body)
 	}
 	token := extractAddressToken(e.t, body)
-	rec := e.activeAddress(person, printer)
+	rec := e.activeAddressKind(person, printer, kind)
 	if rec == nil {
-		e.t.Fatalf("created address for %s on %s not found", person, printer)
+		e.t.Fatalf("created %s address for %s on %s not found", kind, person, printer)
 	}
 	return rec.ID, token
 }
 
-// ippNewAddress logs in as admin and creates one address.
+// ippNewAddress logs in as admin and creates one address. Color printers get a
+// color address; monochrome printers get a monochrome address.
 func (e *testEnv) ippNewAddress(person, printer string) string {
 	e.t.Helper()
 	adminCookie, adminCSRF := e.adminLogin()
-	_, token := e.ippCreateAddress(adminCookie, adminCSRF, person, printer)
+	kind := "monochrome"
+	e.svc.mu.Lock()
+	if p, ok := e.svc.printersByID[printer]; ok && p.Color {
+		kind = "color"
+	}
+	e.svc.mu.Unlock()
+	_, token := e.ippCreateAddress(adminCookie, adminCSRF, person, printer, kind)
 	return token
 }
 
@@ -682,8 +689,8 @@ func TestIPPBadTokenIndistinguishable(t *testing.T) {
 	dir := t.TempDir()
 	env := newIPPEnvInDir(t, dir, nil)
 	adminCookie, adminCSRF := env.adminLogin()
-	_, activeToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-001", "harbour-front")
-	withdrawnID, withdrawnToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-002", "harbour-front")
+	_, activeToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-001", "harbour-front", "color")
+	withdrawnID, withdrawnToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-002", "harbour-front", "color")
 	resp, body := env.withdrawAddress(adminCookie, adminCSRF, "member-002", withdrawnID)
 	if resp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("withdraw address status = %d, want 303 (body %s)", resp.StatusCode, body)
@@ -740,8 +747,8 @@ func TestIPPBadTokenIndistinguishable(t *testing.T) {
 
 	// Addresses whose person or printer is no longer in the settings are
 	// refused exactly like an unknown token.
-	_, personGoneToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-002", "harbour-copy")
-	_, printerGoneToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-001", "harbour-copy")
+	_, personGoneToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-002", "harbour-copy", "monochrome")
+	_, printerGoneToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-001", "harbour-copy", "monochrome")
 	env2 := newIPPEnvInDir(t, dir, func(cfg *Config) {
 		cfg.People = []string{"member-001"}
 		cfg.Printers = []protocol.Printer{
@@ -1164,14 +1171,14 @@ func TestIPPGetPrinterAttributes(t *testing.T) {
 			t.Errorf("which-jobs-supported = %v, missing %q", which, want)
 		}
 	}
-	if v, ok := g.Get("printer-name").StringValue(); !ok || v != "Front office" {
-		t.Errorf("printer-name = (%q, %v), want Front office", v, ok)
+	if v, ok := g.Get("printer-name").StringValue(); !ok || v != "Front office color" {
+		t.Errorf("printer-name = (%q, %v), want Front office color", v, ok)
 	}
-	if v, ok := g.Text("printer-info"); !ok || v != "Front office" {
-		t.Errorf("printer-info = (%q, %v), want Front office", v, ok)
+	if v, ok := g.Text("printer-info"); !ok || v != "Front office color" {
+		t.Errorf("printer-info = (%q, %v), want Front office color", v, ok)
 	}
-	if v, ok := g.Text("printer-make-and-model"); !ok || v != "Front office" {
-		t.Errorf("printer-make-and-model = (%q, %v), want Front office", v, ok)
+	if v, ok := g.Text("printer-make-and-model"); !ok || v != "Front office color" {
+		t.Errorf("printer-make-and-model = (%q, %v), want Front office color", v, ok)
 	}
 	if v, ok := g.Bool("printer-is-accepting-jobs"); !ok || !v {
 		t.Errorf("printer-is-accepting-jobs = (%v, %v), want true", v, ok)
@@ -3045,9 +3052,20 @@ func TestIPPProtocolErrors(t *testing.T) {
 		}
 	}
 
-	// HTTP-level handling: only POST with application/ipp (parameters
-	// allowed) reaches the IPP handler.
-	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete, http.MethodHead} {
+	// HTTP-level handling: GET /print/<token> is the Add the printer page for
+	// a browser; other non-POST methods get 405 and only POST with
+	// application/ipp (parameters allowed) reaches the IPP handler.
+	httpResp, body := env.do(http.MethodGet, "/print/"+token, "", nil, nil, "")
+	if httpResp.StatusCode != http.StatusOK {
+		t.Errorf("GET /print/<token> status = %d, want 200", httpResp.StatusCode)
+	}
+	if ct := httpResp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Errorf("GET /print/<token> Content-Type = %q, want text/html", ct)
+	}
+	if !bytes.Contains(body, []byte(token)) {
+		t.Error("GET /print/<token> page does not show the personal address")
+	}
+	for _, method := range []string{http.MethodPut, http.MethodDelete, http.MethodHead} {
 		httpResp, body := env.do(method, "/print/"+token, "", nil, nil, "")
 		if httpResp.StatusCode != http.StatusMethodNotAllowed {
 			t.Errorf("%s /print/<token> status = %d, want 405", method, httpResp.StatusCode)
@@ -3073,7 +3091,7 @@ func TestIPPProtocolErrors(t *testing.T) {
 	}
 	// A Content-Type with parameters is accepted.
 	wire = ippEncodeRequest(t, ippGetPrinterRequest(50))
-	httpResp, body := env.do(http.MethodPost, "/print/"+token, "", nil, bytes.NewReader(wire), "application/ipp; charset=utf-8")
+	httpResp, body = env.do(http.MethodPost, "/print/"+token, "", nil, bytes.NewReader(wire), "application/ipp; charset=utf-8")
 	if httpResp.StatusCode != http.StatusOK {
 		t.Fatalf("Content-Type with parameters status = %d, want 200", httpResp.StatusCode)
 	}
@@ -3115,8 +3133,8 @@ func TestIPPWindows10Sequence(t *testing.T) {
 		)...)))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 	g := ippPrinterGroup(t, resp)
-	if v, ok := g.Get("printer-name").StringValue(); !ok || v != "Front office" {
-		t.Errorf("printer-name = (%q, %v), want Front office", v, ok)
+	if v, ok := g.Get("printer-name").StringValue(); !ok || v != "Front office color" {
+		t.Errorf("printer-name = (%q, %v), want Front office color", v, ok)
 	}
 
 	// Get-Printer-Attributes with requested-attributes.

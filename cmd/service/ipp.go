@@ -143,6 +143,11 @@ func (s *Service) handleIPP(w http.ResponseWriter, r *http.Request) {
 		s.writeIPPReply(w, req.Version, req.RequestID, ippErrorReply(ipp.StatusClientErrorNotAuthorized))
 		return
 	}
+	if addressKind(addr.Kind) == "color" {
+		printer.Name = addressPrinterName(printer.Name, "color")
+	} else {
+		printer.Color = false
+	}
 	if !ippVersionAccepted(req.Version) {
 		s.writeIPPReply(w, ipp.Version{Major: 1, Minor: 1}, req.RequestID, ippErrorReply(ipp.StatusServerErrorVersionNotSupported))
 		return
@@ -242,7 +247,37 @@ func (s *Service) ippLookupAddress(tokenHash string) (*PrintAddressRecord, proto
 	if !ok {
 		return nil, protocol.Printer{}, false
 	}
+	now := s.now()
+	if found.LastUsedAt == nil || now.Sub(*found.LastUsedAt) >= time.Minute {
+		used := now
+		found.LastUsedAt = &used
+		if err := s.savePrintAddressesLocked(); err != nil {
+			s.logger.Printf("printer address last-used time could not be saved")
+		}
+	}
 	return found, printer, true
+}
+
+// handlePrintAddressPage serves GET /print/<token>: the "Add the printer"
+// page for the person who holds that address. An unknown, withdrawn,
+// person-removed or printer-removed token gets the same plain 404 answer and
+// no-store, and the token is never logged.
+func (s *Service) handlePrintAddressPage(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimPrefix(r.URL.Path, "/print/")
+	rec, printer, ok := s.ippLookupAddress(protocol.HashToken(token))
+	if !ok {
+		writePlain(w, http.StatusNotFound, "That printer address was not found.")
+		return
+	}
+	kind := addressKind(rec.Kind)
+	page := renderAddPrinterPage(addPrinterPageData{
+		Title:       "Add the printer",
+		PrinterName: addressPrinterName(printer.Name, kind),
+		AddressName: addressDisplayName(rec.Name),
+		KindLabel:   addressKindLabel(kind),
+		Address:     s.publicURL + "/print/" + token,
+	})
+	writeHTML(w, http.StatusOK, page)
 }
 
 func (s *Service) writeIPPReply(w http.ResponseWriter, ver ipp.Version, requestID int32, reply ippReply) {

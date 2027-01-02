@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1487,7 +1488,7 @@ func TestPersonalAddressTokensNotInLogsAndAddPrinterPage(t *testing.T) {
 		"Front office color",
 		"Office laptop",
 		"color",
-		"Add-Printer -IppURL \"" + address + "\"",
+		"Add-Printer -IppURL '" + address + "' -Name 'Front office color'",
 		"Microsoft IPP Class Driver",
 		"System Settings &gt; Printers &amp; Scanners",
 		"Add Printer",
@@ -1580,6 +1581,12 @@ func TestAddPrinterPageMatchesGuide(t *testing.T) {
 		"System Settings > Printers & Scanners",
 		"Add Printer",
 		"IPP/AirPrint",
+		"select the old profile",
+		"click Remove",
+		"VPN & Device Management",
+		"tap Remove Profile",
+		"Install or remove configuration profiles on iPhone",
+		"https://support.apple.com/guide/iphone/install-or-remove-configuration-profiles-iph6c493b19/ios",
 		"Use AirPrint to print from your iPhone or iPad",
 		"Front office",
 		"Front office color",
@@ -1598,6 +1605,10 @@ func TestAddPrinterPageMatchesGuide(t *testing.T) {
 		"System Settings &gt; Printers &amp; Scanners",
 		"Add Printer",
 		"IPP/AirPrint",
+		"System Settings &gt; General &gt; Device Management: select the old profile and click Remove",
+		"Settings &gt; General &gt; VPN &amp; Device Management: select the old profile and tap Remove Profile",
+		"Install or remove configuration profiles on iPhone",
+		"https://support.apple.com/guide/iphone/install-or-remove-configuration-profiles-iph6c493b19/ios",
 		"Use AirPrint to print from your iPhone or iPad",
 		"Front office color",
 		"Office laptop",
@@ -1655,8 +1666,9 @@ func assertDownloadHeaders(t *testing.T, resp *http.Response, wantType, wantFile
 }
 
 // scriptCommandLines returns the non-comment, non-blank lines of a PowerShell
-// script. A valid one-click script has exactly one command line.
+// script after an optional UTF-8 byte order mark.
 func scriptCommandLines(body string) []string {
+	body = strings.TrimPrefix(body, "\ufeff")
 	var out []string
 	for _, line := range strings.Split(body, "\n") {
 		line = strings.TrimSpace(line)
@@ -1666,6 +1678,95 @@ func scriptCommandLines(body string) []string {
 		out = append(out, line)
 	}
 	return out
+}
+
+func isPowerShellQuote(r rune) bool {
+	switch r {
+	case '\'', '\u2018', '\u2019', '\u201a', '\u201b':
+		return true
+	}
+	return false
+}
+
+// hasUnpairedPowerShellQuote reports whether script has a rune PowerShell
+// treats as a single quote that is not part of a doubled pair inside a
+// single-quoted literal.
+func hasUnpairedPowerShellQuote(script string) bool {
+	in := false
+	rs := []rune(script)
+	for i := 0; i < len(rs); i++ {
+		r := rs[i]
+		if !isPowerShellQuote(r) {
+			continue
+		}
+		if in {
+			if i+1 < len(rs) && rs[i+1] == r {
+				i++
+				continue
+			}
+			in = false
+			continue
+		}
+		in = true
+	}
+	return in
+}
+
+// downloadScript fetches the Windows script, checks its UTF-8 byte order mark
+// and Content-Length, and returns the decoded script after the BOM.
+func downloadScript(t *testing.T, env *testEnv, token string) (string, []byte) {
+	t.Helper()
+	resp, body := env.do(http.MethodGet, "/print/"+token+windowsScriptSuffix, "", nil, nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s status = %d, want 200 (body %s)", windowsScriptSuffix, resp.StatusCode, body)
+	}
+	assertDownloadHeaders(t, resp, "text/plain", windowsScriptFilename)
+	if len(body) < 3 || !bytes.Equal(body[:3], []byte{0xEF, 0xBB, 0xBF}) {
+		t.Fatal("Windows script does not start with a UTF-8 byte order mark")
+	}
+	if got := resp.Header.Get("Content-Length"); got != strconv.Itoa(len(body)) {
+		t.Errorf("Content-Length = %q, want %d including the BOM", got, len(body))
+	}
+	if !utf8.Valid(body[3:]) {
+		t.Fatal("Windows script after the BOM is not valid UTF-8")
+	}
+	return string(body[3:]), body
+}
+
+// assertWindowsScriptSafe checks the shared structure of a generated Windows
+// script: quoting, existing-printer check before Add-Printer, try/catch,
+// plain result messages, wait for key, and no Remove-Printer or Set-Printer.
+func assertWindowsScriptSafe(t *testing.T, script string) {
+	t.Helper()
+	if hasUnpairedPowerShellQuote(script) {
+		t.Error("Windows script has an unpaired single-quote character")
+	}
+	for _, bad := range []string{"Remove-Printer", "Set-Printer"} {
+		if strings.Contains(script, bad) {
+			t.Errorf("Windows script contains %q", bad)
+		}
+	}
+	for _, want := range []string{
+		"$ErrorActionPreference = 'Stop'",
+		"Get-Printer -Name '",
+		"-ErrorAction SilentlyContinue",
+		"try {",
+		"} catch {",
+		"$_.Exception.Message",
+		"already exists. Nothing was changed.",
+		"The printer was added.",
+		"The printer could not be added: ",
+		"Read-Host -Prompt 'Press Enter to close'",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("Windows script is missing %q", want)
+		}
+	}
+	get := strings.Index(script, "Get-Printer -Name '")
+	add := strings.Index(script, "Add-Printer -IppURL '")
+	if get < 0 || add < 0 || get >= add {
+		t.Errorf("Get-Printer check at %d is not before Add-Printer at %d", get, add)
+	}
 }
 
 func TestWindowsScriptDownload(t *testing.T) {
@@ -1689,26 +1790,21 @@ func TestWindowsScriptDownload(t *testing.T) {
 	if strings.Contains(resp.Header.Get("Content-Disposition"), "Front office") {
 		t.Error("Content-Disposition contains the printer name")
 	}
-	script := string(body)
+	script, _ := downloadScript(t, env, token)
 	for _, want := range []string{
 		"Run with PowerShell",
 		"right-click",
 		"Settings > Bluetooth & devices > Printers & scanners",
 		"Windows policy",
 		"This file contains your private printer address",
+		"$existing = Get-Printer -Name 'Front office color' -ErrorAction SilentlyContinue",
+		"Add-Printer -IppURL '" + address + "' -Name 'Front office color'",
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("Windows script is missing %q", want)
 		}
 	}
-	wantLine := "Add-Printer -IppURL '" + address + "' -Name 'Front office color'"
-	lines := scriptCommandLines(script)
-	if len(lines) != 1 {
-		t.Fatalf("Windows script has %d command lines, want 1: %q", len(lines), lines)
-	}
-	if lines[0] != wantLine {
-		t.Errorf("Windows script command = %q, want %q", lines[0], wantLine)
-	}
+	assertWindowsScriptSafe(t, script)
 }
 
 func TestWindowsScriptHostilePrinterName(t *testing.T) {
@@ -1730,21 +1826,98 @@ func TestWindowsScriptHostilePrinterName(t *testing.T) {
 		t.Fatalf("GET %s status = %d, want 200 (body %s)", windowsScriptSuffix, resp.StatusCode, body)
 	}
 	assertDownloadHeaders(t, resp, "text/plain", windowsScriptFilename)
-	script := string(body)
+	script, _ := downloadScript(t, env, token)
 	escapedName := strings.ReplaceAll(hostileOneClickPrinterName, "'", "''")
-	wantLine := "Add-Printer -IppURL '" + address + "' -Name '" + escapedName + "'"
-	lines := scriptCommandLines(script)
-	if len(lines) != 1 {
-		t.Fatalf("Windows script has %d command lines, want 1: %q", len(lines), lines)
+	for _, want := range []string{
+		"$existing = Get-Printer -Name '" + escapedName + "' -ErrorAction SilentlyContinue",
+		"Add-Printer -IppURL '" + address + "' -Name '" + escapedName + "'",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("Windows script is missing %q", want)
+		}
 	}
-	if lines[0] != wantLine {
-		t.Errorf("Windows script command = %q, want %q", lines[0], wantLine)
-	}
+	assertWindowsScriptSafe(t, script)
 	if strings.Contains(script, "'O'Brien") {
 		t.Error("Windows script contains an unescaped single quote from the printer name")
 	}
 	if !strings.Contains(script, "''") {
 		t.Error("Windows script does not double the single quote in the printer name")
+	}
+}
+
+func TestWindowsScriptBOMAndUnicodePrinterName(t *testing.T) {
+	const unicodeName = "Front office Ñ€é"
+	env := newTestEnv(t, func(cfg *Config) {
+		cfg.Printers = append(cfg.Printers, protocol.Printer{
+			ID: "harbour-unicode", Name: unicodeName, Paper: []string{"A4"},
+		})
+	})
+	adminCookie, adminCSRF := env.adminLogin()
+	resp, body := env.createAddressNamed(adminCookie, adminCSRF, "member-001", "harbour-unicode", "", "Office laptop")
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create address status = %d, want 201 (body %s)", resp.StatusCode, body)
+	}
+	token := extractAddressToken(t, body)
+	address := "https://prints.harbour-house.example/print/" + token
+	script, raw := downloadScript(t, env, token)
+	if !bytes.Equal(raw[:3], []byte{0xEF, 0xBB, 0xBF}) {
+		t.Fatalf("Windows script BOM = % x, want ef bb bf", raw[:3])
+	}
+	if strings.ContainsRune(script, utf8.RuneError) {
+		t.Error("Windows script contains a replacement character")
+	}
+	assertWindowsScriptSafe(t, script)
+	for _, want := range []string{
+		"$existing = Get-Printer -Name '" + unicodeName + "' -ErrorAction SilentlyContinue",
+		"Add-Printer -IppURL '" + address + "' -Name '" + unicodeName + "'",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("Windows script is missing %q", want)
+		}
+	}
+}
+
+func TestWindowsScriptDoublesAllPowerShellSingleQuotes(t *testing.T) {
+	cases := []struct {
+		name  string
+		quote string
+	}{
+		{"U+0027", "'"},
+		{"U+2018", "\u2018"},
+		{"U+2019", "\u2019"},
+		{"U+201A", "\u201a"},
+		{"U+201B", "\u201b"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "Harbour " + tc.quote + " office"
+			env := newTestEnv(t, func(cfg *Config) {
+				cfg.Printers = append(cfg.Printers, protocol.Printer{
+					ID: "harbour-quote", Name: name, Paper: []string{"A4"},
+				})
+			})
+			adminCookie, adminCSRF := env.adminLogin()
+			resp, body := env.createAddressNamed(adminCookie, adminCSRF, "member-001", "harbour-quote", "", "Office laptop")
+			if resp.StatusCode != http.StatusCreated {
+				t.Fatalf("create address status = %d, want 201 (body %s)", resp.StatusCode, body)
+			}
+			token := extractAddressToken(t, body)
+			address := "https://prints.harbour-house.example/print/" + token
+			script, _ := downloadScript(t, env, token)
+			assertWindowsScriptSafe(t, script)
+			doubled := tc.quote + tc.quote
+			for _, want := range []string{
+				"$existing = Get-Printer -Name 'Harbour " + doubled + " office' -ErrorAction SilentlyContinue",
+				"Add-Printer -IppURL '" + address + "' -Name 'Harbour " + doubled + " office'",
+			} {
+				if !strings.Contains(script, want) {
+					t.Errorf("Windows script is missing %q", want)
+				}
+			}
+			if strings.Contains(script, "Harbour "+tc.quote+" office") {
+				t.Errorf("Windows script contains an undoubled %q from the printer name", tc.quote)
+			}
+		})
 	}
 }
 
@@ -1874,7 +2047,7 @@ func isUUIDv4(s string) bool {
 
 // assertAppleProfile checks the parsed profile and returns the top-level and
 // payload UUIDs.
-func assertAppleProfile(t *testing.T, body []byte, wantHost, wantPath, wantName string) (string, string) {
+func assertAppleProfile(t *testing.T, body []byte, wantHost, wantPort, wantPath, wantName string) (string, string) {
 	t.Helper()
 	root := parseTestPlist(t, body)
 	if root.name != "plist" {
@@ -1950,14 +2123,32 @@ func assertAppleProfile(t *testing.T, body []byte, wantHost, wantPath, wantName 
 		t.Errorf("AirPrint ResourcePath = %q, want %q", got, wantPath)
 	}
 	port := item["Port"]
-	if port == nil || port.name != "integer" || strings.TrimSpace(port.text) != "443" {
-		t.Errorf("AirPrint Port = %+v, want integer 443", port)
+	if port == nil || port.name != "integer" || strings.TrimSpace(port.text) != wantPort {
+		t.Errorf("AirPrint Port = %+v, want integer %s", port, wantPort)
 	}
 	tls := item["ForceTLS"]
 	if tls == nil || tls.name != "true" || len(tls.children) != 0 || strings.TrimSpace(tls.text) != "" {
 		t.Errorf("AirPrint ForceTLS = %+v, want <true/>", tls)
 	}
 	return topUUID, payloadUUID
+}
+
+func appleProfileIdentifiers(t *testing.T, body []byte) (topID, topUUID, payloadID, payloadUUID string) {
+	t.Helper()
+	root := parseTestPlist(t, body)
+	if root.name != "plist" || len(root.children) != 1 {
+		t.Fatalf("profile root = %+v, want a plist with one value", root)
+	}
+	top := testPlistDict(t, root.children[0])
+	content := top["PayloadContent"]
+	if content == nil || content.name != "array" || len(content.children) != 1 {
+		t.Fatalf("PayloadContent = %+v, want an array with one payload", content)
+	}
+	payload := testPlistDict(t, content.children[0])
+	return testPlistString(t, top, "PayloadIdentifier"),
+		testPlistString(t, top, "PayloadUUID"),
+		testPlistString(t, payload, "PayloadIdentifier"),
+		testPlistString(t, payload, "PayloadUUID")
 }
 
 func TestAppleProfileDownload(t *testing.T) {
@@ -1968,6 +2159,10 @@ func TestAppleProfileDownload(t *testing.T) {
 		t.Fatalf("create address status = %d, want 201 (body %s)", resp.StatusCode, body)
 	}
 	token := extractAddressToken(t, body)
+	rec := env.activeAddressNamed("member-001", "harbour-front", "color", "Office laptop")
+	if rec == nil {
+		t.Fatal("created address was not stored")
+	}
 
 	resp, body = env.do(http.MethodGet, "/print/"+token+appleProfileSuffix, "", nil, nil, "")
 	if resp.StatusCode != http.StatusOK {
@@ -1981,17 +2176,60 @@ func TestAppleProfileDownload(t *testing.T) {
 		t.Error("Content-Disposition contains the printer name")
 	}
 	topUUID, payloadUUID := assertAppleProfile(t, body,
-		"prints.harbour-house.example", "/print/"+token, "Front office color")
+		"prints.harbour-house.example", "443", "/print/"+token, "Front office color")
+	topID, topUUID2, payloadID, payloadUUID2 := appleProfileIdentifiers(t, body)
+	if topID != "org.openprintroom.printer.profile."+rec.ID {
+		t.Errorf("top PayloadIdentifier = %q, want org.openprintroom.printer.profile.%s", topID, rec.ID)
+	}
+	if payloadID != "org.openprintroom.printer.airprint."+rec.ID {
+		t.Errorf("payload PayloadIdentifier = %q, want org.openprintroom.printer.airprint.%s", payloadID, rec.ID)
+	}
+	if topUUID != topUUID2 || payloadUUID != payloadUUID2 {
+		t.Fatal("profile UUIDs differ from the parsed identifiers")
+	}
 
-	// A second request makes fresh identifiers and UUIDs.
+	// A second download for the same address has the same identifiers and
+	// UUIDs at both levels.
 	resp2, body2 := env.do(http.MethodGet, "/print/"+token+appleProfileSuffix, "", nil, nil, "")
 	if resp2.StatusCode != http.StatusOK {
 		t.Fatalf("second GET %s status = %d, want 200 (body %s)", appleProfileSuffix, resp2.StatusCode, body2)
 	}
-	topUUID2, payloadUUID2 := assertAppleProfile(t, body2,
-		"prints.harbour-house.example", "/print/"+token, "Front office color")
-	if topUUID == topUUID2 || payloadUUID == payloadUUID2 {
-		t.Error("profile UUIDs are reused across requests, want a new UUID per request")
+	topUUIDB, payloadUUIDB := assertAppleProfile(t, body2,
+		"prints.harbour-house.example", "443", "/print/"+token, "Front office color")
+	topIDB, _, payloadIDB, _ := appleProfileIdentifiers(t, body2)
+	if topIDB != topID || payloadIDB != payloadID || topUUIDB != topUUID || payloadUUIDB != payloadUUID {
+		t.Errorf("second download identifiers = (%q, %q, %q, %q), want the same as the first (%q, %q, %q, %q)",
+			topIDB, payloadIDB, topUUIDB, payloadUUIDB, topID, payloadID, topUUID, payloadUUID)
+	}
+
+	// A different address gets different identifiers and UUIDs.
+	resp, body = env.createAddressNamed(adminCookie, adminCSRF, "member-001", "harbour-front", "color", "Second laptop")
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create second address status = %d, want 201 (body %s)", resp.StatusCode, body)
+	}
+	otherToken := extractAddressToken(t, body)
+	resp, body = env.do(http.MethodGet, "/print/"+otherToken+appleProfileSuffix, "", nil, nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET second %s status = %d, want 200 (body %s)", appleProfileSuffix, resp.StatusCode, body)
+	}
+	otherTopID, otherTopUUID, otherPayloadID, otherPayloadUUID := appleProfileIdentifiers(t, body)
+	if otherTopID == topID || otherPayloadID == payloadID || otherTopUUID == topUUID || otherPayloadUUID == payloadUUID {
+		t.Error("a different address reused the profile identifiers or UUIDs")
+	}
+
+	// Replacing the address gives a new record id and new identifiers.
+	resp, body = env.replaceAddress(adminCookie, adminCSRF, "member-001", rec.ID)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("replace address status = %d, want 201 (body %s)", resp.StatusCode, body)
+	}
+	replacedToken := extractAddressToken(t, body)
+	resp, body = env.do(http.MethodGet, "/print/"+replacedToken+appleProfileSuffix, "", nil, nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET replaced %s status = %d, want 200 (body %s)", appleProfileSuffix, resp.StatusCode, body)
+	}
+	repTopID, repTopUUID, repPayloadID, repPayloadUUID := appleProfileIdentifiers(t, body)
+	if repTopID == topID || repPayloadID == payloadID || repTopUUID == topUUID || repPayloadUUID == payloadUUID {
+		t.Error("a replaced address reused the profile identifiers or UUIDs")
 	}
 }
 
@@ -2014,7 +2252,7 @@ func TestAppleProfileHostilePrinterName(t *testing.T) {
 	}
 	assertDownloadHeaders(t, resp, "application/x-apple-aspen-config", appleProfileFilename)
 	assertAppleProfile(t, body,
-		"prints.harbour-house.example", "/print/"+token, hostileOneClickPrinterName)
+		"prints.harbour-house.example", "443", "/print/"+token, hostileOneClickPrinterName)
 	if bytes.Contains(body, []byte("<tag>")) {
 		t.Error("profile contains an unescaped hostile tag from the printer name")
 	}
@@ -2055,9 +2293,6 @@ func TestPrintDownloadsDropXMLIllegalPrinterNameCharacters(t *testing.T) {
 		raw     string
 		cleaned string
 	}{
-		{"start of heading", "Harbour \x01 printer", "Harbour  printer"},
-		{"vertical tab and form feed", "Harbour \x0b\x0c printer", "Harbour  printer"},
-		{"unit separator", "Harbour \x1f printer", "Harbour  printer"},
 		{"noncharacters", "Harbour \ufffe\uffff printer", "Harbour  printer"},
 		{"lone invalid UTF-8", "Harbour \xff printer", "Harbour  printer"},
 	}
@@ -2088,20 +2323,16 @@ func TestPrintDownloadsDropXMLIllegalPrinterNameCharacters(t *testing.T) {
 				t.Errorf("Add the printer page does not show the cleaned printer name %q", tc.cleaned)
 			}
 
-			resp, scriptBody := env.do(http.MethodGet, "/print/"+token+windowsScriptSuffix, "", nil, nil, "")
-			if resp.StatusCode != http.StatusOK {
-				t.Fatalf("GET %s status = %d, want 200 (body %s)", windowsScriptSuffix, resp.StatusCode, scriptBody)
-			}
-			assertDownloadHeaders(t, resp, "text/plain", windowsScriptFilename)
-			script := string(scriptBody)
+			script, _ := downloadScript(t, env, token)
 			assertValidXMLText(t, "Windows script", script)
-			wantLine := "Add-Printer -IppURL '" + address + "' -Name '" + tc.cleaned + "'"
-			lines := scriptCommandLines(script)
-			if len(lines) != 1 {
-				t.Fatalf("Windows script has %d command lines, want 1: %q", len(lines), lines)
-			}
-			if lines[0] != wantLine {
-				t.Errorf("Windows script command = %q, want %q", lines[0], wantLine)
+			assertWindowsScriptSafe(t, script)
+			for _, want := range []string{
+				"$existing = Get-Printer -Name '" + tc.cleaned + "' -ErrorAction SilentlyContinue",
+				"Add-Printer -IppURL '" + address + "' -Name '" + tc.cleaned + "'",
+			} {
+				if !strings.Contains(script, want) {
+					t.Errorf("Windows script is missing %q", want)
+				}
 			}
 
 			resp, profileBody := env.do(http.MethodGet, "/print/"+token+appleProfileSuffix, "", nil, nil, "")
@@ -2111,7 +2342,120 @@ func TestPrintDownloadsDropXMLIllegalPrinterNameCharacters(t *testing.T) {
 			assertDownloadHeaders(t, resp, "application/x-apple-aspen-config", appleProfileFilename)
 			assertValidXMLText(t, "Apple profile", string(profileBody))
 			assertAppleProfile(t, profileBody,
-				"prints.harbour-house.example", "/print/"+token, tc.cleaned)
+				"prints.harbour-house.example", "443", "/print/"+token, tc.cleaned)
+		})
+	}
+}
+
+func TestPrintDownloadsRefuseControlCharacters(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"line feed", "Harbour \n printer"},
+		{"tab", "Harbour \t printer"},
+		{"null", "Harbour \x00 printer"},
+		{"escape", "Harbour \x1b printer"},
+		{"delete", "Harbour \x7f printer"},
+		{"line separator", "Harbour \u2028 printer"},
+		{"next line", "Harbour \u0085 printer"},
+		{"start of heading", "Harbour \x01 printer"},
+		{"vertical tab and form feed", "Harbour \x0b\x0c printer"},
+		{"unit separator", "Harbour \x1f printer"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t, func(cfg *Config) {
+				cfg.Printers = append(cfg.Printers, protocol.Printer{
+					ID: "harbour-odd", Name: tc.raw, Paper: []string{"A4"},
+				})
+			})
+			adminCookie, adminCSRF := env.adminLogin()
+			resp, body := env.createAddressNamed(adminCookie, adminCSRF, "member-001", "harbour-odd", "", "Office laptop")
+			if resp.StatusCode != http.StatusCreated {
+				t.Fatalf("create address status = %d, want 201 (body %s)", resp.StatusCode, body)
+			}
+			token := extractAddressToken(t, body)
+			for _, suffix := range []string{windowsScriptSuffix, appleProfileSuffix} {
+				resp, body = env.do(http.MethodGet, "/print/"+token+suffix, "", nil, nil, "")
+				if resp.StatusCode != http.StatusInternalServerError {
+					t.Errorf("%s status = %d, want 500 (body %s)", suffix, resp.StatusCode, body)
+				}
+				if got := resp.Header.Get("Content-Type"); !strings.HasPrefix(got, "text/plain") {
+					t.Errorf("%s Content-Type = %q, want text/plain", suffix, got)
+				}
+				if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+					t.Errorf("%s Cache-Control = %q, want no-store", suffix, got)
+				}
+				if got := resp.Header.Get("Content-Disposition"); got != "" {
+					t.Errorf("%s Content-Disposition = %q, want empty", suffix, got)
+				}
+				if string(body) != "Something went wrong.\n" {
+					t.Errorf("%s body = %q, want the plain error", suffix, body)
+				}
+				for _, forbidden := range []string{token, "<plist", "com.apple.airprint", "Add-Printer", "Get-Printer"} {
+					if strings.Contains(string(body), forbidden) {
+						t.Errorf("%s 500 body contains %q", suffix, forbidden)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestPrintDownloadsRefuseControlCharactersInAddress(t *testing.T) {
+	env := newTestEnv(t, func(cfg *Config) {
+		cfg.PublicURL = "https://prints.harbour-house.example\u2028"
+	})
+	adminCookie, adminCSRF := env.adminLogin()
+	resp, body := env.createAddressNamed(adminCookie, adminCSRF, "member-001", "harbour-front", "", "Office laptop")
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create address status = %d, want 201 (body %s)", resp.StatusCode, body)
+	}
+	token := extractAddressToken(t, body)
+	for _, suffix := range []string{windowsScriptSuffix, appleProfileSuffix} {
+		resp, body = env.do(http.MethodGet, "/print/"+token+suffix, "", nil, nil, "")
+		if resp.StatusCode != http.StatusInternalServerError {
+			t.Errorf("%s status = %d, want 500 (body %s)", suffix, resp.StatusCode, body)
+		}
+		if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s Cache-Control = %q, want no-store", suffix, got)
+		}
+		if got := resp.Header.Get("Content-Disposition"); got != "" {
+			t.Errorf("%s Content-Disposition = %q, want empty", suffix, got)
+		}
+		if string(body) != "Something went wrong.\n" {
+			t.Errorf("%s body = %q, want the plain error", suffix, body)
+		}
+	}
+}
+
+func TestAppleProfilePortFromPublicURL(t *testing.T) {
+	cases := []struct {
+		name      string
+		publicURL string
+		wantPort  string
+	}{
+		{"custom port", "https://print.example:8443", "8443"},
+		{"default port", "https://print.example", "443"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t, func(cfg *Config) {
+				cfg.PublicURL = tc.publicURL
+			})
+			adminCookie, adminCSRF := env.adminLogin()
+			resp, body := env.createAddressNamed(adminCookie, adminCSRF, "member-001", "harbour-front", "", "Office laptop")
+			if resp.StatusCode != http.StatusCreated {
+				t.Fatalf("create address status = %d, want 201 (body %s)", resp.StatusCode, body)
+			}
+			token := extractAddressToken(t, body)
+			resp, body = env.do(http.MethodGet, "/print/"+token+appleProfileSuffix, "", nil, nil, "")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("GET %s status = %d, want 200 (body %s)", appleProfileSuffix, resp.StatusCode, body)
+			}
+			assertDownloadHeaders(t, resp, "application/x-apple-aspen-config", appleProfileFilename)
+			assertAppleProfile(t, body, "print.example", tc.wantPort, "/print/"+token, "Front office")
 		})
 	}
 }
@@ -2388,7 +2732,9 @@ func assertAddPrinterDownloadLinks(t *testing.T, page, address, token string) {
 		"the file then stops working",
 		"Copy address",
 		`id="copy-address"`,
-		"System Settings &gt; General &gt; Device Management",
+		"System Settings &gt; General &gt; Device Management: select the old profile and click Remove",
+		"Settings &gt; General &gt; VPN &amp; Device Management: select the old profile and tap Remove Profile",
+		"Install or remove configuration profiles on iPhone",
 		"Profile Downloaded",
 	} {
 		if !strings.Contains(page, want) {

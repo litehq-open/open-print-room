@@ -109,16 +109,26 @@ Windows PowerShell script on request and
 configuration profile on request. Both are generated in memory, sent with
 `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and a fixed
 `Content-Disposition: attachment` filename with no token or printer name, and
-are never written to disk, cached or logged. The script has comment lines and
-one `Add-Printer -IppURL` line with the address and printer display name as
-PowerShell single-quoted strings (every `'` doubled). XML-illegal control
-characters and invalid UTF-8 are dropped from the printer display name for the
-page, the script and the profile, and every profile text value is XML-escaped.
-The profile has a
-`Configuration` payload and one `com.apple.airprint` payload whose `AirPrint`
-item has the public URL host name, `ResourcePath` `/print/<token>`, `Port` 443
-and `ForceTLS` true, per Apple's Device Management schema; if the public URL is
-not https with a host either download answers `500` plain and makes nothing.
+are never written to disk, cached or logged. The script starts with a UTF-8
+byte order mark (included in `Content-Length`), has comment lines, sets
+`$ErrorActionPreference = 'Stop'`, checks for an existing printer with the
+same name (`Get-Printer -Name ... -ErrorAction SilentlyContinue`) and leaves it
+untouched if found, otherwise runs `Add-Printer -IppURL ... -Name ...` inside
+`try`/`catch` and prints the result, and waits for a key before closing. Every
+literal is a PowerShell single-quoted string from one quoting function that
+doubles every single-quote character U+0027, U+2018, U+2019, U+201A and U+201B.
+XML-illegal characters and invalid UTF-8 are dropped from the printer display
+name for the page and the profile, and every profile text value is XML-escaped.
+A printer display name or address with any Unicode control character or
+line/paragraph separator (U+2028, U+2029) gets `500` plain with `no-store` and
+no attachment, and neither file is generated. The profile has a `Configuration`
+payload and one `com.apple.airprint` payload whose `AirPrint` item has the
+public URL host name, `ResourcePath` `/print/<token>`, `Port` from the public
+URL (443 when absent) and `ForceTLS` true, per Apple's Device Management
+schema. Its `PayloadIdentifier` and `PayloadUUID` values are derived
+deterministically from the address record id, so the same address always makes
+the same profile. If the public URL is not https with a host either download
+answers `500` plain and makes nothing.
 Only `GET` is allowed on the two download paths; other methods get `405` plain
 and never an IPP reply. Unknown, withdrawn, person-removed and printer-removed
 tokens get the same plain `404` and `no-store` as `GET /print/<token>`, with no attachment
@@ -162,7 +172,10 @@ state is written no more than once per minute.
 Run `print-pc -pair -service <https-url> -code <code> -config <path>` at the
 computer being paired. `-queue` chooses the local print queue and `-name`
 sets the printer name; `-color` marks a newly paired printer as color capable.
-Pairing checks that the config folder can be written before it sends the
-code. A new config gets `temp_dir` set to the `tmp` folder next to the config
+A new printer name sent at pairing must be 1 to 60 characters with no outer
+spaces, no tabs or newlines, and only letters, digits, space and `-_.()/&`;
+combining marks are refused, so a decomposed name is refused and every accepted
+name is already in a single canonical form. Pairing checks that the config
+folder can be written before it sends the code. A new config gets `temp_dir` set to the `tmp` folder next to the config
 file, plus defaults for timeout and polling interval. Existing config values
 are kept unless pairing replaces them.

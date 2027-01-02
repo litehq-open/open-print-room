@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/litehq-open/open-print-room/internal/protocol"
 )
@@ -24,6 +26,7 @@ const pairingAlphabet = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
 const pairingRateWindow = time.Minute
 const pairingRateLimit = 10
 const pairingFailureIPs = 1024
+const maxPairedPrinterNameLength = 60
 
 var errTooManyPairingCodes = errors.New("too many pairing codes")
 
@@ -401,6 +404,32 @@ func (s *Service) uniquePrinterIDLocked() (string, error) {
 	}, s.generateIDRaw)
 }
 
+// validPairedPrinterName reports whether name is an acceptable new printer
+// name sent by a print computer at pairing. It may contain only letters,
+// digits, the space character and -_.()/&, and at most 60 characters. Go's
+// standard library has no Unicode normalisation package, so combining marks
+// (Mn, Mc, Me) are refused: a decomposed name is refused, and every accepted
+// name is already in a single canonical form.
+func validPairedPrinterName(name string) bool {
+	if utf8.RuneCountInString(name) > maxPairedPrinterNameLength {
+		return false
+	}
+	for _, r := range name {
+		if unicode.In(r, unicode.Mn, unicode.Mc, unicode.Me) {
+			return false
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == ' ' {
+			continue
+		}
+		switch r {
+		case '-', '_', '.', '(', ')', '/', '&':
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func (s *Service) issuePairing(printer, label string) (string, time.Time, error) {
 	code, e := randomPairCode()
 	if e != nil {
@@ -481,7 +510,7 @@ func (s *Service) handlePair(w http.ResponseWriter, r *http.Request) {
 		}
 		printerName = p.Name
 	} else {
-		if len(req.PrinterName) == 0 || len(req.PrinterName) > 120 || len(req.Queue) > 120 || strings.TrimSpace(req.PrinterName) != req.PrinterName || strings.ContainsAny(req.PrinterName, "\r\n\t") {
+		if len(req.PrinterName) == 0 || len(req.Queue) > 120 || strings.TrimSpace(req.PrinterName) != req.PrinterName || strings.ContainsAny(req.PrinterName, "\r\n\t") || !validPairedPrinterName(req.PrinterName) {
 			s.mu.Unlock()
 			writeError(w, 400, protocol.CodeBadRequest, "A printer name is required.")
 			return

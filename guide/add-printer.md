@@ -16,8 +16,11 @@ Samples use Harbour House and the placeholder service address
   B&W address shows `Front office` and a color address shows
   `Front office color`. Characters that XML 1.0 does not allow in text
   (control characters and invalid UTF-8) are dropped from the display name
-  first, so the page, the Windows script and the Apple profile show the same
-  cleaned name.
+  shown on the page. For the Windows script and the Apple profile, a display
+  name with any Unicode control character or line/paragraph separator
+  (U+2028, U+2029) is refused with a plain `500` and neither file is made,
+  rather than silently dropping the characters; other XML-illegal characters
+  and invalid UTF-8 are dropped.
 - The address name the admin gave it, for example `Office laptop`. An address
   made before names existed is shown as `Printer address`.
 - The kind, `B&W` or `color`. A B&W address prints black and white only. A
@@ -39,8 +42,11 @@ Samples use Harbour House and the placeholder service address
   not share it. If a computer is lost, ask the admin to withdraw that address;
   the file then stops working. The service makes each file in memory, sends it
   with `Cache-Control: no-store` as an attachment, and never writes, caches or
-  logs it. If the service's public address is not https, both downloads answer
-  a plain `500` and make nothing.
+  logs it. If the service's public address is not https with a host, or the
+  printer display name has a control character or line/paragraph separator,
+  both downloads answer a plain `500` and make nothing. The profile identifiers
+  and UUIDs are derived from the address record id, so the same address always
+  makes the same profile and a different address makes a different one.
 
 Real device screenshots can be added later from a real-device test if wanted;
 none are shown here.
@@ -78,28 +84,34 @@ none are shown here.
 
 The `Add-Printer -IppURL` command and the Microsoft IPP Class Driver behaviour
 were confirmed in a real Windows test, and the `-IppURL` parameter is
-documented on Microsoft Learn. The script quotes the address and the printer
-name as PowerShell single-quoted strings, doubling any `'`, so a printer name
-cannot add a command. The Settings route and the print dialog options follow
-the Windows built-in IPP support.
+documented on Microsoft Learn. The script starts with a UTF-8 byte order mark,
+quotes every value as a PowerShell single-quoted string and doubles every
+single-quote character (U+0027, U+2018, U+2019, U+201A and U+201B), so a
+printer name cannot add a command. It leaves an existing printer with the same
+name untouched, adds the printer inside try/catch, prints the result and waits
+for a key before closing. The Settings route and the print dialog options
+follow the Windows built-in IPP support.
 
 ## Mac
 
-1. Click **Download Apple profile (Mac, iPhone, iPad)**, open the downloaded
+1. If an older profile for this printer is installed, remove it first in
+   System Settings > General > Device Management: select the old profile and
+   click Remove.
+2. Click **Download Apple profile (Mac, iPhone, iPad)**, open the downloaded
    file, and install it in System Settings > General > Device Management. The
    profile is unsigned and adds the printer with the name shown on the page
    (`Front office` or `Front office color`) for this personal address.
-2. Or open System Settings > Printers & Scanners and click Add Printer, Scanner,
+3. Or open System Settings > Printers & Scanners and click Add Printer, Scanner,
    or Fax.
-3. Choose IPP/AirPrint in the Add Printer window and enter this personal
+4. Choose IPP/AirPrint in the Add Printer window and enter this personal
    address where the window asks for the printer address. Use the built-in
    driver; nothing is downloaded.
-4. Click Add. The printer appears with the name shown on the page (`Front
+5. Click Add. The printer appears with the name shown on the page (`Front
    office` or `Front office color`).
-5. To print, press Command+P in any app and choose the printer. Copies, color
+6. To print, press Command+P in any app and choose the printer. Copies, color
    or black and white, paper size and one-sided or two-sided printing come from
    the print dialog.
-6. If the address stops working, ask the admin for a new address, remove the
+7. If the address stops working, ask the admin for a new address, remove the
    old printer in Printers & Scanners, and add the new address with the steps
    above or download a new Apple profile.
 
@@ -117,17 +129,25 @@ the profile is always well-formed XML.
 iPhone and iPad use AirPrint. iOS and iPadOS do not have a field for typing an
 IPP address, so add this personal address with the Apple profile.
 
-1. Click **Download Apple profile (Mac, iPhone, iPad)** on the iPhone or iPad
+1. If an older profile for this printer is installed, remove it first in
+   Settings > General > VPN & Device Management: select the old profile and
+   tap Remove Profile.
+2. Click **Download Apple profile (Mac, iPhone, iPad)** on the iPhone or iPad
    and open the downloaded profile.
-2. Open Settings > Profile Downloaded and tap Install.
-3. Open the app you want to print from, tap the Share or Actions button, scroll
+3. Open Settings > Profile Downloaded and tap Install.
+4. Open the app you want to print from, tap the Share or Actions button, scroll
    down and tap Print.
-4. Choose the printer shown on the page and tap Print.
+5. Choose the printer shown on the page and tap Print.
 
 If the address stops working, ask the admin for a new address and download a
 new Apple profile.
 
-These steps follow Apple's support page "Use AirPrint to print from your iPhone or iPad": <https://support.apple.com/en-us/109349>.
+Profile install and removal steps follow Apple's iPhone User Guide page
+"Install or remove configuration profiles on iPhone":
+<https://support.apple.com/guide/iphone/install-or-remove-configuration-profiles-iph6c493b19/ios>.
+Printing steps follow Apple's support page
+"Use AirPrint to print from your iPhone or iPad":
+<https://support.apple.com/en-us/109349>.
 
 ## Withdraw and replace
 

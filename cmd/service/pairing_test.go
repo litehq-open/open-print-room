@@ -59,6 +59,93 @@ func TestPairingCodeSingleUseAndTokenHashStored(t *testing.T) {
 	}
 }
 
+func TestPairingPrinterNameRules(t *testing.T) {
+	accepted := []string{
+		"Desk",
+		"Front office",
+		"Front office color",
+		"Café",
+		"2nd floor",
+		"Front-Desk_1.0 (2)/&",
+		strings.Repeat("a", 60),
+	}
+	for i, name := range accepted {
+		t.Run("accept_"+strconv.Itoa(i), func(t *testing.T) {
+			env := newTestEnv(t, nil)
+			code, _, err := env.svc.issuePairing("", "desk")
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := pairExchangeNamed(t, env, code, "192.0.2.50:1", name)
+			if w.Code != http.StatusOK {
+				t.Fatalf("pairing name %q status = %d, want 200 (body %s)", name, w.Code, w.Body.String())
+			}
+			var out pairResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+				t.Fatalf("pairing name %q response is not JSON: %v", name, err)
+			}
+			if out.PrinterName != name {
+				t.Errorf("pairing name %q response printer_name = %q", name, out.PrinterName)
+			}
+		})
+	}
+	refused := []string{
+		"",
+		" Desk",
+		"Desk ",
+		"Desk\t",
+		"Desk\n",
+		"Desk\r",
+		"a'b",
+		"a\u2018b",
+		"a\u2019b",
+		"a\u201ab",
+		"a\u201bb",
+		"a;b",
+		"a$b",
+		"a`b",
+		"a\\b",
+		"a<b",
+		"a>b",
+		"a|b",
+		"a:b",
+		"cafe\u0301",
+		"e\u0301",
+		strings.Repeat("a", 61),
+		"Desk\x00",
+		"Desk\x1b",
+		"Desk\u0085",
+		"Desk\u2028",
+		"Desk\u2029",
+	}
+	for i, name := range refused {
+		t.Run("refuse_"+strconv.Itoa(i), func(t *testing.T) {
+			env := newTestEnv(t, nil)
+			code, _, err := env.svc.issuePairing("", "desk")
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := pairExchangeNamed(t, env, code, "192.0.2.51:1", name)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("pairing name %q status = %d, want 400 (body %s)", name, w.Code, w.Body.String())
+			}
+			if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+				t.Errorf("pairing name %q Content-Type = %q, want application/json", name, ct)
+			}
+			if !strings.Contains(w.Body.String(), "A printer name is required.") {
+				t.Errorf("pairing name %q body = %q, want the plain name error", name, w.Body.String())
+			}
+			env.svc.mu.Lock()
+			paired := len(env.svc.pairedPrinters)
+			printers := len(env.svc.printers)
+			env.svc.mu.Unlock()
+			if paired != 0 || printers != 3 {
+				t.Errorf("pairing name %q created a printer: paired %d, printers %d", name, paired, printers)
+			}
+		})
+	}
+}
+
 func TestPairingFormatNormalizationAndRateReservation(t *testing.T) {
 	code, err := randomPairCode()
 	if err != nil {
@@ -406,7 +493,10 @@ func TestAdminPairAndWithdrawRequireSessionAndCSRF(t *testing.T) {
 		t.Fatalf("pair create status %d: %s", resp.StatusCode, body)
 	}
 	code := extractPairCode(t, body)
-	w := pairExchangeNamed(t, env, code, "192.0.2.80:1", `<svg onload=x>`)
+	// A paired printer name may contain & and parentheses; the admin page
+	// must still escape it. Characters like < and > are refused at pairing.
+	const pairedName = `Desk & (front)`
+	w := pairExchangeNamed(t, env, code, "192.0.2.80:1", pairedName)
 	if w.Code != http.StatusOK {
 		t.Fatalf("pair exchange status %d", w.Code)
 	}
@@ -419,11 +509,11 @@ func TestAdminPairAndWithdrawRequireSessionAndCSRF(t *testing.T) {
 	env.svc.printPCs[len(env.svc.printPCs)-1].Label = `<img src=x>`
 	env.svc.mu.Unlock()
 	resp, body = env.do(http.MethodGet, "/admin", cookie, nil, nil, "")
-	if resp.StatusCode != http.StatusOK || strings.Contains(string(body), "<img src=x>") || !strings.Contains(string(body), "&lt;img src=x&gt;") || strings.Contains(string(body), "<svg onload=x>") || !strings.Contains(string(body), "&lt;svg onload=x&gt;") {
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(body), "<img src=x>") || !strings.Contains(string(body), "&lt;img src=x&gt;") || strings.Contains(string(body), pairedName) || !strings.Contains(string(body), "Desk &amp; (front)") {
 		t.Fatalf("admin did not escape paired label and printer name: %s", body)
 	}
 	line := adminLineFor(string(body), paired.PrintPCID)
-	if !strings.Contains(line, "&lt;svg onload=x&gt;") || !strings.Contains(line, "&lt;img src=x&gt;") {
+	if !strings.Contains(line, "Desk &amp; (front)") || !strings.Contains(line, "&lt;img src=x&gt;") {
 		t.Fatalf("admin print computer line missing printer name or label: %s", line)
 	}
 	if !strings.Contains(line, "Waiting print jobs of this printer are cancelled.") {

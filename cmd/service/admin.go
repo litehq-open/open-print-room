@@ -936,14 +936,15 @@ func addPrinterDiagramSVG() string {
 
 // addPrinterStepsHTML holds the numbered steps for Windows 10/11, Mac and
 // iPhone/iPad. The Windows Add-Printer -IppURL line and the Mac route follow
-// the CTO device test notes; the iPhone and iPad steps follow Apple's support
-// page "Use AirPrint to print from your iPhone or iPad" and the profile
-// install path in Settings > Profile Downloaded. The Windows script and the
+// the CTO device test notes. The iPhone and iPad profile install and removal
+// steps follow Apple's iPhone User Guide page "Install or remove configuration
+// profiles on iPhone" and the printing steps follow Apple's support page "Use
+// AirPrint to print from your iPhone or iPad". The Windows script and the
 // Apple profile are the one-click downloads offered on the page.
 func addPrinterStepsHTML(printerName, address, kindLabel string) string {
 	return `<h2>Windows 10 and 11</h2>
 <ol>
-<li>Click Download Windows script above, right-click the downloaded <code>open-print-room-printer.ps1</code> file and choose Run with PowerShell. The script runs <code>Add-Printer -IppURL "` + address + `" -Name "` + printerName + `"</code> for your own account. A non-admin account can add the printer where Windows policy allows it; if policy refuses the script, use the steps below.</li>
+<li>Click Download Windows script above, right-click the downloaded <code>open-print-room-printer.ps1</code> file and choose Run with PowerShell. The script runs <code>Add-Printer -IppURL '` + address + `' -Name '` + printerName + `'</code> for your own account. A non-admin account can add the printer where Windows policy allows it; if policy refuses the script, use the steps below.</li>
 <li>Or open PowerShell and run <code>Add-Printer -IppURL "` + address + `"</code>. The printer appears under the name ` + printerName + ` with the built-in Microsoft IPP Class Driver. Nothing is downloaded.</li>
 <li>Or open Settings &gt; Bluetooth &amp; devices &gt; Printers &amp; scanners (Windows 11) or Settings &gt; Devices &gt; Printers &amp; scanners (Windows 10), choose Add device (or Add a printer or scanner), then Add manually and enter this address with device type IPP.</li>
 <li>To print from Word or another program, choose File &gt; Print (Ctrl+P) and pick ` + printerName + `.</li>
@@ -952,6 +953,7 @@ func addPrinterStepsHTML(printerName, address, kindLabel string) string {
 </ol>
 <h2>Mac</h2>
 <ol>
+<li>If an older profile for this printer is installed, remove it first in System Settings &gt; General &gt; Device Management: select the old profile and click Remove.</li>
 <li>Click Download Apple profile (Mac, iPhone, iPad) above, open the downloaded file, and install it in System Settings &gt; General &gt; Device Management. The profile adds the printer named ` + printerName + ` for this personal address.</li>
 <li>Or open System Settings &gt; Printers &amp; Scanners and click Add Printer, Scanner, or Fax.</li>
 <li>Choose IPP/AirPrint in the Add Printer window and enter this personal address where the window asks for the printer address. Use the built-in driver; nothing is downloaded.</li>
@@ -962,13 +964,14 @@ func addPrinterStepsHTML(printerName, address, kindLabel string) string {
 <h2>iPhone and iPad</h2>
 <p>iPhone and iPad use AirPrint. iOS and iPadOS do not have a field for typing an IPP address, so add this personal address with the Apple profile.</p>
 <ol>
+<li>If an older profile for this printer is installed, remove it first in Settings &gt; General &gt; VPN &amp; Device Management: select the old profile and tap Remove Profile.</li>
 <li>Click Download Apple profile (Mac, iPhone, iPad) above on the iPhone or iPad and open the downloaded profile.</li>
 <li>Open Settings &gt; Profile Downloaded and tap Install.</li>
 <li>Open the app you want to print from, tap the Share or Actions button, scroll down and tap Print.</li>
 <li>Choose ` + printerName + ` and tap Print.</li>
 </ol>
 <p>If the address stops working, ask the admin for a new address and download a new Apple profile.</p>
-<p>Apple support page: <a href="https://support.apple.com/en-us/109349" rel="noopener noreferrer">Use AirPrint to print from your iPhone or iPad</a>.</p>
+<p>Profile install and removal steps follow Apple's iPhone User Guide page <a href="https://support.apple.com/guide/iphone/install-or-remove-configuration-profiles-iph6c493b19/ios" rel="noopener noreferrer">Install or remove configuration profiles on iPhone</a>. Printing steps follow Apple's support page <a href="https://support.apple.com/en-us/109349" rel="noopener noreferrer">Use AirPrint to print from your iPhone or iPad</a>.</p>
 `
 }
 

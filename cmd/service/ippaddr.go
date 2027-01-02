@@ -2,7 +2,7 @@ package main
 
 import (
 	"bytes"
-	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -200,12 +200,41 @@ func (s *Service) makeAddressIDLocked() (string, error) {
 	return "", errors.New("could not make an address id")
 }
 
+// hasUnsafeControl reports whether s contains a Unicode control character or
+// a Unicode line or paragraph separator (U+2028 or U+2029). The download
+// paths refuse such a printer display name or address with a plain 500 before
+// either file is made, rather than silently dropping the characters and
+// changing the name.
+func hasUnsafeControl(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return true
+		}
+	}
+	return false
+}
+
 // powerShellSingleQuoted returns s as a PowerShell single-quoted string
 // literal. Inside single quotes every character is literal and the only
-// escape is a doubled single quote, so a printer name or address cannot add a
-// command, a variable or a subexpression to the script.
+// escape is a doubled single quote. PowerShell treats U+0027, U+2018, U+2019,
+// U+201A and U+201B as single-quote characters, so every one of them is
+// doubled. A printer name or address therefore cannot add a command, a
+// variable or a subexpression to the script.
 func powerShellSingleQuoted(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('\'')
+	for _, r := range s {
+		switch r {
+		case '\'', '\u2018', '\u2019', '\u201a', '\u201b':
+			b.WriteRune(r)
+			b.WriteRune(r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('\'')
+	return b.String()
 }
 
 // windowsPrinterScript builds the downloadable PowerShell script for one
@@ -213,13 +242,19 @@ func powerShellSingleQuoted(s string) string {
 // (Microsoft Learn, Add-Printer, parameter -IppURL: "Specifies a URL or
 // hostname or IP address for the directed discovery of an IPP (Internet
 // Printing Protocol) printer to add to the specified computer") and sets the
-// printer name to the display name shown on the page. Both values are quoted
-// as PowerShell single-quoted strings and nothing else is interpolated. The
-// printer name has XML-illegal characters dropped so the script matches the
-// page and the Apple profile.
+// printer name to the display name shown on the page. The script first checks
+// for a printer with the same name and leaves an existing printer untouched,
+// then adds the printer inside try/catch and reports the result, and always
+// waits for a key so the window stays open. Every value and message is a
+// PowerShell single-quoted literal from powerShellSingleQuoted, and nothing
+// else is interpolated. The script starts with a UTF-8 byte order mark so
+// Windows PowerShell 5.1 reads it as UTF-8 rather than the ANSI code page.
+// The printer name has XML-illegal characters dropped so the script matches
+// the page and the Apple profile.
 func windowsPrinterScript(address, printerName string) string {
 	printerName = cleanXMLText(printerName)
 	var b strings.Builder
+	b.WriteString("\ufeff")
 	b.WriteString("# Open Print Room: add this printer for your own account.\n")
 	b.WriteString("# This file contains your private printer address. Treat it like a password and do not share it.\n")
 	b.WriteString("# To run it: right-click this file and choose Run with PowerShell.\n")
@@ -227,35 +262,58 @@ func windowsPrinterScript(address, printerName string) string {
 	b.WriteString("# or open Settings > Bluetooth & devices > Printers & scanners (Windows 11),\n")
 	b.WriteString("# or Settings > Devices > Printers & scanners (Windows 10), choose Add device,\n")
 	b.WriteString("# then Add manually and enter the personal address with device type IPP.\n")
-	b.WriteString("Add-Printer -IppURL " + powerShellSingleQuoted(address) + " -Name " + powerShellSingleQuoted(printerName) + "\n")
+	b.WriteString("$ErrorActionPreference = " + powerShellSingleQuoted("Stop") + "\n")
+	b.WriteString("$existing = Get-Printer -Name " + powerShellSingleQuoted(printerName) + " -ErrorAction SilentlyContinue\n")
+	b.WriteString("if ($existing) {\n")
+	b.WriteString("    Write-Host " + powerShellSingleQuoted("A printer with this name already exists. Nothing was changed.") + "\n")
+	b.WriteString("    Read-Host -Prompt " + powerShellSingleQuoted("Press Enter to close") + "\n")
+	b.WriteString("    exit\n")
+	b.WriteString("}\n")
+	b.WriteString("try {\n")
+	b.WriteString("    Add-Printer -IppURL " + powerShellSingleQuoted(address) + " -Name " + powerShellSingleQuoted(printerName) + "\n")
+	b.WriteString("    Write-Host " + powerShellSingleQuoted("The printer was added.") + "\n")
+	b.WriteString("} catch {\n")
+	b.WriteString("    Write-Host (" + powerShellSingleQuoted("The printer could not be added: ") + " + $_.Exception.Message)\n")
+	b.WriteString("}\n")
+	b.WriteString("Read-Host -Prompt " + powerShellSingleQuoted("Press Enter to close") + "\n")
 	return b.String()
 }
 
-// newUUIDv4 returns a random version 4 UUID made with crypto/rand.
-func newUUIDv4() (string, error) {
+// derivedUUID returns a version 4 RFC 4122 shaped UUID string derived from
+// domain and id with SHA-256. The same address record always gets the same
+// UUIDs, so downloading a profile again replaces the same entry on the device.
+func derivedUUID(domain, id string) string {
+	sum := sha256.Sum256([]byte(domain + "\x00" + id))
 	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", err
-	}
+	copy(b[:], sum[:16])
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-// publicURLHost returns the host name of the service public URL for the
-// downloads. The Apple profile needs an https URL with a host and only the
-// host name is used (no scheme and no port; port 443 is set separately). A
-// public URL that is not https with a host gives a plain 500 and nothing is
-// generated for either download.
-func publicURLHost(publicURL string) (string, error) {
+// publicURLHostPort returns the host name and port of the service public URL
+// for the downloads. The Apple profile needs an https URL with a host; when
+// the public URL has no port, port 443 is used. A public URL that is not
+// https with a host gives a plain 500 and nothing is generated for either
+// download.
+func publicURLHostPort(publicURL string) (string, int, error) {
 	u, err := url.Parse(publicURL)
 	if err != nil {
-		return "", errors.New("public URL is not valid")
+		return "", 0, errors.New("public URL is not valid")
 	}
-	if !strings.EqualFold(u.Scheme, "https") || u.Hostname() == "" {
-		return "", errors.New("public URL is not https with a host")
+	host := u.Hostname()
+	if !strings.EqualFold(u.Scheme, "https") || host == "" {
+		return "", 0, errors.New("public URL is not https with a host")
 	}
-	return u.Hostname(), nil
+	port := 443
+	if p := u.Port(); p != "" {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 || n > 65535 {
+			return "", 0, errors.New("public URL port is not valid")
+		}
+		port = n
+	}
+	return host, port, nil
 }
 
 const appleProfileDescription = "Adds the Open Print Room printer for your own account. This profile contains your private printer address; do not share it."
@@ -282,26 +340,14 @@ func writePlistString(b *bytes.Buffer, key, value string) {
 // https://developer.apple.com/documentation/devicemanagement/airprint
 // https://developer.apple.com/documentation/devicemanagement/airprint/airprintitem
 // The profile is unsigned: no certificate is bought. Every text value has
-// XML-illegal characters and invalid UTF-8 dropped and is XML-escaped, and
-// the PayloadUUID and PayloadIdentifier values are fresh random UUID v4 values
-// for every request.
-func appleProfile(host, resourcePath, printerName string) ([]byte, error) {
-	profileUUID, err := newUUIDv4()
-	if err != nil {
-		return nil, err
-	}
-	payloadUUID, err := newUUIDv4()
-	if err != nil {
-		return nil, err
-	}
-	profileID, err := newUUIDv4()
-	if err != nil {
-		return nil, err
-	}
-	payloadID, err := newUUIDv4()
-	if err != nil {
-		return nil, err
-	}
+// XML-illegal characters and invalid UTF-8 dropped and is XML-escaped. The
+// PayloadIdentifier and PayloadUUID values are derived deterministically from
+// the address record id, so the same address always makes the same profile
+// and a different address makes a different one.
+func appleProfile(host, resourcePath, printerName, addressID string, port int) []byte {
+	id := cleanXMLText(addressID)
+	profileUUID := derivedUUID("open-print-room profile uuid", id)
+	payloadUUID := derivedUUID("open-print-room airprint uuid", id)
 	var b bytes.Buffer
 	b.WriteString("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
 	b.WriteString("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
@@ -312,23 +358,23 @@ func appleProfile(host, resourcePath, printerName string) ([]byte, error) {
 	writePlistString(&b, "PayloadDisplayName", printerName)
 	writePlistString(&b, "PayloadDescription", appleProfileDescription)
 	writePlistString(&b, "PayloadOrganization", "Open Print Room")
-	writePlistString(&b, "PayloadIdentifier", "org.openprintroom.printer.profile."+profileID)
+	writePlistString(&b, "PayloadIdentifier", "org.openprintroom.printer.profile."+id)
 	writePlistString(&b, "PayloadUUID", profileUUID)
 	b.WriteString("<key>PayloadContent</key>\n<array>\n<dict>\n")
 	writePlistString(&b, "PayloadType", "com.apple.airprint")
 	b.WriteString("<key>PayloadVersion</key>\n<integer>1</integer>\n")
 	writePlistString(&b, "PayloadDisplayName", printerName)
-	writePlistString(&b, "PayloadIdentifier", "org.openprintroom.printer.airprint."+payloadID)
+	writePlistString(&b, "PayloadIdentifier", "org.openprintroom.printer.airprint."+id)
 	writePlistString(&b, "PayloadUUID", payloadUUID)
 	b.WriteString("<key>AirPrint</key>\n<array>\n<dict>\n")
 	writePlistString(&b, "IPAddress", host)
 	writePlistString(&b, "ResourcePath", resourcePath)
-	b.WriteString("<key>Port</key>\n<integer>443</integer>\n")
+	b.WriteString("<key>Port</key>\n<integer>" + strconv.Itoa(port) + "</integer>\n")
 	b.WriteString("<key>ForceTLS</key>\n<true/>\n")
 	b.WriteString("</dict>\n</array>\n")
 	b.WriteString("</dict>\n</array>\n")
 	b.WriteString("</dict>\n</plist>\n")
-	return b.Bytes(), nil
+	return b.Bytes()
 }
 
 // writeDownload sends one generated file with the fixed attachment name, no
@@ -350,7 +396,9 @@ func writeDownload(w http.ResponseWriter, contentType, filename string, body []b
 // disk, logged or cached, and an unknown, withdrawn, person-removed or
 // printer-removed token gets the same plain 404 answer as GET /print/<token>
 // with no attachment header and nothing generated. A public URL that is not
-// https with a host gets a plain 500 and nothing is generated.
+// https with a host, or a printer display name or address with a control
+// character or line/paragraph separator, gets a plain 500 and nothing is
+// generated for either download.
 func (s *Service) handlePrintDownload(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/print/")
 	suffix := ""
@@ -369,24 +417,28 @@ func (s *Service) handlePrintDownload(w http.ResponseWriter, r *http.Request) {
 		writePlain(w, http.StatusNotFound, "That printer address was not found.")
 		return
 	}
-	host, err := publicURLHost(s.publicURL)
+	host, port, err := publicURLHostPort(s.publicURL)
 	if err != nil {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.")
 		return
 	}
 	kind := addressKind(rec.Kind)
-	printerName := addressPrinterName(printer.Name, kind)
 	address := s.publicURL + "/print/" + token
+	rawPrinterName := printer.Name
+	if kind == "color" {
+		rawPrinterName += " color"
+	}
+	if hasUnsafeControl(rawPrinterName) || hasUnsafeControl(address) {
+		writePlain(w, http.StatusInternalServerError, "Something went wrong.")
+		return
+	}
+	printerName := addressPrinterName(printer.Name, kind)
 	switch suffix {
 	case windowsScriptSuffix:
 		body := windowsPrinterScript(address, printerName)
 		writeDownload(w, "text/plain; charset=utf-8", windowsScriptFilename, []byte(body))
 	case appleProfileSuffix:
-		body, err := appleProfile(host, "/print/"+token, printerName)
-		if err != nil {
-			writePlain(w, http.StatusInternalServerError, "Something went wrong.")
-			return
-		}
+		body := appleProfile(host, "/print/"+token, printerName, rec.ID, port)
 		writeDownload(w, "application/x-apple-aspen-config", appleProfileFilename, body)
 	}
 }

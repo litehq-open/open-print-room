@@ -408,6 +408,10 @@ func (s *Service) createJob(person, sessionID, uploadNumber, printerID string, o
 		s.trimUploadsLocked(now, maxUploadRecords-1)
 		s.uploads[uploadKey] = uploadRecord{JobID: jobID, Person: person, Exp: now.Add(uploadNumberTTL)}
 		if err := s.saveUploadsLocked(); err != nil {
+			// The job itself is already stored and queued, so it is safe to
+			// only log this failure. The only thing lost is the one-time
+			// upload number (the dedupe record), so a replay of that same
+			// form could make a second job.
 			s.logger.Printf("upload records could not be saved")
 		}
 	}

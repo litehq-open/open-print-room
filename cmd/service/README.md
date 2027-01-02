@@ -26,6 +26,7 @@ settings file holds their SHA-256 hex hashes.
 | `retention` | how long a job and its file live before expiry, such as `24h` |
 | `sweep_interval` | how often the sweeper runs, such as `1m` |
 | `stuck_after_minutes` | minutes a job may stay in `printing` without a report before it becomes `unknown`, default 30 |
+| `building_time_zone` | IANA time zone name for the building, for example `Pacific/Auckland`; default `UTC`. Page counts use it to decide which local date a printed job belongs to. An admin can change it on the settings page, which stores it in `data_dir/settings.json` and takes precedence over the config file |
 | `print_pcs` | print PC id, its one printer id and `token_sha256` |
 | `people` | person numbers only, never names or emails |
 | `printers` | printer id, name, `paper` list, `color`, `duplex`, `pdf_direct` |
@@ -59,6 +60,12 @@ file of an `unknown` job. When a file is deleted its `file_id` is cleared from
 the job record. A job left in `printing` for `stuck_after_minutes` becomes
 `unknown`, and a late first report from the same print PC is still accepted
 from `unknown` and `expired`.
+
+The building time zone is an IANA name, default `UTC`. The zone data is
+embedded in the program with the standard library's `time/tzdata`, so it works
+on Windows too. Page counts use the building time zone for local calendar
+dates and split each person's printed pages by `color` and `paper`. An invalid
+or unknown time zone name is refused and the setting is not changed.
 
 Member sessions remember the personal link they came from. Every member
 request checks that the person still exists, that the link is not withdrawn

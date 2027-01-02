@@ -66,7 +66,7 @@ A wrong, expired, used, withdrawn or unknown pass or link gets `403`, a plain me
 
 ### 1.6 Sample values
 
-Samples use Harbour House: person `member-001`; printers `harbour-front` (A4 and A3, colour, duplex, `pdf_direct` true), `harbour-copy` (A4, mono, single-sided, `pdf_direct` true) and `harbour-legacy` (`pdf_direct` false); print PC `harbour-front-pc`; job `job-4f2a`.
+Samples use Harbour House: person `member-001`; printers `harbour-front` (A4 and A3, color, duplex, `pdf_direct` true), `harbour-copy` (A4, mono, single-sided, `pdf_direct` true) and `harbour-legacy` (`pdf_direct` false); print PC `harbour-front-pc`; job `job-4f2a`.
 
 ## 2. Member pass and personal link
 
@@ -81,7 +81,7 @@ The connected system signs a short pass. The payload is JSON with these exact ke
 - `v`: integer, must be 1.
 - `person`: person number, for example `member-001`. Never a name or email.
 - `printers`: non-empty list of known printer ids.
-- `exp`: expiry as Unix seconds. Short, for example 5 minutes from issue.
+- `exp`: expiry as Unix seconds. Short, for example 5 minutes from issue, and at most 10 minutes ahead of the service clock.
 - `jti`: random id, unique per pass, at least 128 random bits, base64url.
 
 ### 2.2 Pass string
@@ -101,7 +101,7 @@ On `POST /enter` the service checks the pass:
 1. Shape: exactly two base64url parts, and the payload parses as JSON with the keys above.
 2. `v` is 1.
 3. The signature matches HMAC-SHA256 over the first part with the shared secret, compared in constant time.
-4. `exp` is in the future by the service clock. Passes are short, for example 5 minutes.
+4. `exp` is in the future by the service clock and at most 10 minutes ahead of it. A pass lives 10 minutes at most; an `exp` already past or more than 10 minutes ahead of the service clock is refused with the same plain message.
 5. `jti` has never been used before. Used ids are remembered at least until `exp`.
 6. `person` exists.
 7. `printers` is a non-empty list of known printer ids.
@@ -165,13 +165,15 @@ Standalone mode works without a connected system. The admin makes one personal l
 | `color` | `true` or `false` |
 | `duplex` | `true` or `false` |
 | `paper` | `A4` or `A3` |
+| `upload_id` | one-time upload number, random per form |
 
 - The service counts pages from the PDF at upload. A PDF that cannot be counted or is locked with a password is refused here in plain words (`422`), and no job is made.
 - A printer not in the session's allowed printers is refused (`422`). A printer with `pdf_direct` false is refused in plain words (`422`): it does not take PDF directly.
 - Bad field values: `400` plain message. PDF over 50 MB: `413` plain message.
-- Success: `201 Created`, an HTML member page showing the new job, `pages`, and total pages = pages x copies before anything is printed. The job starts in `queued`.
+- Success: `303 See Other` to `/`. The member page after the redirect shows the new job, `pages`, and total pages = pages x copies before anything is printed. The job starts in `queued`.
+- The upload form carries a one-time upload number in the hidden field `upload_id`, random per form. The same number sent twice gives the first job and no second job.
 - The uploaded file name is not shown and not logged. The job id is opaque and random.
-- The option names are always `color` and `paper`, in lower case as written, in the upload form, the job, the printer offer and the page-counts split. `color` `true` is colour and `false` is black and white.
+- The option names are always `color` and `paper`, in lower case as written, in the upload form, the job, the printer offer and the page-counts split. `color` `true` is color and `false` is black and white.
 
 ### 3.3 POST /jobs/{job_id}/again
 
@@ -271,10 +273,12 @@ Rules:
 {"job_id":"job-4f2a","result":"printed","pages_printed":4,"event_pages":4,"mismatch":false}
 ```
 
-- The service flags a mismatch when `event_pages` is not `null` and differs from `pages_printed`. The flag is stored with the job.
+- The service flags a mismatch when `event_pages` is not `null` and differs from `pages_printed`, or when `pages_printed` differs from the job's pages x copies. The flag is stored with the job.
 - `unknown` is only when the print PC cannot tell whether the page came out. The print PC never prints again by itself.
 - `printed`: the job state becomes `printed` and the file is deleted. `failed`: the job state becomes `failed` (failed for good) and the file is deleted. `unknown`: the job state becomes `unknown` and the file is kept until the member acts or it expires.
-- A job that is `expired`, or was never offered to this print PC, cannot be reported: `404` or `409` with a plain message.
+- A job in `printing` with no report for 30 minutes (the setting `stuck_after_minutes`, default 30) becomes `unknown`. The member sees "We are not sure this printed. Please look at the printer." and may press print again.
+- A first report from the same print PC is accepted from `unknown` and also from `expired`, so printed pages always count. A repeat report is still idempotent: the first report wins. If the member already pressed print again, both jobs count when both are reported printed.
+- A job that was never offered to this print PC cannot be reported: `404` or `409` with a plain message.
 
 ### 4.5 POST /print-pc/v1/heartbeat
 
@@ -311,6 +315,8 @@ Transitions:
 - `queued` to `printing` on claim (offered to one print PC only), then to `printed`, `failed` or `unknown`.
 - Unclaimed jobs become `expired` when their time runs out.
 - An `unknown` job whose file is not printed again becomes `expired` when its time runs out.
+- A job in `printing` with no report for 30 minutes (`stuck_after_minutes`, default 30) becomes `unknown`; the member sees "We are not sure this printed. Please look at the printer." and may press print again.
+- A late first report from the same print PC is accepted from `unknown` and also from `expired`, so printed pages always count. A repeat report is still idempotent: the first report wins. If the member already pressed print again, both jobs count when both are reported printed.
 - A job in state `printing` is never offered again. A job in state `offered` is never offered again either.
 - `unknown` is only when the print PC cannot tell whether the page came out.
 - After a lost connection the print PC calls `GET /print-pc/v1/jobs/{job_id}/state` before doing anything else. It never prints the same job again by itself.
@@ -358,8 +364,9 @@ Query: `?from=2027-01-01&to=2027-01-31`.
 
 - `pages` = pages x copies of that person's `printed` jobs in the period. `jobs` = number of `printed` jobs in the period.
 - `split` has one entry per `color`/`paper` combination with at least one printed page in the period. Each entry has `color`, `paper`, `pages` and `jobs`.
-- `color` `true` is colour and `false` is black and white. `paper` is `A4` or `A3`.
+- `color` `true` is color and `false` is black and white. `paper` is `A4` or `A3`.
 - For each split entry, `pages` = pages x copies of that person's `printed` jobs in the period with those options, and `jobs` = number of those printed jobs.
+- Split entries are in a fixed order: `color` true before false, and within each color `paper` `A4` before `A3`.
 - The sum of `split[].pages` equals `pages`, and the sum of `split[].jobs` equals `jobs`.
 - Options come from the job's stored options (`color`, `paper`). Copies are already included in pages x copies.
 - Only printed jobs count. Queued, failed, unknown and expired jobs are never counted.
@@ -382,13 +389,14 @@ The admin runs the settings page. The admin session cookie is `opr_admin`, separ
 - Form fields: `password`, `csrf`.
 - Success: `303 See Other` to `/admin`, sets the `opr_admin` session cookie (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`).
 - Failure: `403`, a plain message, no cookie.
+- At most 5 wrong passwords in 15 minutes are allowed for the whole service, then sign-in waits until the window passes. The refusal uses the same plain text as a wrong password. After the window sign-in works again.
 
 ### 6.3 GET /admin
 
 - Auth: `opr_admin` session cookie. Without a valid session: `401`, a plain message, no settings data.
 - Returns the HTML settings page: people, printers, print PCs, connected system, personal links, and the building time zone.
 - The building time zone is an admin setting: an IANA time zone name, for example `Pacific/Auckland`. The default is `UTC`. Page counts use it to decide which local date a job belongs to and which local dates `from` and `to` cover (section 5.3).
-- An invalid time zone name is refused in the settings with a plain message and the setting is not changed. An unknown zone is refused, never guessed.
+- The settings page has a form `POST /admin/settings/timezone` with hidden field `csrf` and field `time_zone`. Success: `303 See Other` to `/admin`. An invalid or unknown time zone name is refused in the settings with `400` and a plain message, and the setting is not changed. An unknown zone is refused, never guessed.
 
 ### 6.4 POST /admin/logout
 
@@ -417,11 +425,12 @@ Paths are relative to the service address. Every API path has the `v1` prefix.
 | POST | `/enter` | Member's browser, from a connected system's pass or the personal link page | Form field `pass` (no cookie) | `303` to `/` with `opr_member` session cookie; or `403` plain message and no cookie |
 | GET | `/link` | Member's browser, opening a personal link | None | HTML page that posts the personal link token as `pass` to `POST /enter` |
 | GET | `/` | Member's browser | `opr_member` session cookie | The member's own queue and own page total |
-| POST | `/jobs` | Member's browser | `opr_member` session cookie | `201` member page with pages and total pages = pages x copies, job `queued`; or plain refusal |
+| POST | `/jobs` | Member's browser | `opr_member` session cookie | `303` to `/` with the member page showing pages and total pages = pages x copies, job `queued`; or plain refusal |
 | POST | `/jobs/{job_id}/again` | Member's browser | `opr_member` session cookie, own job | `303` to `/` with a new job id for an `unknown` job; or plain refusal |
 | GET | `/admin/login` | Admin's browser | None | Admin sign-in form with CSRF token |
 | POST | `/admin/login` | Admin's browser | Password and CSRF token | `303` to `/admin` with `opr_admin` session cookie; or `403` plain message, no cookie |
 | GET | `/admin` | Admin's browser | `opr_admin` session cookie | Admin settings page, including the building time zone (default `UTC`) |
+| POST | `/admin/settings/timezone` | Admin's browser | `opr_admin` session cookie and CSRF token | `303` to `/admin`, building time zone saved; or `400` plain message and the setting unchanged |
 | POST | `/admin/logout` | Admin's browser | `opr_admin` session cookie and CSRF token | `303` to `/admin/login`, admin session cleared |
 | POST | `/admin/people/{person}/links` | Admin's browser | `opr_admin` session cookie and CSRF token | `201` personal link shown once |
 | POST | `/admin/people/{person}/links/{link_id}/withdraw` | Admin's browser | `opr_admin` session cookie and CSRF token | `303` to `/admin`, link withdrawn |

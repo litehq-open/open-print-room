@@ -71,8 +71,11 @@ jobs:
           cat print-pc.exe.sha256
       - name: Print commit SHA and checksum
         if: hashFiles('go.mod') != ''
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           echo "commit: $GITHUB_SHA"
+          echo "pr head: ${PR_HEAD:-$GITHUB_SHA}"
           cat dist/print-pc.exe.sha256
       - name: Upload print-pc.exe artifact
         if: hashFiles('go.mod') != ''

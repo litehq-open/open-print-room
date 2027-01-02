@@ -142,6 +142,7 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	for _, l := range s.links {
 		links = append(links, *l)
 	}
+	zoneName := s.timeZoneName
 	s.mu.Unlock()
 	sort.Slice(links, func(i, j int) bool {
 		if links[i].CreatedAt.Equal(links[j].CreatedAt) {
@@ -192,7 +193,14 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	} else {
 		b.WriteString("<p>No connected system token is set.</p>\n")
 	}
-	b.WriteString(`<h2>Personal links</h2>
+	b.WriteString(`<h2>Building time zone</h2>
+<p>Current time zone: ` + html.EscapeString(zoneName) + `</p>
+<form method="post" action="/admin/settings/timezone">
+<input type="hidden" name="csrf" value="` + csrf + `">
+<p><label>Time zone <input type="text" name="time_zone" value="` + html.EscapeString(zoneName) + `"></label></p>
+<p><button type="submit">Save time zone</button></p>
+</form>
+<h2>Personal links</h2>
 <ul>
 `)
 	activeLinks := 0
@@ -233,6 +241,43 @@ func boolWord(v bool) string {
 		return "yes"
 	}
 	return "no"
+}
+
+func (s *Service) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writePlain(w, http.StatusMethodNotAllowed, "That method is not allowed here.")
+		return
+	}
+	if _, ok := s.adminPostOK(w, r); !ok {
+		return
+	}
+	zone := r.PostForm.Get("time_zone")
+	if zone == "" {
+		zone = r.PostForm.Get("timezone")
+	}
+	if zone == "" {
+		zone = r.PostForm.Get("building_time_zone")
+	}
+	location, zoneName, err := validateTimeZoneName(zone)
+	if err != nil {
+		writePlain(w, http.StatusBadRequest, "That is not a known time zone.")
+		return
+	}
+	s.mu.Lock()
+	oldName := s.timeZoneName
+	oldLocation := s.location
+	s.timeZoneName = zoneName
+	s.location = location
+	if err := s.saveSettingsLocked(); err != nil {
+		s.timeZoneName = oldName
+		s.location = oldLocation
+		s.mu.Unlock()
+		writePlain(w, http.StatusInternalServerError, "Something went wrong.")
+		return
+	}
+	s.mu.Unlock()
+	w.Header().Set("Location", "/admin")
+	w.WriteHeader(http.StatusSeeOther)
 }
 
 func (s *Service) handleAdminLogout(w http.ResponseWriter, r *http.Request) {

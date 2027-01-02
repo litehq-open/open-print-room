@@ -1,0 +1,65 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+	_ "time/tzdata"
+)
+
+// The building time zone decides which local date a printed job belongs to.
+// Windows has no time zone database, so the zone data is carried in the
+// program through the standard library's time/tzdata package.
+
+const defaultBuildingTimeZone = "UTC"
+
+// serviceSettings is stored in data_dir/settings.json when an admin changes
+// a setting on the settings page. The settings file overrides the config file.
+type serviceSettings struct {
+	BuildingTimeZone string `json:"building_time_zone"`
+}
+
+func settingsPath(dataDir string) string {
+	return filepath.Join(dataDir, "settings.json")
+}
+
+func loadSettings(dataDir string) (serviceSettings, error) {
+	data, err := os.ReadFile(settingsPath(dataDir))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return serviceSettings{}, nil
+		}
+		return serviceSettings{}, errors.New("stored settings could not be read")
+	}
+	var st serviceSettings
+	if err := json.Unmarshal(data, &st); err != nil {
+		return serviceSettings{}, errors.New("stored settings could not be read")
+	}
+	return st, nil
+}
+
+func (s *Service) saveSettingsLocked() error {
+	data, err := json.MarshalIndent(serviceSettings{BuildingTimeZone: s.timeZoneName}, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(settingsPath(s.dataDir), data)
+}
+
+// validateTimeZoneName checks an IANA time zone name against the zone data
+// carried in the program. It never guesses: an empty or unknown name is
+// refused.
+func validateTimeZoneName(name string) (*time.Location, string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "Local" {
+		return nil, "", errors.New("that is not a known time zone")
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		return nil, "", errors.New("that is not a known time zone")
+	}
+	return loc, name, nil
+}

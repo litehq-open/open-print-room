@@ -215,8 +215,22 @@ func TestPrintLogEnabled(t *testing.T) {
 	}
 }
 
+// allowTestProtectedPaths lets tests that use temporary folders keep their
+// own owner and no links. The real owner and link checks are covered on
+// Windows by TestRealPathOwnerAllowed and TestRealPathIsReparsePoint.
+func allowTestProtectedPaths(t *testing.T) {
+	t.Helper()
+	oldIsReparse, oldOwnerAllowed := pathIsReparsePoint, pathOwnerAllowed
+	t.Cleanup(func() {
+		pathIsReparsePoint, pathOwnerAllowed = oldIsReparse, oldOwnerAllowed
+	})
+	pathIsReparsePoint = func(string) (bool, error) { return false, nil }
+	pathOwnerAllowed = func(string) (bool, error) { return true, nil }
+}
+
 func setupInstallTest(t *testing.T) string {
 	t.Helper()
+	allowTestProtectedPaths(t)
 	root := t.TempDir()
 	programData := filepath.Join(root, "programdata")
 	t.Setenv("ProgramData", programData)
@@ -714,8 +728,12 @@ func TestUninstallPlatformRestoresLogState(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			allowTestProtectedPaths(t)
 			root := t.TempDir()
 			t.Setenv("ProgramData", filepath.Join(root, "programdata"))
+			oldInstallDir := installDir
+			t.Cleanup(func() { installDir = oldInstallDir })
+			installDir = filepath.Join(root, "install")
 			statePath := installStatePath()
 			if tc.statePresent {
 				if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
@@ -1297,5 +1315,107 @@ func TestInstallFreshWithoutOldExecutable(t *testing.T) {
 	}
 	if _, statErr := os.Stat(newPath); !os.IsNotExist(statErr) {
 		t.Errorf("new executable remains after fresh install: %v", statErr)
+	}
+}
+
+func TestInstallRefusesLinkedOrForeignProtectedFolder(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		target  string
+		link    bool
+		wantErr string
+	}{
+		{"linked data folder", "data", true, "is a link"},
+		{"foreign owner data folder", "data", false, "owned by an account other than SYSTEM"},
+		{"linked install folder", "install", true, "is a link"},
+		{"foreign owner install folder", "install", false, "owned by an account other than SYSTEM"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configPath := setupInstallTest(t)
+			dataRoot := filepath.Dir(configPath)
+			target := dataRoot
+			if tc.target == "install" {
+				target = installDir
+				if err := os.MkdirAll(installDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := os.ReadFile(configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runWindowsCommand = func(_ context.Context, name string, args ...string) ([]byte, error) {
+				t.Fatalf("install ran a command before refusing: %s %v", name, args)
+				return nil, nil
+			}
+			if tc.link {
+				pathIsReparsePoint = func(path string) (bool, error) { return samePath(path, target), nil }
+			} else {
+				pathOwnerAllowed = func(path string) (bool, error) { return !samePath(path, target), nil }
+			}
+			err = installPlatform(configPath)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("installPlatform() error = %v, want %q", err, tc.wantErr)
+			}
+			for _, path := range []string{installDir, installStatePath(), filepath.Join(dataRoot, "tmp"), filepath.Join(dataRoot, "logs")} {
+				if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+					t.Errorf("%s was created before refusing: %v", path, statErr)
+				}
+			}
+			if after, readErr := os.ReadFile(configPath); readErr != nil || string(after) != string(before) {
+				t.Errorf("config file changed after refusing: err=%v", readErr)
+			}
+		})
+	}
+}
+
+func TestInstallAcceptsSystemOrAdministratorsOwner(t *testing.T) {
+	for _, owner := range []string{"SYSTEM", "Administrators"} {
+		t.Run(owner, func(t *testing.T) {
+			configPath := setupInstallTest(t)
+			dataRoot := filepath.Dir(configPath)
+			var calls []string
+			runWindowsCommand = installTestRunner(&calls, false, false, false, false, "")
+			pathOwnerAllowed = func(path string) (bool, error) { return pathInsideAny(path, installDir, dataRoot), nil }
+			if err := installPlatform(configPath); err != nil {
+				t.Fatalf("installPlatform() with %s owner = %v, want nil", owner, err)
+			}
+		})
+	}
+}
+
+func TestUninstallRefusesLinkedOrForeignDataFolder(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		link    bool
+		wantErr string
+	}{
+		{"link", true, "is a link"},
+		{"foreign owner", false, "owned by an account other than SYSTEM"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configPath := setupInstallTest(t)
+			dataRoot := filepath.Dir(configPath)
+			statePath := installStatePath()
+			if err := os.WriteFile(statePath, []byte("enabled-by-install\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			runWindowsCommand = func(_ context.Context, name string, args ...string) ([]byte, error) {
+				t.Fatalf("uninstall ran a command before refusing: %s %v", name, args)
+				return nil, nil
+			}
+			if tc.link {
+				pathIsReparsePoint = func(path string) (bool, error) { return samePath(path, dataRoot), nil }
+			} else {
+				pathOwnerAllowed = func(path string) (bool, error) { return !samePath(path, dataRoot), nil }
+			}
+			err := uninstallPlatform()
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("uninstallPlatform() error = %v, want %q", err, tc.wantErr)
+			}
+			if _, statErr := os.Stat(statePath); statErr != nil {
+				t.Errorf("state file was removed before refusing: %v", statErr)
+			}
+		})
 	}
 }

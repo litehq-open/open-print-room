@@ -327,6 +327,7 @@ type uploadOpts struct {
 	printer  string
 	copies   string
 	color    string
+	sides    string
 	duplex   string
 	paper    string
 	pdf      []byte
@@ -367,6 +368,9 @@ func (e *testEnv) upload(memberCookie string, o uploadOpts) (*http.Response, []b
 	_ = mw.WriteField("printer", o.printer)
 	_ = mw.WriteField("copies", o.copies)
 	_ = mw.WriteField("color", o.color)
+	if o.sides != "" {
+		_ = mw.WriteField("sides", o.sides)
+	}
 	_ = mw.WriteField("duplex", o.duplex)
 	_ = mw.WriteField("paper", o.paper)
 	fw, err := mw.CreateFormFile("file", o.filename)

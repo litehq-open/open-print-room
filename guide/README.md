@@ -21,7 +21,7 @@ The service never calls the print PC or the connected system. The print PC makes
 - A file is private: the service never logs its name or its contents. The file is deleted once it has printed, failed for good or run out of time.
 - Never print twice: after a lost connection the print PC asks the service what happened before doing anything else. Only the member's "print again" makes a new job id.
 - PDF up to 50 MB. A locked or unreadable PDF is refused at upload in plain words.
-- A member can also print through a personal IPP address made in the admin page. A person may have several active addresses per person, printer and kind, each with its own name. Every address is shown once; replace and withdraw work per address, and withdrawing one leaves the others working. The address page at `GET /print/{token}` has a Copy address button and steps for Windows, Mac and iPhone/iPad ([add-printer.md](add-printer.md)).
+- A member can also print through a personal IPP address made in the admin page. Several active addresses per person, printer and kind are allowed, each with its own name. Every address is shown once; replace and withdraw work per address, and withdrawing one leaves the others working. The address page at `GET /print/{token}` has a Copy address button and steps for Windows, Mac and iPhone/iPad ([add-printer.md](add-printer.md)).
 - Errors use `{"error":{"code":"...","message":"..."}}` with plain-word messages.
 - Every API path carries the `v1` prefix.
 - People may have a company value. Printed-job counts retain the company and printer from the accepted job and report page and sheet totals by day and month-bounded week.
@@ -48,7 +48,7 @@ There are two ways in, both through `POST /enter` with the credential in the for
 
 Either way the service sets a member session cookie and sends the member to `GET /`. A pass is never accepted from a URL.
 
-An IPP client sends jobs directly to its personal printer address. The supported IPP operations, job rules and printer attributes are in [protocol.md](protocol.md#35-ipp-personal-printer-address).
+An IPP client sends jobs directly to its personal printer address. The supported IPP operations, job rules and printer attributes are in [protocol.md](protocol.md#35-ipp-personal-printer-address). The service does not claim the IPP Everywhere profile in full; protocol.md lists what it supports and the known gaps.
 
 ## How a job runs
 

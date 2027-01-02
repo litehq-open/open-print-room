@@ -53,6 +53,8 @@ func (e *testEnv) createAddress(adminCookie, adminCSRF, person, printer string) 
 	return e.createAddressNamed(adminCookie, adminCSRF, person, printer, "", "")
 }
 
+// createAddressKind posts the admin form with an explicit kind. An empty kind
+// omits the field so the service applies its default.
 func (e *testEnv) createAddressKind(adminCookie, adminCSRF, person, printer, kind string) (*http.Response, []byte) {
 	e.t.Helper()
 	return e.createAddressNamed(adminCookie, adminCSRF, person, printer, kind, "")
@@ -552,6 +554,108 @@ func TestPersonalAddressWithdrawKeepsJobsAndCounts(t *testing.T) {
 	}
 }
 
+func TestPersonalAddressKinds(t *testing.T) {
+	env := newIPPEnv(t, nil)
+	adminCookie, adminCSRF := env.adminLogin()
+
+	// The admin page offers both kinds for a color printer and only
+	// monochrome for a monochrome printer.
+	resp, body := env.do(http.MethodGet, "/admin", adminCookie, nil, nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /admin status = %d, want 200", resp.StatusCode)
+	}
+	page := string(body)
+	if !strings.Contains(page, `value="harbour-front"><input type="hidden" name="kind" value="monochrome"`) ||
+		!strings.Contains(page, `value="harbour-front"><input type="hidden" name="kind" value="color"`) {
+		t.Error("admin page does not offer monochrome and color address forms for a color printer")
+	}
+	if !strings.Contains(page, `value="harbour-copy"><input type="hidden" name="kind" value="monochrome"`) {
+		t.Error("admin page does not offer a monochrome address form for a monochrome printer")
+	}
+	if strings.Contains(page, `value="harbour-copy"><input type="hidden" name="kind" value="color"`) {
+		t.Error("admin page offers a color address form for a monochrome printer")
+	}
+
+	// Omitting kind makes a monochrome address, the default.
+	resp, body = env.createAddressKind(adminCookie, adminCSRF, "member-001", "harbour-front", "")
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("default address status = %d, want 201 (body %s)", resp.StatusCode, body)
+	}
+	monoToken := extractAddressToken(t, body)
+	mono := env.activeAddressKind("member-001", "harbour-front", "monochrome")
+	if mono == nil || mono.Kind != "monochrome" {
+		t.Fatalf("default address = %+v, want kind monochrome", mono)
+	}
+
+	// kind=color through the admin form makes a color address for the same
+	// person and printer; both kinds are active side by side.
+	resp, body = env.createAddressKind(adminCookie, adminCSRF, "member-001", "harbour-front", "color")
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("color address status = %d, want 201 (body %s)", resp.StatusCode, body)
+	}
+	colorToken := extractAddressToken(t, body)
+	colorRec := env.activeAddressKind("member-001", "harbour-front", "color")
+	if colorRec == nil || colorRec.Kind != "color" {
+		t.Fatalf("color address = %+v, want kind color", colorRec)
+	}
+
+	// A color address is refused on a monochrome printer.
+	resp, body = env.createAddressKind(adminCookie, adminCSRF, "member-001", "harbour-copy", "color")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("color address on monochrome printer status = %d, want 400 (body %s)", resp.StatusCode, body)
+	}
+	if rec := env.activeAddressKind("member-001", "harbour-copy", "color"); rec != nil {
+		t.Errorf("color address on monochrome printer was stored: %+v", rec)
+	}
+	if recs := env.addressRecords(); len(recs) != 2 {
+		t.Fatalf("address count = %d, want 2", len(recs))
+	}
+
+	// The two addresses advertise their own capabilities.
+	_, _, monoResp := ippDo(t, env, monoToken, ippGetPrinterRequest(1))
+	ippExpectStatus(t, monoResp, ipp.StatusSuccessfulOK)
+	monoGroup := ippPrinterGroup(t, monoResp)
+	if v, ok := monoGroup.Bool("color-supported"); !ok || v {
+		t.Errorf("monochrome address color-supported = (%v, %v), want false", v, ok)
+	}
+	if v, ok := monoGroup.Get("printer-name").StringValue(); !ok || v != "Front office" {
+		t.Errorf("monochrome address printer-name = (%q, %v), want Front office", v, ok)
+	}
+	_, _, colorResp := ippDo(t, env, colorToken, ippGetPrinterRequest(2))
+	ippExpectStatus(t, colorResp, ipp.StatusSuccessfulOK)
+	colorGroup := ippPrinterGroup(t, colorResp)
+	if v, ok := colorGroup.Bool("color-supported"); !ok || !v {
+		t.Errorf("color address color-supported = (%v, %v), want true", v, ok)
+	}
+	if v, ok := colorGroup.Get("printer-name").StringValue(); !ok || v != "Front office color" {
+		t.Errorf("color address printer-name = (%q, %v), want Front office color", v, ok)
+	}
+
+	// Replace keeps the kind of the replaced address.
+	resp, body = env.replaceAddress(adminCookie, adminCSRF, "member-001", colorRec.ID)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("replace color address status = %d, want 201 (body %s)", resp.StatusCode, body)
+	}
+	replacedColor := env.activeAddressKind("member-001", "harbour-front", "color")
+	if replacedColor == nil || replacedColor.ID == colorRec.ID {
+		t.Fatalf("replaced color address = %+v, want a new active color address", replacedColor)
+	}
+	if replacedColor.Kind != "color" {
+		t.Errorf("replaced color address kind = %q, want color", replacedColor.Kind)
+	}
+	resp, body = env.replaceAddress(adminCookie, adminCSRF, "member-001", mono.ID)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("replace monochrome address status = %d, want 201 (body %s)", resp.StatusCode, body)
+	}
+	replacedMono := env.activeAddressKind("member-001", "harbour-front", "monochrome")
+	if replacedMono == nil || replacedMono.ID == mono.ID {
+		t.Fatalf("replaced monochrome address = %+v, want a new active monochrome address", replacedMono)
+	}
+	if replacedMono.Kind != "monochrome" {
+		t.Errorf("replaced monochrome address kind = %q, want monochrome", replacedMono.Kind)
+	}
+}
+
 func TestPersonalAddressWithdrawImmediateIdempotentAndRollback(t *testing.T) {
 	env := newTestEnv(t, nil)
 	adminCookie, adminCSRF := env.adminLogin()
@@ -624,7 +728,9 @@ func TestPersonalAddressWithdrawImmediateIdempotentAndRollback(t *testing.T) {
 		t.Fatalf("read print_addresses.json error = %v", err)
 	}
 	env.svc.mu.Lock()
-	env.svc.saveAddressesHook = func() error { return errors.New("disk full") }
+	env.svc.saveAddressesHook = func() error {
+		return errors.New("disk full")
+	}
 	env.svc.mu.Unlock()
 	resp, body = env.withdrawAddress(adminCookie, adminCSRF, "member-001", second.ID)
 	if resp.StatusCode != http.StatusInternalServerError {
@@ -749,7 +855,9 @@ func TestPersonalAddressReplaceAtomicAndRollback(t *testing.T) {
 		t.Fatalf("read print_addresses.json error = %v", err)
 	}
 	env.svc.mu.Lock()
-	env.svc.saveAddressesHook = func() error { return errors.New("disk full") }
+	env.svc.saveAddressesHook = func() error {
+		return errors.New("disk full")
+	}
 	env.svc.mu.Unlock()
 	resp, body = env.replaceAddress(adminCookie, adminCSRF, "member-001", newRec.ID)
 	if resp.StatusCode != http.StatusInternalServerError {

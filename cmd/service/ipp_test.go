@@ -1365,7 +1365,7 @@ func readIPPCollectionWire(wire []byte, pos int, count *int, depth int) (int, bo
 		pos += nameLen
 		valueLen := int(binary.BigEndian.Uint16(wire[pos:])); pos += 2
 		if valueLen > len(wire)-pos { return pos, false }
-		value := wire[pos:pos+valueLen]; pos += valueLen
+		pos += valueLen
 		if tag == byte(ipp.TagEndCollection) { return pos, nameLen == 0 && valueLen == 0 }
 		if tag != byte(ipp.TagMemberAttrName) || nameLen != 0 || valueLen == 0 || pos >= len(wire) { return pos, false }
 		if len(wire)-pos < 3 { return pos, false }

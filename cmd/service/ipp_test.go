@@ -2469,7 +2469,7 @@ func TestIPPGetJobAttributes(t *testing.T) {
 	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(24, 1))
 	ippExpectStatus(t, resp, ipp.StatusClientErrorNotPossible)
 
-	// Reporting printed completes the job and records impressions.
+	// Reporting printed completes the durable job and removes its IPP view.
 	httpResp, repBody := env.report(testPCFrontToken, stored.ID, protocol.Report{
 		Result:       protocol.ResultPrinted,
 		PagesPrinted: stored.TotalPages,
@@ -2478,19 +2478,9 @@ func TestIPPGetJobAttributes(t *testing.T) {
 		t.Fatalf("report printed status = %d (body %s)", httpResp.StatusCode, repBody)
 	}
 	_, _, resp = ippDo(t, env, token, ippGetJobRequest(25, 1))
-	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
-	g = ippJobGroup(t, resp)
-	if v, ok := g.Enum("job-state"); !ok || v != 9 {
-		t.Errorf("printed job-state = (%d, %v), want 9", v, ok)
-	}
-	if v, ok := g.Int("job-impressions-completed"); !ok || v != 4 {
-		t.Errorf("printed job-impressions-completed = (%d, %v), want 4", v, ok)
-	}
-	if v, ok := g.Int("time-at-processing"); !ok || v != int(stored.OfferedAt.Unix()) {
-		t.Errorf("printed time-at-processing = (%d, %v), want %d", v, ok, stored.OfferedAt.Unix())
-	}
+	ippExpectStatus(t, resp, ipp.StatusClientErrorNotFound)
 	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(26, 1))
-	ippExpectStatus(t, resp, ipp.StatusClientErrorNotPossible)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 
 	// A failed job reports zero impressions and can be canceled idempotently.
 	clock.Tick(2 * time.Minute)
@@ -2824,8 +2814,12 @@ func TestIPPFinishedJobsLeaveOnlyTheIPPView(t *testing.T) {
 	for _, which := range []string{"", "all", "not-completed", "completed"} {
 		_, _, resp = ippDo(t, env, token, ippGetJobsRequest(50, which))
 		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
-		if got := ippJobIDsInResponse(t, resp); !ippSameIDs(got, []int32{liveID}) {
-			t.Errorf("Get-Jobs which=%q ids = %v, want live job [%d]", which, got, liveID)
+		want := []int32{liveID}
+		if which == "completed" {
+			want = nil
+		}
+		if got := ippJobIDsInResponse(t, resp); !ippSameIDs(got, want) {
+			t.Errorf("Get-Jobs which=%q ids = %v, want %v", which, got, want)
 		}
 	}
 	before := env.ippSnapshot()

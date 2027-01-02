@@ -92,8 +92,9 @@ passwords in 15 minutes for the whole service.
 
 Personal printer addresses are stored in `data_dir/print_addresses.json`, with
 only the SHA-256 token hash. Each record keeps its person, printer, kind
-(`monochrome` or `color`), optional name, created time, withdrawn flag and
-last-used time. Several active addresses per person, printer and kind are
+(`monochrome` or `color`), name, created time, withdrawn flag and last-used
+time. A new address needs a non-blank name; old records may have no name.
+Several active addresses per person, printer and kind are
 allowed; each address can be replaced or withdrawn on its own, at once.
 Replacing keeps the name and kind and withdraws the old address. Old state
 files without names or kinds load; those addresses are treated as monochrome

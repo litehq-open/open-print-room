@@ -29,6 +29,9 @@ Samples use Harbour House and the placeholder service address
 - A simple diagram of the three steps: copy the address, add the printer on
   the computer, then print. The diagram is our own drawing, not a screenshot.
 
+Real device screenshots can be added later from a real-device test if wanted;
+none are shown here.
+
 ## Windows 10 and 11
 
 1. Open PowerShell and run:

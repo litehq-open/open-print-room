@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -70,15 +71,16 @@ func addressPrinterName(name, kind string) string {
 }
 
 // normalizeAddressName trims and checks an admin-given address name. The name
-// is plain text, may be empty (shown as "Printer address"), is at most 60
-// characters and must not contain control characters.
+// is plain text, is at most 60 characters and must not contain control or
+// format characters. An empty name is returned as-is so the caller can decide
+// whether it is allowed.
 func normalizeAddressName(name string) (string, bool) {
 	name = strings.TrimSpace(name)
 	if !utf8.ValidString(name) || utf8.RuneCountInString(name) > maxAddressNameLength {
 		return "", false
 	}
 	for _, r := range name {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf) {
 			return "", false
 		}
 	}

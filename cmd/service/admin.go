@@ -461,7 +461,7 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 				b.WriteString("<p>Make new " + html.EscapeString(addressKindLabel(kind)) + " address for " +
 					html.EscapeString(person) + " on " + html.EscapeString(p.ID) +
 					" (" + html.EscapeString(p.Name) + ") " +
-					"<label>Name <input name=\"name\" maxlength=\"60\"></label> ")
+					"<label>Name <input name=\"name\" maxlength=\"60\" required></label> ")
 				b.WriteString("<button type=\"submit\">Make new address</button></p></form>\n")
 			}
 		}
@@ -1047,6 +1047,10 @@ func (s *Service) handleCreateAddress(w http.ResponseWriter, r *http.Request, pe
 	name, ok := normalizeAddressName(r.PostForm.Get("name"))
 	if !ok {
 		writePlain(w, http.StatusBadRequest, "The address name is too long or has characters that are not allowed.")
+		return
+	}
+	if name == "" {
+		writePlain(w, http.StatusBadRequest, "Enter a name for the address.")
 		return
 	}
 	token, err := randomHex(16)

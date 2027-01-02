@@ -48,16 +48,18 @@ func extractScript(t *testing.T, body []byte) string {
 	return text[start:end]
 }
 
+const defaultTestAddressName = "Office laptop"
+
 func (e *testEnv) createAddress(adminCookie, adminCSRF, person, printer string) (*http.Response, []byte) {
 	e.t.Helper()
-	return e.createAddressNamed(adminCookie, adminCSRF, person, printer, "", "")
+	return e.createAddressNamed(adminCookie, adminCSRF, person, printer, "", defaultTestAddressName)
 }
 
-// createAddressKind posts the admin form with an explicit kind. An empty kind
-// omits the field so the service applies its default.
+// createAddressKind posts the admin form with an explicit kind and a default
+// name. An empty kind omits the field so the service applies its default.
 func (e *testEnv) createAddressKind(adminCookie, adminCSRF, person, printer, kind string) (*http.Response, []byte) {
 	e.t.Helper()
-	return e.createAddressNamed(adminCookie, adminCSRF, person, printer, kind, "")
+	return e.createAddressNamed(adminCookie, adminCSRF, person, printer, kind, defaultTestAddressName)
 }
 
 func (e *testEnv) createAddressNamed(adminCookie, adminCSRF, person, printer, kind, name string) (*http.Response, []byte) {
@@ -231,7 +233,7 @@ func TestPersonalAddressCreateShowsOnceAndStoresHash(t *testing.T) {
 		"/addresses/" + stored.ID + "/withdraw",
 		"/addresses/" + stored.ID + "/replace",
 		"confirm(",
-		`name="name" maxlength="60"`,
+		`name="name" maxlength="60" required`,
 		`name="printer" value="harbour-front"><input type="hidden" name="kind" value="monochrome"`,
 		`name="printer" value="harbour-front"><input type="hidden" name="kind" value="color"`,
 		`name="printer" value="harbour-copy"><input type="hidden" name="kind" value="monochrome"`,
@@ -926,21 +928,36 @@ func TestPersonalAddressUnknownsAndValidation(t *testing.T) {
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Errorf("control character name create status = %d, want 400 (body %s)", resp.StatusCode, body)
 	}
+	resp, body = env.createAddressNamed(adminCookie, adminCSRF, "member-001", "harbour-front", "", "Lap\u202etop")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("bidi control name create status = %d, want 400 (body %s)", resp.StatusCode, body)
+	}
+	// A blank or whitespace-only name is refused with a plain error and
+	// nothing is created.
+	for _, name := range []string{"", "   ", "\t\n"} {
+		resp, body = env.createAddressNamed(adminCookie, adminCSRF, "member-001", "harbour-front", "", name)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("blank name %q create status = %d, want 400 (body %s)", name, resp.StatusCode, body)
+		}
+		if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+			t.Errorf("blank name %q create Content-Type = %q, want text/plain", name, ct)
+		}
+		if !strings.Contains(string(body), "Enter a name for the address.") {
+			t.Errorf("blank name %q create body = %q, want the plain name error", name, body)
+		}
+	}
 	if recs := env.addressRecords(); len(recs) != 0 {
 		t.Fatalf("refused creates stored addresses: %+v", recs)
 	}
 
-	// An empty name is accepted and shown as "Printer address".
-	resp, body = env.createAddressNamed(adminCookie, adminCSRF, "member-001", "harbour-front", "", "")
+	// Creating with a name works and stores the trimmed name.
+	resp, body = env.createAddressNamed(adminCookie, adminCSRF, "member-001", "harbour-front", "", "  Office laptop  ")
 	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create unnamed address status = %d, want 201 (body %s)", resp.StatusCode, body)
+		t.Fatalf("named address create status = %d, want 201 (body %s)", resp.StatusCode, body)
 	}
-	if !strings.Contains(string(body), "Printer address") {
-		t.Error("unnamed address page does not show Printer address")
-	}
-	rec := env.activeAddress("member-001", "harbour-front")
+	rec := env.activeAddressNamed("member-001", "harbour-front", "monochrome", "Office laptop")
 	if rec == nil {
-		t.Fatal("created address was not stored")
+		t.Fatal("named address was not stored with its trimmed name")
 	}
 
 	// Several addresses per person, printer and kind are allowed.
@@ -1239,6 +1256,158 @@ func TestPersonalAddressOldStateFileLoads(t *testing.T) {
 		if strings.Contains(logs, token) {
 			t.Error("logs contain an old personal printer address token")
 		}
+	}
+}
+
+func TestNormalizeAddressNameRejectsControlsAndFormat(t *testing.T) {
+	good := []string{
+		"Office laptop",
+		"  Front desk Mac  ",
+		"Laptop 1",
+		"Café",
+	}
+	for _, in := range good {
+		got, ok := normalizeAddressName(in)
+		if !ok {
+			t.Errorf("normalizeAddressName(%q) ok = false, want true", in)
+			continue
+		}
+		want := strings.TrimSpace(in)
+		if got != want {
+			t.Errorf("normalizeAddressName(%q) = %q, want %q", in, got, want)
+		}
+	}
+	bad := []string{
+		"Lap\ttop",
+		"Lap\x00top",
+		"Lap\x7ftop",
+		"Lap\u0085top",
+		"Lap\u202etop",
+		"Lap\u200btop",
+	}
+	for _, in := range bad {
+		if got, ok := normalizeAddressName(in); ok {
+			t.Errorf("normalizeAddressName(%q) = (%q, true), want refused", in, got)
+		}
+	}
+	if got, ok := normalizeAddressName(strings.Repeat("a", 61)); ok {
+		t.Errorf("normalizeAddressName(61 chars) = (%q, true), want refused", got)
+	}
+}
+
+func TestPersonalAddressLastUsedRollsBackOnFailedSave(t *testing.T) {
+	env := newTestEnv(t, nil)
+	base := time.Date(2027, 1, 15, 12, 0, 0, 0, time.UTC)
+	env.svc.now = func() time.Time { return base }
+	adminCookie, adminCSRF := env.adminLogin()
+	resp, body := env.createAddressNamed(adminCookie, adminCSRF, "member-001", "harbour-front", "", "Office laptop")
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create address status = %d, want 201 (body %s)", resp.StatusCode, body)
+	}
+	token := extractAddressToken(t, body)
+	rec := env.activeAddressNamed("member-001", "harbour-front", "monochrome", "Office laptop")
+	if rec == nil {
+		t.Fatal("created address was not stored")
+	}
+	path := filepath.Join(env.dir, "print_addresses.json")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read print_addresses.json error = %v", err)
+	}
+
+	calls := 0
+	env.svc.mu.Lock()
+	env.svc.saveAddressesHook = func() error {
+		calls++
+		return errors.New("disk full")
+	}
+	env.svc.mu.Unlock()
+
+	resp, body = env.do(http.MethodGet, "/print/"+token, "", nil, nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /print/<token> status = %d, want 200 (body %s)", resp.StatusCode, body)
+	}
+	env.svc.mu.Lock()
+	saveCalls := calls
+	lastUsed := env.svc.printAddresses[rec.ID].LastUsedAt
+	env.svc.mu.Unlock()
+	if saveCalls != 1 {
+		t.Errorf("save calls after first failed last-used save = %d, want 1", saveCalls)
+	}
+	if lastUsed != nil {
+		t.Errorf("failed last-used save left LastUsedAt = %v in memory, want nil", *lastUsed)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read print_addresses.json error = %v", err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Error("print_addresses.json changed after failed last-used save")
+	}
+
+	// The failed save does not trip the one-minute guard, so the next use
+	// tries again at once.
+	resp, body = env.do(http.MethodGet, "/print/"+token, "", nil, nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("second GET /print/<token> status = %d, want 200 (body %s)", resp.StatusCode, body)
+	}
+	env.svc.mu.Lock()
+	saveCalls = calls
+	lastUsed = env.svc.printAddresses[rec.ID].LastUsedAt
+	env.svc.mu.Unlock()
+	if saveCalls != 2 {
+		t.Errorf("save calls after second failed last-used save = %d, want 2", saveCalls)
+	}
+	if lastUsed != nil {
+		t.Errorf("second failed last-used save left LastUsedAt = %v in memory, want nil", *lastUsed)
+	}
+
+	// With the save working, the last-used time is stored.
+	env.svc.mu.Lock()
+	env.svc.saveAddressesHook = nil
+	env.svc.mu.Unlock()
+	resp, body = env.do(http.MethodGet, "/print/"+token, "", nil, nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("third GET /print/<token> status = %d, want 200 (body %s)", resp.StatusCode, body)
+	}
+	env.svc.mu.Lock()
+	lastUsed = env.svc.printAddresses[rec.ID].LastUsedAt
+	env.svc.mu.Unlock()
+	if lastUsed == nil || !lastUsed.Equal(base) {
+		t.Fatalf("LastUsedAt after successful save = %v, want %v", lastUsed, base)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read print_addresses.json error = %v", err)
+	}
+	if !strings.Contains(string(data), `"last_used_at"`) {
+		t.Error("print_addresses.json does not contain last_used_at after successful save")
+	}
+
+	// A later failed save restores the previous time rather than leaving the
+	// new one in memory.
+	later := base.Add(2 * time.Minute)
+	env.svc.now = func() time.Time { return later }
+	calls = 0
+	env.svc.mu.Lock()
+	env.svc.saveAddressesHook = func() error {
+		calls++
+		return errors.New("disk full")
+	}
+	env.svc.mu.Unlock()
+	resp, body = env.do(http.MethodGet, "/print/"+token, "", nil, nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("later GET /print/<token> status = %d, want 200 (body %s)", resp.StatusCode, body)
+	}
+	env.svc.mu.Lock()
+	saveCalls = calls
+	lastUsed = env.svc.printAddresses[rec.ID].LastUsedAt
+	env.svc.mu.Unlock()
+	if saveCalls != 1 {
+		t.Errorf("save calls after later failed last-used save = %d, want 1", saveCalls)
+	}
+	if lastUsed == nil || !lastUsed.Equal(base) {
+		t.Errorf("LastUsedAt after later failed save = %v, want previous %v", lastUsed, base)
 	}
 }
 

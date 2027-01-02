@@ -249,9 +249,11 @@ func (s *Service) ippLookupAddress(tokenHash string) (*PrintAddressRecord, proto
 	}
 	now := s.now()
 	if found.LastUsedAt == nil || now.Sub(*found.LastUsedAt) >= time.Minute {
+		old := found.LastUsedAt
 		used := now
 		found.LastUsedAt = &used
 		if err := s.savePrintAddressesLocked(); err != nil {
+			found.LastUsedAt = old
 			s.logger.Printf("printer address last-used time could not be saved")
 		}
 	}

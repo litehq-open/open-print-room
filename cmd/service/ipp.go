@@ -1464,7 +1464,7 @@ func parseIPPCollectionMembersDepth(b []byte, depth int) ([]ippColMember, []byte
 		b = b[1:]
 		nameLen := int(binary.BigEndian.Uint16(b[:2])); b = b[2:]
 		if nameLen > len(b) { return nil, nil, false }
-		name := string(b[:nameLen]); b = b[nameLen:]
+		b = b[nameLen:]
 		if len(b) < 2 { return nil, nil, false }
 		valLen := int(binary.BigEndian.Uint16(b[:2])); b = b[2:]
 		if valLen > len(b) { return nil, nil, false }

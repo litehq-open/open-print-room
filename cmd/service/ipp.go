@@ -75,8 +75,8 @@ type ippPendingJob struct {
 	ExpiresAt time.Time
 }
 
-// ippRateWindow is one fixed-window counter per address token hash.
-type ippRateWindow struct {
+// ippRateCounter is one fixed-window counter per address token hash.
+type ippRateCounter struct {
 	Start time.Time
 	Count int
 }
@@ -434,7 +434,7 @@ func (s *Service) trimIPPReplaysLocked(now time.Time) bool {
 func (s *Service) ippRateAllowedLocked(tokenHash string, now time.Time) bool {
 	w := s.ippRate[tokenHash]
 	if w == nil || now.Sub(w.Start) >= ippRateWindow || now.Before(w.Start) {
-		s.ippRate[tokenHash] = &ippRateWindow{Start: now, Count: 1}
+		s.ippRate[tokenHash] = &ippRateCounter{Start: now, Count: 1}
 		return true
 	}
 	if w.Count >= ippRateLimit {

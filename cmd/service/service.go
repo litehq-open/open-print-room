@@ -101,7 +101,7 @@ type Service struct {
 	ippIDToRec    map[int32]string
 	ippReplays    map[string]*ippReplayRecord
 	ippPending    map[int32]*ippPendingJob
-	ippRate       map[string]*ippRateWindow
+	ippRate       map[string]*ippRateCounter
 
 	mu               sync.Mutex
 	jobs             map[string]*JobRecord
@@ -298,7 +298,7 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 		ippIDToRec:          make(map[int32]string),
 		ippReplays:          make(map[string]*ippReplayRecord),
 		ippPending:          make(map[int32]*ippPendingJob),
-		ippRate:             make(map[string]*ippRateWindow),
+		ippRate:             make(map[string]*ippRateCounter),
 		jobs:                make(map[string]*JobRecord),
 		links:               make(map[string]*LinkRecord),
 		linksByHash:         make(map[string]*LinkRecord),

@@ -26,9 +26,14 @@ func adminJobsSection(t *testing.T, body []byte) string {
 func adminPageCountsSection(t *testing.T, body []byte) string {
 	t.Helper()
 	page := string(body)
-	start := strings.Index(page, "<h2>Page counts</h2>")
+	const heading = "<h2>Page counts</h2>"
+	start := strings.Index(page, heading)
 	if start < 0 {
 		t.Fatalf("admin page has no page counts section: %s", body)
+	}
+	rest := page[start+len(heading):]
+	if end := strings.Index(rest, "<h2>"); end >= 0 {
+		return page[start : start+len(heading)+end]
 	}
 	return page[start:]
 }

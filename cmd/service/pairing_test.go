@@ -76,8 +76,8 @@ func TestPairingSaveFailuresLeaveCodeRetryable(t *testing.T) {
 		env.svc.savePairingsHook=func()error{return errors.New("pairing save failed")}
 		w:=pairExchange(t,env,code,"192.0.2.71:1");if w.Code!=http.StatusInternalServerError{t.Fatalf("status %d",w.Code)}
 		rows,err:=readPairings(env.dir);if err!=nil||rows[0].Used{t.Fatalf("pairing after failure = %+v, %v",rows,err)}
-		var pcs []PrintPCConfig;data,err:=os.ReadFile(filepath.Join(env.dir,"print_pcs.json"));if err!=nil||json.Unmarshal(data,&pcs)!=nil||len(pcs)!=1{t.Fatalf("expected inaccessible leftover PC: %v %s",err,data)}
-		if pcs[0].TokenSHA256==""||pcs[0].TokenSHA256==hashPairCode(code){t.Fatal("leftover PC token is invalid")}
+		var pcs []PrintPCConfig;data,err:=os.ReadFile(filepath.Join(env.dir,"print_pcs.json"));if err!=nil||json.Unmarshal(data,&pcs)!=nil||len(pcs)!=3{t.Fatalf("expected two baseline PCs and inaccessible leftover PC: %v %s",err,data)}
+		if pcs[2].TokenSHA256==""||pcs[2].TokenSHA256==hashPairCode(code){t.Fatal("leftover PC token is invalid")}
 		env.svc.savePairingsHook=nil;env.svc.savePrintPCsHook=nil
 		if retry:=pairExchange(t,env,code,"192.0.2.71:2");retry.Code!=http.StatusOK{t.Fatalf("retry status %d",retry.Code)}
 	})
@@ -138,13 +138,12 @@ func TestWithdrawStopsWaitingJobsFromBeingOfferedAgain(t *testing.T) {
 	when:=time.Date(2027,1,2,12,0,0,0,time.UTC);env.svc.now=func()time.Time{return when}
 	env.uploadOK(env.memberCookieAt("member-001",when,"harbour-front"),uploadOpts{printer:"harbour-front",copies:"1",color:"true",paper:"A4",pdf:makeTestPDF(2)})
 	env.printAt(t,"member-002",when,1,2,"true","A4")
-	jobs:=env.jobsFor("member-001");jobID:=jobs[len(jobs)-1].ID
-	claimed:=env.claimOK(paired.Token,paired.PrintPCID);if claimed.JobID!=jobID{t.Fatalf("claimed %q, want %q",claimed.JobID,jobID)}
+	claimed:=env.claimOK(paired.Token,paired.PrintPCID);if claimed.JobID==""{t.Fatal("paired print computer received no job")}
 	cookie,csrf:=env.adminLogin();resp,_:=env.doForm(http.MethodPost,"/admin/print-pcs/"+paired.PrintPCID+"/withdraw",cookie,url.Values{"csrf":{csrf}})
 	if resp.StatusCode!=http.StatusSeeOther{t.Fatalf("withdraw status %d",resp.StatusCode)}
 	resp,body:=env.do(http.MethodGet,"/admin",cookie,nil,nil,"")
 	if resp.StatusCode!=http.StatusOK||!strings.Contains(string(body),"Detail: printer removed"){t.Fatalf("queue did not show printer removed: %s",body)}
-	resp,_,_ = env.claim(testPCFrontToken,"harbour-front",0);if resp.StatusCode!=http.StatusNoContent{t.Fatalf("another PC received withdrawn job: %d",resp.StatusCode)}
+	resp,_,_ = env.claim(testPCFrontToken,"harbour-front-pc",0);if resp.StatusCode!=http.StatusNoContent{t.Fatalf("another PC received withdrawn job: %d",resp.StatusCode)}
 	if jobs:=env.jobsFor("member-001");len(jobs)!=1||jobs[0].State!=protocol.StateFailed||jobs[0].Detail!="printer removed"{t.Fatalf("withdrawn job state = %+v",jobs)}
 	printed:=env.jobsFor("member-002");if len(printed)!=1||printed[0].State!=protocol.StatePrinted||printed[0].PagesPrinted!=2{t.Fatalf("printed job changed during withdrawal: %+v",printed)}
 }

@@ -202,9 +202,13 @@ func TestPageCountsPerPerson(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("page-counts status = %d, want 200 (body %s)", resp.StatusCode, data)
 	}
-	var counts []protocol.PageCount
-	if err := json.Unmarshal(data, &counts); err != nil {
+	var answer pageCountsAnswer
+	if err := json.Unmarshal(data, &answer); err != nil {
 		t.Fatalf("page-counts body is not JSON: %v", err)
+	}
+	counts := answer.People
+	if answer.TimeZone != "UTC" {
+		t.Errorf("page-counts time_zone = %q, want UTC", answer.TimeZone)
 	}
 	if len(counts) != 2 {
 		t.Fatalf("page-counts = %+v, want 2 people", counts)
@@ -216,13 +220,18 @@ func TestPageCountsPerPerson(t *testing.T) {
 		t.Errorf("member-002 counts = %+v, want 3 pages 1 job", counts[1])
 	}
 
-	// A period with no printed jobs is an empty array, not null.
+	// A period with no printed jobs is an empty people array, not null, and
+	// still carries the zone.
 	resp, data = env.do(http.MethodGet, "/connected/v1/page-counts?from=2027-01-16&to=2027-01-31", "", auth, nil, "")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("empty page-counts status = %d, want 200", resp.StatusCode)
 	}
-	if strings.TrimSpace(string(data)) != "[]" {
-		t.Errorf("empty page-counts body = %q, want []", data)
+	var emptyAnswer pageCountsAnswer
+	if err := json.Unmarshal(data, &emptyAnswer); err != nil {
+		t.Fatalf("empty page-counts body is not JSON: %v", err)
+	}
+	if emptyAnswer.TimeZone != "UTC" || emptyAnswer.People == nil || len(emptyAnswer.People) != 0 {
+		t.Errorf("empty page-counts = %+v, want time_zone UTC and an empty people array", emptyAnswer)
 	}
 
 	// A job belongs to the date it reached printed.
@@ -234,10 +243,11 @@ func TestPageCountsPerPerson(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("January page-counts status = %d, want 200", resp.StatusCode)
 	}
-	counts = nil
-	if err := json.Unmarshal(data, &counts); err != nil {
+	answer = pageCountsAnswer{}
+	if err := json.Unmarshal(data, &answer); err != nil {
 		t.Fatalf("January page-counts body is not JSON: %v", err)
 	}
+	counts = answer.People
 	if len(counts) != 2 || counts[0].Pages != 5 || counts[0].Jobs != 2 {
 		t.Errorf("January counts after February job = %+v, want unchanged 5 pages 2 jobs", counts)
 	}
@@ -245,10 +255,11 @@ func TestPageCountsPerPerson(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("February page-counts status = %d, want 200", resp.StatusCode)
 	}
-	counts = nil
-	if err := json.Unmarshal(data, &counts); err != nil {
+	answer = pageCountsAnswer{}
+	if err := json.Unmarshal(data, &answer); err != nil {
 		t.Fatalf("February page-counts body is not JSON: %v", err)
 	}
+	counts = answer.People
 	if len(counts) != 1 || counts[0].Person != "member-001" || counts[0].Pages != 2 || counts[0].Jobs != 1 {
 		t.Errorf("February counts = %+v, want member-001 2 pages 1 job", counts)
 	}

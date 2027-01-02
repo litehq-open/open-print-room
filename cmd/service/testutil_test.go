@@ -94,6 +94,7 @@ func testConfig(t *testing.T, dir string) Config {
 		SessionLifetime:            "8h",
 		Retention:                  "24h",
 		SweepInterval:              "1h",
+		BuildingTimeZone:           "UTC",
 		PrintPCs: []PrintPCConfig{
 			{ID: "harbour-front-pc", Printer: "harbour-front", TokenSHA256: protocol.HashToken(testPCFrontToken)},
 			{ID: "harbour-copy-pc", Printer: "harbour-copy", TokenSHA256: protocol.HashToken(testPCCopyToken)},

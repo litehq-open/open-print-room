@@ -36,31 +36,46 @@ func (e *testEnv) printAt(t *testing.T, person string, when time.Time, pages, co
 	}
 }
 
-func (e *testEnv) pageCounts(t *testing.T, query string) []pageCountEntry {
+type pageCountsAnswer struct {
+	TimeZone string           `json:"time_zone"`
+	People   []pageCountEntry `json:"people"`
+}
+
+func (e *testEnv) pageCountsAnswer(t *testing.T, query string) pageCountsAnswer {
 	t.Helper()
 	auth := map[string]string{"Authorization": "Bearer " + testConnectedToken}
 	resp, data := e.do(http.MethodGet, "/connected/v1/page-counts"+query, "", auth, nil, "")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("page-counts%s status = %d, want 200 (body %s)", query, resp.StatusCode, data)
 	}
-	var counts []pageCountEntry
-	if err := json.Unmarshal(data, &counts); err != nil {
+	var out pageCountsAnswer
+	if err := json.Unmarshal(data, &out); err != nil {
 		t.Fatalf("page-counts%s body is not JSON: %v (body %s)", query, err, data)
 	}
-	return counts
+	if out.People == nil {
+		t.Fatalf("page-counts%s people is null, want an array (body %s)", query, data)
+	}
+	return out
+}
+
+func (e *testEnv) pageCounts(t *testing.T, query string) []pageCountEntry {
+	t.Helper()
+	return e.pageCountsAnswer(t, query).People
 }
 
 func TestBuildingTimeZoneSetting(t *testing.T) {
 	dir := t.TempDir()
-	env := newTestEnvInDir(t, dir, nil)
+	env := newTestEnvInDir(t, dir, func(cfg *Config) {
+		cfg.BuildingTimeZone = ""
+	})
 
-	zoneName := func(e *testEnv) string {
+	zoneState := func(e *testEnv) (string, *time.Location) {
 		e.svc.mu.Lock()
 		defer e.svc.mu.Unlock()
-		return e.svc.timeZoneName
+		return e.svc.timeZoneName, e.svc.location
 	}
-	if got := zoneName(env); got != "UTC" {
-		t.Fatalf("default building time zone = %q, want UTC", got)
+	if name, loc := zoneState(env); name != "" || loc != nil {
+		t.Fatalf("building time zone with none set = %q, %v; want not set", name, loc)
 	}
 
 	adminCookie, csrf := env.adminLogin()
@@ -68,14 +83,14 @@ func TestBuildingTimeZoneSetting(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /admin status = %d, want 200 (body %s)", resp.StatusCode, body)
 	}
-	if !strings.Contains(string(body), `name="time_zone"`) {
-		t.Errorf("admin page has no time_zone field: %s", body)
+	if !strings.Contains(string(body), `name="time_zone" value=""`) {
+		t.Errorf("admin page without a zone does not have an empty time_zone field: %s", body)
 	}
 	if !strings.Contains(string(body), "/admin/settings/timezone") {
 		t.Errorf("admin page has no time zone form action: %s", body)
 	}
-	if !strings.Contains(string(body), "UTC") {
-		t.Errorf("admin page does not show the current time zone UTC")
+	if !strings.Contains(string(body), "Set the building time zone first") {
+		t.Errorf("admin page without a zone does not ask for the building time zone first")
 	}
 
 	// Invalid and unknown names are refused with a plain message and change
@@ -90,8 +105,8 @@ func TestBuildingTimeZoneSetting(t *testing.T) {
 		if strings.TrimSpace(string(body)) == "" {
 			t.Errorf("time zone %q refusal has no plain message", bad)
 		}
-		if got := zoneName(env); got != "UTC" {
-			t.Errorf("time zone after refusing %q = %q, want unchanged UTC", bad, got)
+		if name, loc := zoneState(env); name != "" || loc != nil {
+			t.Errorf("time zone after refusing %q = %q, %v; want still not set", bad, name, loc)
 		}
 	}
 
@@ -102,8 +117,8 @@ func TestBuildingTimeZoneSetting(t *testing.T) {
 	if resp.StatusCode != http.StatusForbidden {
 		t.Errorf("time zone with bad CSRF status = %d, want 403", resp.StatusCode)
 	}
-	if got := zoneName(env); got != "UTC" {
-		t.Errorf("time zone after bad CSRF = %q, want unchanged UTC", got)
+	if name, loc := zoneState(env); name != "" || loc != nil {
+		t.Errorf("time zone after bad CSRF = %q, %v; want still not set", name, loc)
 	}
 
 	// A valid IANA zone is accepted and saved.
@@ -114,8 +129,8 @@ func TestBuildingTimeZoneSetting(t *testing.T) {
 		t.Fatalf("set time zone status = %d Location = %q, want 303 /admin (body %s)",
 			resp.StatusCode, resp.Header.Get("Location"), body)
 	}
-	if got := zoneName(env); got != "Pacific/Auckland" {
-		t.Errorf("time zone = %q, want Pacific/Auckland", got)
+	if name, loc := zoneState(env); name != "Pacific/Auckland" || loc == nil {
+		t.Errorf("time zone = %q, %v; want Pacific/Auckland", name, loc)
 	}
 	resp, body = env.do(http.MethodGet, "/admin", adminCookie, nil, nil, "")
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "Pacific/Auckland") {
@@ -126,9 +141,11 @@ func TestBuildingTimeZoneSetting(t *testing.T) {
 	env.svc.Close()
 	_ = env.srv.Close()
 	_ = env.ln.Close()
-	env2 := newTestEnvInDir(t, dir, nil)
-	if got := zoneName(env2); got != "Pacific/Auckland" {
-		t.Errorf("time zone after restart = %q, want Pacific/Auckland", got)
+	env2 := newTestEnvInDir(t, dir, func(cfg *Config) {
+		cfg.BuildingTimeZone = ""
+	})
+	if name, loc := zoneState(env2); name != "Pacific/Auckland" || loc == nil {
+		t.Errorf("time zone after restart = %q, %v; want Pacific/Auckland", name, loc)
 	}
 
 	// An unknown zone in the config file is refused at start.
@@ -322,7 +339,8 @@ func TestPageCountsBuildingTimeZoneExample(t *testing.T) {
 		t.Errorf("December 2026 in Pacific/Auckland = %+v, want no entries", dec)
 	}
 
-	// The same job belongs to December 2026 in UTC.
+	// Changing the building time zone afterwards does not move a job that was
+	// already printed: it stays on the local date it had when printed.
 	adminCookie, csrf := env.adminLogin()
 	resp, body := env.doForm(http.MethodPost, "/admin/settings/timezone", adminCookie, url.Values{
 		"csrf": {csrf}, "time_zone": {"UTC"},
@@ -331,12 +349,15 @@ func TestPageCountsBuildingTimeZoneExample(t *testing.T) {
 		t.Fatalf("set time zone to UTC status = %d, want 303 (body %s)", resp.StatusCode, body)
 	}
 	jan = env.pageCounts(t, "?from=2027-01-01&to=2027-01-31")
-	if len(jan) != 0 {
-		t.Errorf("January 2027 in UTC = %+v, want no entries", jan)
+	if len(jan) != 1 || jan[0].Person != "member-001" || jan[0].Pages != 2 || jan[0].Jobs != 1 {
+		t.Errorf("January 2027 after changing the zone to UTC = %+v, want the printed job still in January", jan)
 	}
 	dec = env.pageCounts(t, "?from=2026-12-01&to=2026-12-31")
-	if len(dec) != 1 || dec[0].Person != "member-001" || dec[0].Pages != 2 || dec[0].Jobs != 1 {
-		t.Errorf("December 2026 in UTC = %+v, want member-001 2 pages 1 job", dec)
+	if len(dec) != 0 {
+		t.Errorf("December 2026 after changing the zone to UTC = %+v, want no entries", dec)
+	}
+	if answer := env.pageCountsAnswer(t, "?from=2027-01-01&to=2027-01-31"); answer.TimeZone != "UTC" {
+		t.Errorf("time_zone after changing the zone = %q, want UTC", answer.TimeZone)
 	}
 }
 
@@ -470,14 +491,12 @@ func TestPageCountsSplitByColorAndPaper(t *testing.T) {
 		}
 	}
 
-	// An empty period is an empty array.
-	empty := env.pageCounts(t, "?from=2027-02-01&to=2027-02-28")
-	if len(empty) != 0 {
-		t.Errorf("empty period = %+v, want no entries", empty)
+	// An empty period is an empty people array and still carries the zone.
+	emptyAnswer := env.pageCountsAnswer(t, "?from=2027-02-01&to=2027-02-28")
+	if len(emptyAnswer.People) != 0 {
+		t.Errorf("empty period = %+v, want no entries", emptyAnswer.People)
 	}
-	auth = map[string]string{"Authorization": "Bearer " + testConnectedToken}
-	resp, data := env.do(http.MethodGet, "/connected/v1/page-counts?from=2027-02-01&to=2027-02-28", "", auth, nil, "")
-	if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(data)) != "[]" {
-		t.Errorf("empty period body = %q status %d, want []", data, resp.StatusCode)
+	if emptyAnswer.TimeZone != "UTC" {
+		t.Errorf("empty period time_zone = %q, want UTC", emptyAnswer.TimeZone)
 	}
 }

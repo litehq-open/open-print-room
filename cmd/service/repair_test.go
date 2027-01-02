@@ -403,10 +403,11 @@ func TestReportSaveFailureKeepsFileAndRetries(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("page-counts status = %d, want 200 (body %s)", resp.StatusCode, data)
 	}
-	var counts []protocol.PageCount
-	if err := json.Unmarshal(data, &counts); err != nil {
+	var answer pageCountsAnswer
+	if err := json.Unmarshal(data, &answer); err != nil {
 		t.Fatalf("page-counts body is not JSON: %v", err)
 	}
+	counts := answer.People
 	if len(counts) != 1 || counts[0].Pages != 4 || counts[0].Jobs != 1 {
 		t.Errorf("page-counts after restart = %+v, want 4 pages 1 job", counts)
 	}
@@ -644,10 +645,11 @@ func TestStuckPrintingBecomesUnknownAndLateReportsCount(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("page-counts status = %d, want 200 (body %s)", resp.StatusCode, data)
 	}
-	var counts []protocol.PageCount
-	if err := json.Unmarshal(data, &counts); err != nil {
+	var answer pageCountsAnswer
+	if err := json.Unmarshal(data, &answer); err != nil {
 		t.Fatalf("page-counts body is not JSON: %v", err)
 	}
+	counts := answer.People
 	if len(counts) != 1 || counts[0].Pages != 2 || counts[0].Jobs != 1 {
 		t.Errorf("page-counts after report from unknown = %+v, want 2 pages 1 job", counts)
 	}
@@ -689,10 +691,11 @@ func TestPrintAgainBothJobsCountWhenBothPrinted(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("page-counts status = %d, want 200 (body %s)", resp.StatusCode, data)
 	}
-	var counts []protocol.PageCount
-	if err := json.Unmarshal(data, &counts); err != nil {
+	var answer pageCountsAnswer
+	if err := json.Unmarshal(data, &answer); err != nil {
 		t.Fatalf("page-counts body is not JSON: %v", err)
 	}
+	counts := answer.People
 	if len(counts) != 1 || counts[0].Pages != 4 || counts[0].Jobs != 2 {
 		t.Errorf("page-counts after both printed = %+v, want 4 pages 2 jobs", counts)
 	}

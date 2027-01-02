@@ -3312,7 +3312,7 @@ func TestIPPMacSequence(t *testing.T) {
 		if reasons := ippStringsAttr(t, g, "job-state-reasons"); len(reasons) != 1 || reasons[0] != "none" {
 			t.Errorf("job %d queued reasons = %v, want none", id, reasons)
 		}
-		if j := env.ippJobByID(id); j == nil || j.Options != want {
+		if j := env.ippJobByID(id); j.Options != want {
 			t.Errorf("job %d options = %+v, want %+v", id, j, want)
 		}
 	}
@@ -3366,7 +3366,7 @@ func TestIPPMacSequence(t *testing.T) {
 	}
 	for i, wantSize := range []int{11283, 11305} {
 		j := env.ippJobByID(int32(i + 1))
-		if j == nil || j.Size != int64(wantSize) {
+		if j.Size != int64(wantSize) {
 			t.Errorf("job %d stored size = %+v, want %d", i+1, j, wantSize)
 		}
 	}

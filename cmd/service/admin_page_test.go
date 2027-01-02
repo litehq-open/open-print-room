@@ -256,7 +256,7 @@ func TestAdminPageCountsMatchConnected(t *testing.T) {
 		if !strings.Contains(section, wantPerson) {
 			t.Errorf("admin page counts missing person heading %q: %s", wantPerson, section)
 		}
-		wantTotals := "<p>Pages: " + strconv.Itoa(entry.Pages) + ", jobs: " + strconv.Itoa(entry.Jobs) + "</p>"
+		wantTotals := "<p>Pages: " + strconv.Itoa(entry.Pages) + ", jobs: " + strconv.Itoa(entry.Jobs) + ", two-sided sheets: " + strconv.Itoa(entry.TwoSidedSheets) + ", one-sided sheets: " + strconv.Itoa(entry.OneSidedSheets) + "</p>"
 		if !strings.Contains(section, wantTotals) {
 			t.Errorf("admin page counts missing %q: %s", wantTotals, section)
 		}
@@ -264,8 +264,8 @@ func TestAdminPageCountsMatchConnected(t *testing.T) {
 		for _, sp := range entry.Split {
 			splitPages += sp.Pages
 			splitJobs += sp.Jobs
-			wantSplit := "<li>color " + strconv.FormatBool(sp.Color) + ", paper " + sp.Paper +
-				": " + strconv.Itoa(sp.Pages) + " pages, " + strconv.Itoa(sp.Jobs) + " jobs</li>"
+			wantSplit := "<li>company " + sp.Company + ", printer " + sp.Printer + ", color " + strconv.FormatBool(sp.Color) + ", paper " + sp.Paper + ", sides " + sp.Sides +
+				": " + strconv.Itoa(sp.Pages) + " pages, " + strconv.Itoa(sp.Jobs) + " jobs, " + strconv.Itoa(sp.TwoSidedSheets) + " two-sided sheets, " + strconv.Itoa(sp.OneSidedSheets) + " one-sided sheets</li>"
 			if !strings.Contains(section, wantSplit) {
 				t.Errorf("admin page counts missing split %q: %s", wantSplit, section)
 			}
@@ -276,7 +276,7 @@ func TestAdminPageCountsMatchConnected(t *testing.T) {
 		}
 	}
 	// The section 5.3 example numbers: 16 pages, 5 jobs for member-001.
-	if !strings.Contains(section, "<p>Pages: 16, jobs: 5</p>") {
+	if !strings.Contains(section, "<p>Pages: 16, jobs: 5, two-sided sheets: 0, one-sided sheets: 16</p>") {
 		t.Errorf("admin page counts does not show member-001 with 16 pages and 5 jobs: %s", section)
 	}
 	// People with no printed jobs in the period are omitted.

@@ -20,7 +20,7 @@
     }
   ],
   "people": [
-    "member-001",
+    {"person": "member-001", "company": "Harbour House"},
     "member-002"
   ],
   "printers": [

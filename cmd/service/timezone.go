@@ -20,6 +20,7 @@ const defaultBuildingTimeZone = "UTC"
 // a setting on the settings page. The settings file overrides the config file.
 type serviceSettings struct {
 	BuildingTimeZone string `json:"building_time_zone"`
+	Companies map[string]string `json:"companies,omitempty"`
 }
 
 func settingsPath(dataDir string) string {
@@ -42,7 +43,7 @@ func loadSettings(dataDir string) (serviceSettings, error) {
 }
 
 func (s *Service) saveSettingsLocked() error {
-	data, err := json.MarshalIndent(serviceSettings{BuildingTimeZone: s.timeZoneName}, "", "  ")
+	data, err := json.MarshalIndent(serviceSettings{BuildingTimeZone: s.timeZoneName, Companies: s.companies}, "", "  ")
 	if err != nil {
 		return err
 	}

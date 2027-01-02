@@ -385,6 +385,7 @@ func (s *Service) createJob(person, sessionID, uploadNumber, printerID string, o
 	j := &JobRecord{
 		ID:         jobID,
 		Person:     person,
+		Company:    s.companies[person],
 		Printer:    printerID,
 		Options:    opts,
 		Pages:      pages,

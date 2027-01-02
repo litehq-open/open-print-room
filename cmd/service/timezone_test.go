@@ -414,10 +414,10 @@ func TestPageCountsSplitByColorAndPaper(t *testing.T) {
 			t.Errorf("%s: member-001 = %+v, want 16 pages 5 jobs", label, one)
 		}
 		wantSplit := []pageSplitEntry{
-			{Color: true, Paper: "A4", Pages: 8, Jobs: 2},
-			{Color: true, Paper: "A3", Pages: 1, Jobs: 1},
-			{Color: false, Paper: "A4", Pages: 3, Jobs: 1},
-			{Color: false, Paper: "A3", Pages: 4, Jobs: 1},
+			{Printer: "harbour-front", Paper: "A4", Color: true, Sides: "one-sided", Pages: 8, Jobs: 2, OneSidedSheets: 8},
+			{Printer: "harbour-front", Paper: "A3", Color: true, Sides: "one-sided", Pages: 1, Jobs: 1, OneSidedSheets: 1},
+			{Printer: "harbour-front", Paper: "A4", Color: false, Sides: "one-sided", Pages: 3, Jobs: 1, OneSidedSheets: 3},
+			{Printer: "harbour-front", Paper: "A3", Color: false, Sides: "one-sided", Pages: 4, Jobs: 1, OneSidedSheets: 4},
 		}
 		if len(one.Split) != len(wantSplit) {
 			t.Fatalf("%s: member-001 split = %+v, want %+v", label, one.Split, wantSplit)
@@ -440,7 +440,7 @@ func TestPageCountsSplitByColorAndPaper(t *testing.T) {
 		if two.Person != "member-002" || two.Pages != 1 || two.Jobs != 1 {
 			t.Errorf("%s: member-002 = %+v, want 1 page 1 job", label, two)
 		}
-		if len(two.Split) != 1 || two.Split[0] != (pageSplitEntry{Color: false, Paper: "A4", Pages: 1, Jobs: 1}) {
+		if len(two.Split) != 1 || two.Split[0] != (pageSplitEntry{Printer: "harbour-front", Paper: "A4", Color: false, Sides: "one-sided", Pages: 1, Jobs: 1, OneSidedSheets: 1}) {
 			t.Errorf("%s: member-002 split = %+v, want false/A4 1 page 1 job", label, two.Split)
 		}
 	}

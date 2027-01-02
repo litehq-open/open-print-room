@@ -83,6 +83,7 @@ type Service struct {
 	printers      []protocol.Printer
 	peopleSet     map[string]bool
 	peopleOrder   []string
+	companies     map[string]string
 	printPCs      []PrintPCConfig
 	connectedHash string
 	adminHash     string
@@ -206,7 +207,7 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 			return nil, errors.New("person numbers must not be empty or contain spaces or slashes")
 		}
 		if peopleSet[person] {
-			continue
+			return nil, errors.New("person numbers must be unique")
 		}
 		peopleSet[person] = true
 		peopleOrder = append(peopleOrder, person)
@@ -259,6 +260,12 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	companies := make(map[string]string)
+	for person, company := range cfg.Companies { companies[person] = company }
+	for person, company := range storedSettings.Companies { companies[person] = company }
+	for person, company := range companies {
+		if !peopleSet[person] || !validCompany(company) { return nil, errors.New("company settings are not valid") }
+	}
 	zoneName := cfg.BuildingTimeZone
 	if storedSettings.BuildingTimeZone != "" {
 		zoneName = storedSettings.BuildingTimeZone
@@ -289,6 +296,7 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 		printers:            printers,
 		peopleSet:           peopleSet,
 		peopleOrder:         peopleOrder,
+		companies:           companies,
 		printPCs:            printPCs,
 		connectedHash:       connectedHash,
 		adminHash:           cfg.AdminPasswordHash,

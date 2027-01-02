@@ -1200,9 +1200,9 @@ func TestPersonalAddressOldStateFileLoads(t *testing.T) {
 		t.Errorf("old front address printer-name = (%q, %v), want Front office", v, ok)
 	}
 
-	resp, body := env.do(http.MethodGet, "/admin", adminCookie, nil, nil, "")
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /admin status = %d, want 200 (body %s)", resp.StatusCode, body)
+	httpResp, body := env.do(http.MethodGet, "/admin", adminCookie, nil, nil, "")
+	if httpResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /admin status = %d, want 200 (body %s)", httpResp.StatusCode, body)
 	}
 	page := string(body)
 	for _, want := range []string{"Printer address", "B&amp;W", "addr-old-copy", "addr-old-front", "active"} {
@@ -1211,9 +1211,9 @@ func TestPersonalAddressOldStateFileLoads(t *testing.T) {
 		}
 	}
 
-	resp, body = env.do(http.MethodGet, "/print/"+copyToken, "", nil, nil, "")
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /print/<old token> status = %d, want 200 (body %s)", resp.StatusCode, body)
+	httpResp, body = env.do(http.MethodGet, "/print/"+copyToken, "", nil, nil, "")
+	if httpResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /print/<old token> status = %d, want 200 (body %s)", httpResp.StatusCode, body)
 	}
 	for _, want := range []string{"Printer address", "Copy room", "Copy address"} {
 		if !strings.Contains(string(body), want) {
@@ -1222,9 +1222,9 @@ func TestPersonalAddressOldStateFileLoads(t *testing.T) {
 	}
 
 	// The admin can add a named address next to the old unnamed ones.
-	resp, body = env.createAddressNamed(adminCookie, adminCSRF, "member-001", "harbour-copy", "", "Office laptop")
-	if resp.StatusCode != http.StatusCreated {
-		t.Errorf("new named address next to old addresses status = %d, want 201 (body %s)", resp.StatusCode, body)
+	httpResp, body = env.createAddressNamed(adminCookie, adminCSRF, "member-001", "harbour-copy", "", "Office laptop")
+	if httpResp.StatusCode != http.StatusCreated {
+		t.Errorf("new named address next to old addresses status = %d, want 201 (body %s)", httpResp.StatusCode, body)
 	}
 	if got := len(env.addressRecords()); got != 3 {
 		t.Errorf("address count after adding a named address = %d, want 3", got)

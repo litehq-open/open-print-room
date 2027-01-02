@@ -62,7 +62,7 @@ func parsePageHeader(b []byte) (pageHeader, error) {
 	if len(b) < pageHeaderSize {
 		return h, errTruncated
 	}
-	if string(b[:10]) != "PwgRaster" || b[10] != 0 {
+	if string(b[:9]) != "PwgRaster" || b[9] != 0 {
 		return h, errPageHeader
 	}
 	u32 := func(off int) uint32 {

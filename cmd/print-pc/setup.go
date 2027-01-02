@@ -496,14 +496,14 @@ func (f *setupFlow) runInstallLocked(ctx context.Context, w http.ResponseWriter)
 			return
 		}
 		if err := f.system.VerifyInstalledManifest(ctx); err != nil {
-			f.installFailedLocked("Open Print Room could not be installed: " + err.Error())
+			f.installFailedLocked("Open Print Room could not be installed: the administrator rights manifest check failed: " + err.Error())
 			f.renderLocked(w)
 			return
 		}
 		f.installed = true
 	}
 	if err := f.system.RegisterApp(ctx, programVersion); err != nil {
-		f.installFailedLocked("Open Print Room could not be installed: " + err.Error())
+		f.installFailedLocked("Open Print Room could not be installed: the Installed apps entry could not be registered: " + err.Error())
 		f.renderLocked(w)
 		return
 	}

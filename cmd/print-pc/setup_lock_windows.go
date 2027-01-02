@@ -13,6 +13,7 @@ var (
 	setupKernel32DLL = syscall.NewLazyDLL("kernel32.dll")
 	procCreateMutexW = setupKernel32DLL.NewProc("CreateMutexW")
 	procReleaseMutex = setupKernel32DLL.NewProc("ReleaseMutex")
+	procSetLastError = setupKernel32DLL.NewProc("SetLastError")
 )
 
 const errorSetupAlreadyExists syscall.Errno = 183
@@ -24,7 +25,7 @@ func acquireSetupLock(name string) (func(), error) {
 	if err != nil {
 		return nil, errors.New("cannot create the setup lock")
 	}
-	syscall.SetLastError(0)
+	procSetLastError.Call(0)
 	handle, _, callErr := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(mutexName)))
 	if handle == 0 {
 		return nil, errors.New("cannot create the setup lock")

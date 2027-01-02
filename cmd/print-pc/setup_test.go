@@ -1841,18 +1841,21 @@ func TestSetupRunPageHandsOverSecretFileAndOpensBrowser(t *testing.T) {
 			browserErr = err
 			return err
 		}
-		httpClient := &http.Client{Jar: jar, Timeout: 5 * time.Second}
+		httpClient := &http.Client{
+			Jar:     jar,
+			Timeout: 5 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 		resp, err := httpClient.Get(openingURL)
 		if err != nil {
 			browserErr = err
 			return err
 		}
-		body, _ := io.ReadAll(resp.Body)
+		setCookies := resp.Cookies()
 		resp.Body.Close()
-		arrivalStatus = resp.StatusCode
-		arrivalBody = string(body)
-		bodies = append(bodies, arrivalBody)
-		for _, c := range jar.Cookies(parsed) {
+		for _, c := range setCookies {
 			if c.Name != setupCookieName {
 				continue
 			}
@@ -1873,6 +1876,16 @@ func TestSetupRunPageHandsOverSecretFileAndOpensBrowser(t *testing.T) {
 			fileGoneAfterArrival = true
 		}
 		base := parsed.Scheme + "://" + parsed.Host
+		follow, err := httpClient.Get(base + "/")
+		if err != nil {
+			browserErr = err
+			return err
+		}
+		body, _ := io.ReadAll(follow.Body)
+		follow.Body.Close()
+		arrivalStatus = follow.StatusCode
+		arrivalBody = string(body)
+		bodies = append(bodies, arrivalBody)
 		post := func(target string, values url.Values) {
 			var reader io.Reader
 			if values != nil {

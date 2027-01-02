@@ -21,7 +21,32 @@ func main() {
 	queue := flag.String("queue", "", "printer queue")
 	name := flag.String("name", "", "printer display name")
 	color := flag.Bool("color", false, "printer supports color")
+	install := flag.Bool("install", false, "install and start the Windows service")
+	uninstall := flag.Bool("uninstall", false, "stop and remove the Windows service")
 	flag.Parse()
+	modes := 0
+	for _, enabled := range []bool{*install, *uninstall, *pairMode} {
+		if enabled {
+			modes++
+		}
+	}
+	if modes > 1 {
+		fmt.Fprintln(os.Stderr, "print-pc: choose only one of -install, -uninstall or -pair")
+		os.Exit(1)
+	}
+	if *install || *uninstall {
+		var err error
+		if *install {
+			err = installPlatform(*configPath)
+		} else {
+			err = uninstallPlatform()
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "print-pc:", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -42,15 +67,15 @@ func main() {
 	}
 }
 
-// defaultConfigPath returns %ProgramData%\OpenPrintRoom\print-pc.json on
+// defaultConfigPath returns %ProgramData%\Open Print Room\print-pc.json on
 // Windows. The environment variable is honoured on every system so that the
 // path logic can be tested anywhere.
 func defaultConfigPath() string {
 	if dir := os.Getenv("ProgramData"); dir != "" {
-		return filepath.Join(dir, "OpenPrintRoom", "print-pc.json")
+		return filepath.Join(dir, "Open Print Room", "print-pc.json")
 	}
 	if runtime.GOOS == "windows" {
-		return `C:\ProgramData\OpenPrintRoom\print-pc.json`
+		return `C:\ProgramData\Open Print Room\print-pc.json`
 	}
 	return filepath.Join(os.TempDir(), "OpenPrintRoom", "print-pc.json")
 }

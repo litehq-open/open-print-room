@@ -393,10 +393,14 @@ The admin runs the settings page. The admin session cookie is `opr_admin`, separ
 
 ### 6.3 GET /admin
 
-- Auth: `opr_admin` session cookie. Without a valid session: `401`, a plain message, no settings data.
-- Returns the HTML settings page: people, printers, print PCs, connected system, personal links, and the building time zone.
+- Auth: `opr_admin` session cookie. Without a valid session: `401`, a plain message, no settings data. A member session (`opr_member`) never gets the admin page.
+- Returns the HTML settings page: people, printers, print PCs, connected system, personal links, the building time zone, the job queue and page counts per person.
 - The building time zone is an admin setting: an IANA time zone name, for example `Pacific/Auckland`. The default is `UTC`. Page counts use it to decide which local date a job belongs to and which local dates `from` and `to` cover (section 5.3).
 - The settings page has a form `POST /admin/settings/timezone` with hidden field `csrf` and field `time_zone`. Success: `303 See Other` to `/admin`. An invalid or unknown time zone name is refused in the settings with `400` and a plain message, and the setting is not changed. An unknown zone is refused, never guessed.
+- The job queue lists all jobs, newest first, with ties broken by job id so the order is always the same. Each job shows its job id, person, printer, options (`color`, `paper`, copies), `pages`, total pages = pages x copies, state (an `offered` job is shown as `printing`), created time and, when printed, printed time. Times are shown in the building time zone. The queue never shows a file name or file content.
+- The page counts section has a form `GET /admin` with query fields `from` and `to`, ISO dates `YYYY-MM-DD`, local calendar dates in the building time zone, both inclusive. With neither field the period is the current month in the building time zone. The numbers follow the same rules as `GET /connected/v1/page-counts` (section 5.3): per person `pages` = pages x copies of printed jobs in the period, `jobs` = number of printed jobs in the period, and the split by `color`/`paper` with the same sums and fixed order. People with no printed jobs in the period are omitted.
+- A missing `from` or `to` (one given and the other absent), an invalid date, or `from` after `to` gives `400` with a plain message and no data.
+- The page renders without JavaScript and everything shown is HTML-escaped.
 
 ### 6.4 POST /admin/logout
 

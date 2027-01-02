@@ -117,17 +117,25 @@ func localDayStart(dateStr string, loc *time.Location) (time.Time, error) {
 	return t, nil
 }
 
-func (s *Service) handlePageCounts(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	fromStr := q.Get("from")
-	toStr := q.Get("to")
-	if fromStr == "" || toStr == "" {
-		writeError(w, http.StatusBadRequest, protocol.CodeBadRequest, "Both from and to dates are required.")
-		return
-	}
+func (s *Service) buildingLocation() *time.Location {
 	s.mu.Lock()
 	loc := s.location
 	s.mu.Unlock()
+	if loc == nil {
+		return time.UTC
+	}
+	return loc
+}
+
+// pageCountsForPeriod returns the per-person page counts for the inclusive
+// local date range fromStr..toStr in the building time zone loc. It returns a
+// plain message when the dates are missing or invalid. Both the connected
+// endpoint (guide 5.3) and the admin page (guide 6.3) call this one helper so
+// their numbers can never disagree.
+func (s *Service) pageCountsForPeriod(fromStr, toStr string, loc *time.Location) ([]pageCountEntry, string) {
+	if fromStr == "" || toStr == "" {
+		return nil, "Both from and to dates are required."
+	}
 	if loc == nil {
 		loc = time.UTC
 	}
@@ -136,31 +144,26 @@ func (s *Service) handlePageCounts(w http.ResponseWriter, r *http.Request) {
 	// date, exclusive.
 	from, err := localDayStart(fromStr, loc)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, protocol.CodeBadRequest, "The from date is not a valid date.")
-		return
+		return nil, "The from date is not a valid date."
 	}
 	to, err := localDayStart(toStr, loc)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, protocol.CodeBadRequest, "The to date is not a valid date.")
-		return
+		return nil, "The to date is not a valid date."
 	}
 	if from.After(to) {
-		writeError(w, http.StatusBadRequest, protocol.CodeBadRequest, "The from date must not be after the to date.")
-		return
+		return nil, "The from date must not be after the to date."
 	}
 	// toExclusive is the first instant of the local date after to. The next
 	// date is computed from the date string itself, not from to, because a
 	// nonexistent next local midnight can normalize back to the same date.
 	toDate, err := time.Parse("2006-01-02", toStr)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, protocol.CodeBadRequest, "The to date is not a valid date.")
-		return
+		return nil, "The to date is not a valid date."
 	}
 	nextDate := toDate.AddDate(0, 0, 1).Format("2006-01-02")
 	toExclusive, err := localDayStart(nextDate, loc)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, protocol.CodeBadRequest, "The to date is not a valid date.")
-		return
+		return nil, "The to date is not a valid date."
 	}
 
 	counts := make(map[string]*pageCountEntry)
@@ -217,5 +220,15 @@ func (s *Service) handlePageCounts(w http.ResponseWriter, r *http.Request) {
 		out = append(out, *c)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Person < out[j].Person })
+	return out, ""
+}
+
+func (s *Service) handlePageCounts(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	out, message := s.pageCountsForPeriod(q.Get("from"), q.Get("to"), s.buildingLocation())
+	if message != "" {
+		writeError(w, http.StatusBadRequest, protocol.CodeBadRequest, message)
+		return
+	}
 	writeJSON(w, http.StatusOK, out)
 }

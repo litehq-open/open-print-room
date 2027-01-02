@@ -91,8 +91,7 @@ open the print page in the browser instead.
 3. Tap No Printer Selected and choose an AirPrint-enabled printer, choose
    copies or other options, and tap Print.
 
-These steps are from Apple's support page "Use AirPrint to print from your
-iPhone or iPad": <https://support.apple.com/en-us/109349>.
+These steps follow Apple's support page "Use AirPrint to print from your iPhone or iPad": <https://support.apple.com/en-us/109349>.
 
 ## Withdraw and replace
 

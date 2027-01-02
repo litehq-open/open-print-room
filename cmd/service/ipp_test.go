@@ -3975,7 +3975,7 @@ func TestMemberUploadShortEdgeSides(t *testing.T) {
 }
 
 func TestIPPShortEdgeClaimCarriesDuplexBinding(t *testing.T) {
-	env := newIPPClockEnv(t, nil)
+	env, _ := newIPPClockEnv(t, nil)
 	token := env.ippNewAddress("member-001", "harbour-front")
 	_, _, resp := ippDoDoc(t, env, token, ippPrintJobRequest(1, "application/pdf",
 		ippReqKeyword("sides", "two-sided-short-edge"),

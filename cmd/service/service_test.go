@@ -308,9 +308,6 @@ func TestStateMachineAndPrintAgain(t *testing.T) {
 	if newJob.Company != "Harbour House B" {
 		t.Errorf("print again company = %q, want current company Harbour House B", newJob.Company)
 	}
-	if unknownJob.Company != "Harbour House A" {
-		t.Errorf("original job company = %q, want snapshot Harbour House A", unknownJob.Company)
-	}
 	if newJob.Pages != unknownJob.Pages || newJob.Options.Paper != unknownJob.Paper ||
 		newJob.Options.Copies != unknownJob.Copies || newJob.Options.Color != unknownJob.Color ||
 		newJob.Options.Duplex != unknownJob.Duplex ||
@@ -322,6 +319,9 @@ func TestStateMachineAndPrintAgain(t *testing.T) {
 	for _, j := range oldJob {
 		if j.ID == unknownJob.JobID {
 			foundOld = true
+			if j.Company != "Harbour House A" {
+				t.Errorf("original job company = %q, want snapshot Harbour House A", j.Company)
+			}
 			if j.State != protocol.StateUnknown {
 				t.Errorf("old job state = %q after print again, want unknown", j.State)
 			}

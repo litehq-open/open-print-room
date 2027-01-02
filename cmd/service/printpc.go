@@ -17,12 +17,19 @@ func (s *Service) authenticatePrintPC(r *http.Request) (PrintPCConfig, bool) {
 		return zero, false
 	}
 	hash := protocol.HashToken(token)
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, pc := range s.printPCs {
 		if protocol.TokensEqual(hash, pc.TokenSHA256) {
 			return pc, true
 		}
 	}
 	return zero, false
+}
+
+func (s *Service) printPCActiveLocked(id string) bool {
+	for _, pc := range s.printPCs { if pc.ID==id { return true } }
+	return false
 }
 
 func (s *Service) handlePrintPC(w http.ResponseWriter, r *http.Request) {
@@ -96,6 +103,7 @@ func (s *Service) handleClaim(w http.ResponseWriter, r *http.Request, pc PrintPC
 	wallDeadline := time.Now().Add(time.Duration(req.WaitSeconds) * time.Second)
 	for {
 		s.mu.Lock()
+		if !s.printPCActiveLocked(pc.ID) { s.mu.Unlock(); writeError(w,http.StatusUnauthorized,protocol.CodeUnauthorized,"Missing or wrong bearer token."); return }
 		s.sweepLocked(s.now())
 		var found *JobRecord
 		now := s.now()
@@ -168,6 +176,7 @@ func (s *Service) handleClaim(w http.ResponseWriter, r *http.Request, pc PrintPC
 
 func (s *Service) handleFile(w http.ResponseWriter, r *http.Request, pc PrintPCConfig, jobID string) {
 	s.mu.Lock()
+	if !s.printPCActiveLocked(pc.ID) { s.mu.Unlock(); writeError(w,http.StatusUnauthorized,protocol.CodeUnauthorized,"Missing or wrong bearer token."); return }
 	j := s.jobs[jobID]
 	if j == nil {
 		s.mu.Unlock()
@@ -210,6 +219,7 @@ func (s *Service) handleFile(w http.ResponseWriter, r *http.Request, pc PrintPCC
 
 func (s *Service) handleState(w http.ResponseWriter, r *http.Request, pc PrintPCConfig, jobID string) {
 	s.mu.Lock()
+	if !s.printPCActiveLocked(pc.ID) { s.mu.Unlock(); writeError(w,http.StatusUnauthorized,protocol.CodeUnauthorized,"Missing or wrong bearer token."); return }
 	j := s.jobs[jobID]
 	if j == nil || j.OfferedTo != pc.ID {
 		s.mu.Unlock()
@@ -243,6 +253,7 @@ func (s *Service) handleReport(w http.ResponseWriter, r *http.Request, pc PrintP
 	}
 
 	s.mu.Lock()
+	if !s.printPCActiveLocked(pc.ID) { s.mu.Unlock(); writeError(w,http.StatusUnauthorized,protocol.CodeUnauthorized,"Missing or wrong bearer token."); return }
 	j := s.jobs[jobID]
 	if j == nil || j.OfferedTo != pc.ID {
 		s.mu.Unlock()
@@ -331,6 +342,7 @@ func (s *Service) handleHeartbeat(w http.ResponseWriter, r *http.Request, pc Pri
 		return
 	}
 	s.mu.Lock()
+	if !s.printPCActiveLocked(pc.ID) { s.mu.Unlock(); writeError(w,http.StatusUnauthorized,protocol.CodeUnauthorized,"Missing or wrong bearer token."); return }
 	for i := range s.printPCs { current:=&s.printPCs[i]; if current.ID==pc.ID { now:=s.now(); current.Version=req.Version; if current.LastSeen.IsZero() || now.Sub(current.LastSeen)>=time.Minute { current.LastSeen=now; _=s.savePrintPCsLocked() }; break } }
 	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, protocol.Heartbeat{PrintPC: pc.ID, OK: true})

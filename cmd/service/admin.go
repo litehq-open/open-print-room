@@ -153,7 +153,12 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	}
 	zoneName := s.timeZoneName
 	loc := s.location
+	printPCs := append([]PrintPCConfig(nil), s.printPCs...)
+	printers := append([]protocol.Printer(nil), s.printers...)
+	printerByID := make(map[string]protocol.Printer, len(s.printersByID))
+	for id, p := range s.printersByID { printerByID[id] = p }
 	s.mu.Unlock()
+	printerLabel := func(id string) string { if p,ok:=printerByID[id];ok&&p.Name!="" { return id+" ("+p.Name+")" }; return id }
 	if loc == nil {
 		loc = time.UTC
 	}
@@ -218,7 +223,7 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 <h2>Printers</h2>
 <ul>
 `)
-	for _, p := range s.printers {
+	for _, p := range printers {
 		b.WriteString("<li>" + html.EscapeString(p.ID) + " (" + html.EscapeString(p.Name) + "): paper " +
 			html.EscapeString(strings.Join(p.Paper, ", ")) +
 			", color " + boolWord(p.Color) +
@@ -229,10 +234,10 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 <h2>Print PCs</h2>
 <ul>
 `)
-	for _, pc := range s.printPCs {
+	for _, pc := range printPCs {
 		status := "never seen"
 		if !pc.LastSeen.IsZero() { status = "up to date"; if numericVersionLess(pc.Version, latestPrintPCVersion) { status = "behind" } }
-		name := pc.Label; if name == "" { name = pc.PrinterName }; if name == "" { name = s.printerLabel(pc.Printer) }
+		name := pc.Label; if name == "" { name = pc.PrinterName }; if name == "" { name = printerLabel(pc.Printer) }
 		b.WriteString("<li>" + html.EscapeString(pc.ID) + " for " + html.EscapeString(name) + ", version " + html.EscapeString(pc.Version) + ", last seen " + html.EscapeString(func() string { if pc.LastSeen.IsZero() { return "never" }; return formatAdminTime(pc.LastSeen, loc) }()) + ", " + status)
 		if pc.Paired { b.WriteString("<form method=\"post\" action=\"/admin/print-pcs/"+html.EscapeString(pc.ID)+"/withdraw\"><input type=\"hidden\" name=\"csrf\" value=\""+csrf+"\"><button type=\"submit\">Withdraw</button></form>") } else { b.WriteString(" (set in the config file)") }; b.WriteString("</li>\n")
 	}
@@ -241,7 +246,7 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 <form method="post" action="/admin/print-pcs/pair">
 <input type="hidden" name="csrf" value="` + csrf + `">
 <p><label>Printer <select name="printer"><option value="">A new printer from the computer</option>`)
-	for _, p := range s.printers { b.WriteString("<option value=\""+html.EscapeString(p.ID)+"\">"+html.EscapeString(p.Name)+"</option>") }
+	for _, p := range printers { b.WriteString("<option value=\""+html.EscapeString(p.ID)+"\">"+html.EscapeString(p.Name)+"</option>") }
 	b.WriteString(`</select></label></p><p><label>Computer label <input name="label" maxlength="120"></label></p><button type="submit">Make pairing code</button></form>
 <h2>Connected system</h2>
 `)
@@ -283,7 +288,7 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 		b.WriteString("<form method=\"post\" action=\"/admin/people/" + html.EscapeString(person) + "/links\">")
 		b.WriteString("<input type=\"hidden\" name=\"csrf\" value=\"" + csrf + "\">")
 		b.WriteString("<p>For " + html.EscapeString(person) + ": ")
-		for _, p := range s.printers {
+		for _, p := range printers {
 			b.WriteString("<label><input type=\"checkbox\" name=\"printers\" value=\"" + html.EscapeString(p.ID) + "\"> " +
 				html.EscapeString(p.ID) + "</label> ")
 		}
@@ -301,13 +306,14 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 		b.WriteString("<div class=\"job\">\n")
 		b.WriteString("<p>Job: " + html.EscapeString(j.ID) + "</p>\n")
 		b.WriteString("<p>Person: " + html.EscapeString(j.Person) + "</p>\n")
-		b.WriteString("<p>Printer: " + html.EscapeString(s.printerLabel(j.Printer)) + "</p>\n")
+		b.WriteString("<p>Printer: " + html.EscapeString(printerLabel(j.Printer)) + "</p>\n")
 		b.WriteString("<p>Options: color " + strconv.FormatBool(j.Options.Color) +
 			", paper " + html.EscapeString(j.Options.Paper) +
 			", copies " + strconv.Itoa(j.Options.Copies) + "</p>\n")
 		b.WriteString("<p>Pages: " + strconv.Itoa(j.Pages) + "</p>\n")
 		b.WriteString("<p>Total pages: " + strconv.Itoa(j.Pages*j.Options.Copies) + "</p>\n")
 		b.WriteString("<p>State: " + html.EscapeString(string(state)) + "</p>\n")
+		if j.Detail != "" { b.WriteString("<p>Detail: " + html.EscapeString(j.Detail) + "</p>\n") }
 		b.WriteString("<p>Created: " + html.EscapeString(formatAdminTime(j.CreatedAt, loc)) + "</p>\n")
 		if j.PrintedAt != nil {
 			b.WriteString("<p>Printed: " + html.EscapeString(formatAdminTime(*j.PrintedAt, loc)) + "</p>\n")
@@ -349,7 +355,7 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	for _, a := range addresses {
 		b.WriteString("<li>" + html.EscapeString(a.ID) + " for " + html.EscapeString(a.Person) +
 			", printer " + html.EscapeString(a.Printer))
-		if p, ok := s.printersByID[a.Printer]; ok {
+		if p, ok := printerByID[a.Printer]; ok {
 			b.WriteString(" (" + html.EscapeString(p.Name) + ")")
 		}
 		b.WriteString(", created " + html.EscapeString(a.CreatedAt.UTC().Format(time.RFC3339)) + ", ")
@@ -369,7 +375,7 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	}
 	b.WriteString("</ul>\n")
 	for _, person := range s.peopleOrder {
-		for _, p := range s.printers {
+		for _, p := range printers {
 			if activeAddress[person+"\x00"+p.ID] {
 				continue
 			}
@@ -437,9 +443,10 @@ func (s *Service) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleAdminPair(w http.ResponseWriter, r *http.Request) {
 	as, ok := s.readAdminFormSession(w, r); if !ok { return }; if r.Method != http.MethodPost { writePlain(w,405,"That method is not allowed here."); return }
-	printer, label := r.PostForm.Get("printer"), strings.TrimSpace(r.PostForm.Get("label")); if len(label)>120 { writePlain(w,400,"The label is too long."); return }; if printer!="" { if _,ok:=s.printersByID[printer]; !ok {writePlain(w,400,"Choose a known printer.");return} }
+	printer, label := r.PostForm.Get("printer"), strings.TrimSpace(r.PostForm.Get("label")); if len(label)>120 { writePlain(w,400,"The label is too long."); return }; if printer!="" { s.mu.Lock(); _,known:=s.printersByID[printer]; s.mu.Unlock(); if !known {writePlain(w,400,"Choose a known printer.");return} }
 	code, expires, err:=s.issuePairing(printer,label); if err!=nil {writePlain(w,500,"Something went wrong.");return}
-	page := `<!doctype html><html lang="en"><meta charset="utf-8"><title>Pair print computer</title><body><h1>Pair print computer</h1><p>Enter this code in print-pc within 15 minutes. It works once.</p><p><strong>`+html.EscapeString(displayPairCode(code))+`</strong></p><p>Service: `+html.EscapeString(s.publicURL)+`</p><p>Expires: `+html.EscapeString(formatAdminTime(expires,s.location))+`</p><p>Return to the print computer and run its pairing command.</p><a href="/admin">Back to admin</a></body></html>`
+	s.mu.Lock(); loc:=s.location; s.mu.Unlock()
+	page := `<!doctype html><html lang="en"><meta charset="utf-8"><title>Pair print computer</title><body><h1>Pair print computer</h1><p>Enter this code in print-pc within 15 minutes. It works once.</p><p><strong>`+html.EscapeString(displayPairCode(code))+`</strong></p><p>Service: `+html.EscapeString(s.publicURL)+`</p><p>Expires: `+html.EscapeString(formatAdminTime(expires,loc))+`</p><p>Return to the print computer and run its pairing command.</p><a href="/admin">Back to admin</a></body></html>`
 	_ = as; writeHTML(w,http.StatusCreated,page)
 }
 
@@ -448,7 +455,24 @@ func (s *Service) readAdminFormSession(w http.ResponseWriter,r *http.Request) (a
 }
 
 func (s *Service) handleAdminWithdrawPC(w http.ResponseWriter,r *http.Request) {
-	if r.Method!=http.MethodPost {writePlain(w,405,"That method is not allowed here.");return};_,ok:=s.readAdminFormSession(w,r);if !ok{return};id:=strings.TrimSuffix(strings.TrimPrefix(r.URL.Path,"/admin/print-pcs/"),"/withdraw");s.mu.Lock();defer s.mu.Unlock();for i,pc:=range s.printPCs {if pc.ID==id&&pc.Paired {s.printPCs=append(s.printPCs[:i],s.printPCs[i+1:]...);if err:=s.savePrintPCsLocked();err!=nil {s.printPCs=append(s.printPCs,pc);writePlain(w,500,"Something went wrong.");return}; used:=false;for _,other:=range s.printPCs {if other.Printer==pc.Printer {used=true}};if !used && pc.CreatedPrinter {delete(s.printersByID,pc.Printer);for j,p:=range s.printers {if p.ID==pc.Printer {s.printers=append(s.printers[:j],s.printers[j+1:]...);break}}};w.Header().Set("Location","/admin");w.WriteHeader(http.StatusSeeOther);return}};writePlain(w,404,"Print computer not found.")
+	if r.Method!=http.MethodPost {writePlain(w,405,"That method is not allowed here.");return}
+	if _,ok:=s.readAdminFormSession(w,r);!ok{return}
+	id:=strings.TrimSuffix(strings.TrimPrefix(r.URL.Path,"/admin/print-pcs/"),"/withdraw")
+	s.mu.Lock();defer s.mu.Unlock()
+	for i,pc:=range s.printPCs { if pc.ID!=id||!pc.Paired { continue }
+		// Fail every not-yet-printed job assigned to this computer's printer
+		// before revoking it. Failed jobs cannot be claimed by another computer.
+		for _,job:=range s.jobs { if job.Printer==pc.Printer && !job.Reported && (job.State==protocol.StateQueued||job.State==protocol.StateOffered||job.State==protocol.StatePrinting) {
+			updated:=*job; updated.State=protocol.StateFailed; updated.Detail="printer removed"; oldFile:=updated.FileID; updated.FileID=""
+			if err:=s.saveJobLocked(&updated);err!=nil { writePlain(w,500,"Something went wrong.");return }; *job=updated; s.removeBlobLocked(oldFile)
+		} }
+		old:=append([]PrintPCConfig(nil),s.printPCs...); s.printPCs=append(s.printPCs[:i],s.printPCs[i+1:]...)
+		if err:=s.savePrintPCsLocked();err!=nil { s.printPCs=old; writePlain(w,500,"Something went wrong.");return }
+		used:=false;for _,other:=range s.printPCs {if other.Printer==pc.Printer {used=true}}
+		if !used&&pc.CreatedPrinter {delete(s.printersByID,pc.Printer);s.removePrinterLocked(pc.Printer)}
+		w.Header().Set("Location","/admin");w.WriteHeader(http.StatusSeeOther);return
+	}
+	writePlain(w,404,"Print computer not found.")
 }
 
 func (s *Service) handleAdminLogout(w http.ResponseWriter, r *http.Request) {

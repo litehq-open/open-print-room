@@ -121,6 +121,8 @@ type Service struct {
 	saveIPPStateHook  func() error
 	saveLinksHook     func() error
 	saveAddressesHook func() error
+	savePairingsHook func() error
+	savePrintPCsHook func() error
 
 	sweepStop chan struct{}
 	sweepDone chan struct{}

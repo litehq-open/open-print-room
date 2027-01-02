@@ -87,12 +87,17 @@ The tests start a real TLS server with the test-only certificate in
 go vet ./... && go test ./...
 ```
 
-Pairing codes are stored as SHA-256 hashes in `pairing.json`; they are
-single-use and expire after 15 minutes. Paired print computers are stored in
+Pairing codes have ten characters in two groups of five, drawn with
+`crypto/rand` from digits 2-9 and letters A-Z except I, L and O. This readable
+31-character alphabet gives about 49.5 bits of entropy. Lowercase input and
+optional dashes or spaces are accepted. Codes are normalized before hashing,
+and only their SHA-256 hashes are stored in `pairing.json`; they are single-use
+and expire after 15 minutes. Paired print computers are stored in
 `print_pcs.json` with token hashes, version and last-seen time. Both files are
-written atomically. The admin page can make pairing codes and withdraw paired
-computers. Heartbeat version/last-seen state is written no more than once per
-minute.
+written atomically. The print computer record is saved before the code is
+marked used. Withdrawing a computer revokes its token and marks waiting jobs
+failed with the detail `printer removed`, so they cannot be offered elsewhere.
+Heartbeat version/last-seen state is written no more than once per minute.
 
 Run `print-pc -pair -service <https-url> -code <code> -config <path>` at the
 computer being paired. `-queue` chooses the local print queue and `-name`

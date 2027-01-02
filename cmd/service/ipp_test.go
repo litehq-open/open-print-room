@@ -2541,7 +2541,6 @@ func ippRawHeader(major, minor byte, code uint16, requestID int32) []byte {
 func TestIPPProtocolErrors(t *testing.T) {
 	env, _ := newIPPClockEnv(t, nil)
 	token := env.ippNewAddress("member-001", "harbour-front")
-	printerURI := "https://prints.harbour-house.example/print/" + token
 	validBody := ippEncodeRequest(t, ippGetPrinterRequest(1))[8:]
 
 	// Unsupported operations are refused with server-error-operation-not-supported.

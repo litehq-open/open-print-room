@@ -38,6 +38,10 @@ func pairPrintPC(ctx context.Context, service, code, configPath, queue, name str
 	}
 	u.Path = strings.TrimRight(u.Path, "/")
 
+	if err := checkConfigFolder(configPath); err != nil {
+		return err
+	}
+
 	var cfg Config
 	data, err := os.ReadFile(configPath)
 	if err == nil {
@@ -102,7 +106,7 @@ func pairPrintPC(ctx context.Context, service, code, configPath, queue, name str
 	cfg.PrinterID = result.PrinterID
 	cfg.Token = result.Token
 	if cfg.TempDir == "" {
-		cfg.TempDir = filepath.Join(os.TempDir(), "OpenPrintRoom", "files")
+		cfg.TempDir = filepath.Join(filepath.Dir(configPath), "tmp")
 	}
 	if cfg.TimeoutMinutes == 0 {
 		cfg.TimeoutMinutes = 30
@@ -138,5 +142,26 @@ func pairPrintPC(ctx context.Context, service, code, configPath, queue, name str
 		return errors.New("config could not be written")
 	}
 	fmt.Println("Print computer paired. Config saved.")
+	return nil
+}
+
+// checkConfigFolder makes sure the config folder can be written before the
+// pairing code is sent. A code works only once, so a config that cannot be
+// saved must be refused first.
+func checkConfigFolder(configPath string) error {
+	dir := filepath.Dir(configPath)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return errors.New("config folder could not be created")
+	}
+	probe, err := os.CreateTemp(dir, ".print-pc-config-*")
+	if err != nil {
+		return errors.New("config folder is not writable")
+	}
+	probeName := probe.Name()
+	closeErr := probe.Close()
+	removeErr := os.Remove(probeName)
+	if closeErr != nil || removeErr != nil {
+		return errors.New("config folder is not writable")
+	}
 	return nil
 }

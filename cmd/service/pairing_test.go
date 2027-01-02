@@ -426,6 +426,9 @@ func TestAdminPairAndWithdrawRequireSessionAndCSRF(t *testing.T) {
 	if !strings.Contains(line, "&lt;svg onload=x&gt;") || !strings.Contains(line, "&lt;img src=x&gt;") {
 		t.Fatalf("admin print computer line missing printer name or label: %s", line)
 	}
+	if !strings.Contains(line, "Waiting print jobs of this printer are cancelled.") {
+		t.Fatalf("admin print computer line missing the withdraw note: %s", line)
+	}
 	path := "/admin/print-pcs/" + paired.PrintPCID + "/withdraw"
 	resp, _ = env.doForm(http.MethodPost, path, "", url.Values{"csrf": {"x"}})
 	if resp.StatusCode != http.StatusUnauthorized {

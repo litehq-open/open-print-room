@@ -281,7 +281,7 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 		if pc.Paired {
 			b.WriteString("<form method=\"post\" action=\"/admin/print-pcs/" + html.EscapeString(pc.ID) +
 				"/withdraw\"><input type=\"hidden\" name=\"csrf\" value=\"" + csrf +
-				"\"><button type=\"submit\">Withdraw</button></form>")
+				"\"><button type=\"submit\">Withdraw</button></form> Waiting print jobs of this printer are cancelled.")
 		} else {
 			b.WriteString(" (set in the config file)")
 		}

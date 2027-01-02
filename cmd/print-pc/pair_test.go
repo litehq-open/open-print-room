@@ -59,6 +59,9 @@ func TestPairPrintPCExchange(t *testing.T) {
 		if cfg.Token != token || cfg.PrintPCID != "pc-test" || cfg.PrinterID != "printer-test" || cfg.Queue != "Local queue" {
 			t.Fatalf("saved config = %+v", cfg)
 		}
+		if cfg.TempDir != filepath.Join(dir, "tmp") {
+			t.Fatalf("temp_dir = %q, want %q", cfg.TempDir, filepath.Join(dir, "tmp"))
+		}
 	})
 	for _, status := range []int{http.StatusNotFound, http.StatusTooManyRequests} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
@@ -125,4 +128,38 @@ func TestPairPrintPCExchange(t *testing.T) {
 			t.Fatal("redirect target was reached")
 		}
 	})
+}
+
+func TestPairPrintPCRefusesUnwritableConfigFolderBeforeUsingCode(t *testing.T) {
+	var mu sync.Mutex
+	requests := 0
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(pairExchangeResponse{PrintPCID: "pc-test", PrinterID: "printer-test", Token: "pair-test-token"})
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	blocked := filepath.Join(dir, "blocked")
+	if err := os.WriteFile(blocked, []byte("not a folder"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(blocked, "config.json")
+	err := pairPrintPC(context.Background(), server.URL, "23456-789AB", configPath, "", "", false)
+	if err == nil {
+		t.Fatal("pairing into an unwritable config folder returned nil")
+	}
+	if !strings.Contains(err.Error(), "config folder") {
+		t.Fatalf("pairing error = %v, want a plain config folder error", err)
+	}
+	if strings.Contains(err.Error(), "pair-test-token") || strings.Contains(err.Error(), "23456-789AB") {
+		t.Fatalf("pairing error leaked a code or token: %v", err)
+	}
+	mu.Lock()
+	sent := requests
+	mu.Unlock()
+	if sent != 0 {
+		t.Fatalf("pair exchange was sent %d times before the config folder was checked", sent)
+	}
 }

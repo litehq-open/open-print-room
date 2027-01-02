@@ -126,5 +126,7 @@ state is written no more than once per minute.
 Run `print-pc -pair -service <https-url> -code <code> -config <path>` at the
 computer being paired. `-queue` chooses the local print queue and `-name`
 sets the printer name; `-color` marks a newly paired printer as color capable.
-A new config gets defaults for its temporary folder, timeout and polling
-interval. Existing config values are kept unless pairing replaces them.
+Pairing checks that the config folder can be written before it sends the
+code. A new config gets `temp_dir` set to the `tmp` folder next to the config
+file, plus defaults for timeout and polling interval. Existing config values
+are kept unless pairing replaces them.

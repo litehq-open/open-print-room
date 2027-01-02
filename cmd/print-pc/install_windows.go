@@ -72,16 +72,20 @@ func installPlatform(configPath string) error {
 
 	serviceCreated := false
 	logChanged := false
+	var priorService *serviceConfig
 	rollback := func(cause error) error {
-		rollbackInstall(ctx, runWindowsCommand, serviceCreated, logChanged, wasEnabled, stateExisted, statePath)
+		rollbackInstall(ctx, runWindowsCommand, serviceCreated, priorService, logChanged, wasEnabled, stateExisted, statePath)
 		return installFailure(cause.Error(), statePath)
 	}
 	bin := serviceBinaryPath(target, configPath)
 	if _, err := runWindowsCommand(ctx, "sc.exe", "create", serviceName, "binPath=", bin, "start=", "auto"); err != nil {
-		// Existing service is the repeat case. Do not claim ownership of it for rollback.
-		if _, changeErr := runWindowsCommand(ctx, "sc.exe", "config", serviceName, "binPath=", bin, "start=", "auto"); changeErr != nil {
+		priorService, err = queryServiceConfig(ctx, runWindowsCommand)
+		if err != nil {
 			if !stateExisted { _ = os.Remove(statePath) }
-			return installFailure("cannot register print-pc service", statePath)
+			return installFailure("cannot read existing print-pc service configuration", statePath)
+		}
+		if _, changeErr := runWindowsCommand(ctx, "sc.exe", "config", serviceName, "binPath=", bin, "start=", "auto"); changeErr != nil {
+			return rollback(errors.New("cannot register print-pc service"))
 		}
 	} else {
 		serviceCreated = true
@@ -97,10 +101,55 @@ func installPlatform(configPath string) error {
 	return nil
 }
 
-func rollbackInstall(ctx context.Context, runner commandRunner, serviceCreated, logChanged, wasEnabled, stateExisted bool, statePath string) {
+type serviceConfig struct {
+	binPath string
+	start   string
+}
+
+func queryServiceConfig(ctx context.Context, runner commandRunner) (*serviceConfig, error) {
+	out, err := runner(ctx, "sc.exe", "qc", serviceName)
+	if err != nil {
+		return nil, err
+	}
+	config := &serviceConfig{}
+	for _, line := range strings.Split(string(out), "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), ":")
+		if !ok {
+			continue
+		}
+		switch strings.TrimSpace(key) {
+		case "BINARY_PATH_NAME":
+			config.binPath = strings.TrimSpace(value)
+		case "START_TYPE":
+			fields := strings.Fields(strings.TrimSpace(value))
+			if len(fields) > 0 {
+				switch fields[0] {
+				case "2":
+					config.start = "auto"
+				case "3":
+					config.start = "demand"
+				case "4":
+					config.start = "disabled"
+				case "0":
+					config.start = "boot"
+				case "1":
+					config.start = "system"
+				}
+			}
+		}
+	}
+	if config.binPath == "" || config.start == "" {
+		return nil, errors.New("service configuration is incomplete")
+	}
+	return config, nil
+}
+
+func rollbackInstall(ctx context.Context, runner commandRunner, serviceCreated bool, priorService *serviceConfig, logChanged, wasEnabled, stateExisted bool, statePath string) {
 	if serviceCreated {
 		_, _ = runner(ctx, "sc.exe", "stop", serviceName)
 		_, _ = runner(ctx, "sc.exe", "delete", serviceName)
+	} else if priorService != nil {
+		_, _ = runner(ctx, "sc.exe", "config", serviceName, "binPath=", priorService.binPath, "start=", priorService.start)
 	}
 	if logChanged && !wasEnabled {
 		_, _ = runner(ctx, wevtutilPath(), "sl", printServiceLog, "/e:false")
@@ -159,6 +208,16 @@ func secureFolder(path string) error {
 }
 
 func secureProtectedDirectory(path string) error {
+	info, err := os.Stat(path)
+	if err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("protected path is not a directory")
+		}
+		return CheckTokenFileACL(path)
+	}
+	if !os.IsNotExist(err) {
+		return fmt.Errorf("cannot inspect protected directory")
+	}
 	return secureFolder(path)
 }
 
@@ -166,6 +225,9 @@ func applyACL(ctx context.Context, path string, directory bool) error {
 	permissions := "(F)"
 	if directory {
 		permissions = "(OI)(CI)(F)"
+	}
+	if _, err := runWindowsCommand(ctx, "icacls.exe", path, "/reset"); err != nil {
+		return fmt.Errorf("cannot secure print-pc permissions")
 	}
 	args := []string{path, "/inheritance:r", "/grant:r", "*S-1-5-18:" + permissions, "*S-1-5-32-544:" + permissions}
 	args = append(args, "/setowner", "*S-1-5-18")

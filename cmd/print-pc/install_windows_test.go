@@ -29,7 +29,9 @@ func TestSecureProtectedDirectoryCreatesBeforeACL(t *testing.T) {
 	oldRunner := runWindowsCommand
 	t.Cleanup(func() { runWindowsCommand = oldRunner })
 	var secured string
+	var commands []string
 	runWindowsCommand = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		commands = append(commands, name+" "+strings.Join(args, " "))
 		if name == "icacls.exe" && len(args) > 0 {
 			secured = args[0]
 			return nil, nil
@@ -46,6 +48,25 @@ func TestSecureProtectedDirectoryCreatesBeforeACL(t *testing.T) {
 	if secured != path {
 		t.Fatalf("ACL applied to %q, want %q", secured, path)
 	}
+	if len(commands) < 2 || !strings.Contains(commands[0], "/reset") || !strings.Contains(commands[1], "/inheritance:r") || !strings.Contains(commands[1], "*S-1-5-18:(OI)(CI)(F)") || !strings.Contains(commands[1], "*S-1-5-32-544:(OI)(CI)(F)") {
+		t.Fatalf("new directory ACL was not reset then locked: %v", commands)
+	}
+}
+
+func TestSecureProtectedDirectoryRefusesExistingPermissiveACL(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "existing")
+	if err := os.Mkdir(path, 0o700); err != nil { t.Fatal(err) }
+	runICACLS(t, path, "/grant", "*S-1-5-32-545:(W)")
+	err := secureProtectedDirectory(path)
+	if err == nil || !strings.Contains(err.Error(), "icacls") {
+		t.Fatalf("secureProtectedDirectory(existing permissive) = %v, want repair refusal", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(path, "should-not-exist")); !os.IsNotExist(statErr) {
+		t.Fatalf("startup wrote into refused directory: %v", statErr)
+	}
+	if listing := icaclsListing(path); !strings.Contains(listing, "S-1-5-32-545") {
+		t.Fatalf("refusal silently changed the existing DACL:\n%s", listing)
+	}
 }
 
 func TestRollbackInstallRemovesStateServiceAndLogChange(t *testing.T) {
@@ -58,7 +79,7 @@ func TestRollbackInstallRemovesStateServiceAndLogChange(t *testing.T) {
 		calls = append(calls, name+" "+strings.Join(args, " "))
 		return nil, nil
 	}
-	rollbackInstall(context.Background(), runner, true, true, false, false, statePath)
+	rollbackInstall(context.Background(), runner, true, nil, true, false, false, statePath)
 	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
 		t.Fatalf("state file remains after rollback: %v", err)
 	}
@@ -67,5 +88,36 @@ func TestRollbackInstallRemovesStateServiceAndLogChange(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Errorf("rollback calls %q do not contain %q", joined, want)
 		}
+	}
+}
+
+func TestRollbackInstallRestoresExistingServiceConfiguration(t *testing.T) {
+	var calls []string
+	runner := func(_ context.Context, name string, args ...string) ([]byte, error) {
+		calls = append(calls, name+" "+strings.Join(args, " "))
+		return nil, nil
+	}
+	prior := &serviceConfig{binPath: `"C:\old path\print-pc.exe" -config "C:\old\print-pc.json"`, start: "demand"}
+	rollbackInstall(context.Background(), runner, false, prior, true, false, true, filepath.Join(t.TempDir(), "state"))
+	joined := strings.Join(calls, "\n")
+	want := "sc.exe config " + serviceName + " binPath= " + prior.binPath + " start= demand"
+	if !strings.Contains(joined, want) {
+		t.Fatalf("rollback calls %q do not restore prior service configuration %q", joined, want)
+	}
+	if strings.Contains(joined, "sc.exe delete") || strings.Contains(joined, "sc.exe stop") {
+		t.Fatalf("rollback removed or stopped existing service: %q", joined)
+	}
+}
+
+func TestQueryServiceConfig(t *testing.T) {
+	runner := func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		return []byte("SERVICE_NAME: OpenPrintRoomPrintPC\r\n        TYPE               : 10  WIN32_OWN_PROCESS\r\n        START_TYPE         : 3   DEMAND_START\r\n        BINARY_PATH_NAME   : C:\\old\\print-pc.exe -config C:\\old\\print-pc.json\r\n"), nil
+	}
+	got, err := queryServiceConfig(context.Background(), runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.start != "demand" || got.binPath != `C:\old\print-pc.exe -config C:\old\print-pc.json` {
+		t.Fatalf("queryServiceConfig() = %#v", got)
 	}
 }

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -162,6 +163,7 @@ func TestAceDisallowedRead(t *testing.T) {
 		{"allow Users", buildACE(accessAllowedAceType, read, sidUsers), true, true},
 		{"write access for Everyone", buildACE(accessAllowedAceType, writeOnly, sidEveryone), true, true},
 		{"directory delete child for Everyone", buildACE(accessAllowedAceType, fileDeleteChild, sidEveryone), true, true},
+		{"synchronize for Everyone", buildACE(accessAllowedAceType, synchronize, sidEveryone), true, true},
 		{"deny Everyone", buildACE(accessDeniedAceType, read, sidEveryone), false, true},
 		{"callback allow Everyone", buildACE(accessAllowedCallbackAceType, read, sidEveryone), true, true},
 		{"callback allow SYSTEM", buildACE(accessAllowedCallbackAceType, read, sidSystem), false, true},
@@ -179,6 +181,24 @@ func TestAceDisallowedRead(t *testing.T) {
 				t.Errorf("aceDisallowedRead() = (%v, %v), want (%v, %v)", disallowed, ok, tc.disallowed, tc.ok)
 			}
 		})
+	}
+}
+
+func TestApplyACLRemovesExplicitNonAdminGrants(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "protected")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runICACLS(t, path, "/grant", "*S-1-5-32-545:(W)")
+	if err := applyACL(context.Background(), path, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckTokenFileACL(path); err != nil {
+		t.Fatalf("protected directory ACL check after applyACL: %v\n%s", err, icaclsListing(path))
+	}
+	listing := icaclsListing(path)
+	if strings.Contains(listing, "S-1-5-32-545") || strings.Contains(strings.ToLower(listing), "users:") {
+		t.Fatalf("non-admin grant remains after applyACL:\n%s", listing)
 	}
 }
 

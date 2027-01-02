@@ -34,13 +34,14 @@ func writeConfigMap(t *testing.T, m map[string]any) string {
 	return path
 }
 
-func TestResolveConfigPathsAnchorsRelativePathsToConfig(t *testing.T) {
+func TestResolveConfigPathsWindowsServiceLayout(t *testing.T) {
 	config := filepath.Join(t.TempDir(), "settings", "print-pc.json")
-	cfg, err := resolveConfigPaths(config, Config{
+	input := Config{
 		TempDir:     "tmp",
 		JournalPath: filepath.Join("state", "journal.json"),
 		CAFile:      "ca.pem",
-	})
+	}
+	cfg, err := resolveConfigPathsForService(config, input, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,6 +55,18 @@ func TestResolveConfigPathsAnchorsRelativePathsToConfig(t *testing.T) {
 		if !filepath.IsAbs(got) || !strings.HasPrefix(got, base+string(os.PathSeparator)) {
 			t.Errorf("%s path = %q, want absolute path under %q", name, got, base)
 		}
+	}
+}
+
+func TestResolveConfigPathsKeepsNonWindowsRelativePaths(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "settings", "print-pc.json")
+	input := Config{TempDir: "tmp", JournalPath: filepath.Join("state", "journal.json"), CAFile: "ca.pem"}
+	got, err := resolveConfigPathsForService(config, input, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != input {
+		t.Errorf("resolveConfigPathsForService(non-Windows) = %#v, want %#v", got, input)
 	}
 }
 

@@ -38,13 +38,37 @@ func runApp(ctx context.Context, configPath string) error {
 		journalPath = filepath.Join(filepath.Dir(configPath), "journal.json")
 	}
 	logDir := filepath.Join(filepath.Dir(configPath), "logs")
-	for _, dir := range []string{filepath.Dir(os.Args[0]), filepath.Dir(configPath), cfg.TempDir, filepath.Dir(journalPath), logDir} {
+	dirs := []string{filepath.Dir(os.Args[0]), filepath.Dir(configPath), cfg.TempDir, filepath.Dir(journalPath), logDir}
+	logPath := filepath.Join(logDir, "print-pc.log")
+	// Inspect every existing protected path before creating anything. A bad
+	// existing ACL must stop startup without partially preparing other paths.
+	for _, dir := range dirs {
+		info, statErr := os.Stat(dir)
+		if statErr == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("protected path is not a directory")
+			}
+			if err := CheckTokenFileACL(dir); err != nil {
+				return err
+			}
+		} else if !os.IsNotExist(statErr) {
+			return fmt.Errorf("cannot inspect protected directory")
+		}
+	}
+	for _, path := range []string{logPath, journalPath} {
+		if _, statErr := os.Stat(path); statErr == nil {
+			if err := CheckTokenFileACL(path); err != nil {
+				return err
+			}
+		} else if !os.IsNotExist(statErr) {
+			return fmt.Errorf("cannot inspect protected file permissions")
+		}
+	}
+	for _, dir := range dirs {
 		if err := secureProtectedDirectory(dir); err != nil {
 			return err
 		}
 	}
-
-	logPath := filepath.Join(logDir, "print-pc.log")
 	logger, err := NewLogger(logPath, logMaxBytes, logMaxFiles, cfg.Token)
 	if err != nil {
 		return err
@@ -62,15 +86,6 @@ func runApp(ctx context.Context, configPath string) error {
 
 	events := winEventLog{}
 
-	for _, path := range []string{logPath, journalPath} {
-		if _, statErr := os.Stat(path); os.IsNotExist(statErr) {
-			continue
-		}
-		if err := CheckTokenFileACL(path); err != nil {
-			logger.Close()
-			return err
-		}
-	}
 	journal := NewJournal(journalPath)
 
 	printer := &JobPrinter{

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -26,9 +27,16 @@ type Config struct {
 	PollSeconds    int    `json:"poll_seconds"`
 }
 
-// resolveConfigPaths anchors filesystem paths to the config file, because a
-// service's working directory is not the directory used by its installer.
+// resolveConfigPaths anchors paths for the Windows service layout. Other
+// platforms retain paths relative to the process working directory.
 func resolveConfigPaths(configPath string, cfg Config) (Config, error) {
+	return resolveConfigPathsForService(configPath, cfg, runtime.GOOS == "windows")
+}
+
+func resolveConfigPathsForService(configPath string, cfg Config, windowsService bool) (Config, error) {
+	if !windowsService {
+		return cfg, nil
+	}
 	base, err := filepath.Abs(filepath.Dir(configPath))
 	if err != nil {
 		return Config{}, err

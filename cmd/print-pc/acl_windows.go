@@ -48,10 +48,11 @@ const (
 	readControl                         = 0x00020000
 	writeDACL                           = 0x00040000
 	writeOwner                          = 0x00080000
+	synchronize                         = 0x00100000
 	genericRead                         = 0x80000000
 	genericWrite                        = 0x40000000
 	genericAll                          = 0x10000000
-	readAccessMask                      = fileReadData | fileWriteData | fileAppendData | fileExecute | fileDeleteChild | fileReadEA | fileWriteEA | fileReadAttributes | fileWriteAttributes | deleteAccess | readControl | writeDACL | writeOwner | genericRead | genericWrite | genericAll
+	readAccessMask                      = fileReadData | fileWriteData | fileAppendData | fileExecute | fileDeleteChild | fileReadEA | fileWriteEA | fileReadAttributes | fileWriteAttributes | deleteAccess | readControl | writeDACL | writeOwner | synchronize | genericRead | genericWrite | genericAll
 	allowedSIDRevision                  = 1
 	maxSIDSubAuthorities                = 15
 	ntAuthority                         = 5

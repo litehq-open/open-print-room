@@ -385,9 +385,9 @@ func TestOpenSetupBrowserUsesExplorerWithHandoverFile(t *testing.T) {
 }
 
 func TestSetupExplorerPathIsInWindowsFolder(t *testing.T) {
-	realDir, err := realGetSystemDirectory()
+	realDir, err := realGetWindowsDirectory()
 	if err != nil {
-		t.Skipf("real GetSystemDirectoryW failed: %v", err)
+		t.Skipf("real GetWindowsDirectoryW failed: %v", err)
 	}
 	path, err := setupExplorerPath()
 	if err != nil {
@@ -400,13 +400,13 @@ func TestSetupExplorerPathIsInWindowsFolder(t *testing.T) {
 	if !filepath.IsAbs(path) {
 		t.Fatalf("setupExplorerPath() = %q, want an absolute path", path)
 	}
-	oldCall := callGetSystemDirectoryW
-	t.Cleanup(func() { callGetSystemDirectoryW = oldCall })
-	callGetSystemDirectoryW = func(*uint16, uint32) (uint32, error) {
+	oldCall := callGetWindowsDirectoryW
+	t.Cleanup(func() { callGetWindowsDirectoryW = oldCall })
+	callGetWindowsDirectoryW = func(*uint16, uint32) (uint32, error) {
 		return 0, syscall.Errno(5)
 	}
 	if path, err := setupExplorerPath(); err == nil || path != "" {
-		t.Fatalf("setupExplorerPath() with a failing System32 lookup = %q, %v, want a plain error", path, err)
+		t.Fatalf("setupExplorerPath() with a failing Windows folder lookup = %q, %v, want a plain error", path, err)
 	}
 }
 

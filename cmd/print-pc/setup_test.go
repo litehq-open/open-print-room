@@ -1789,6 +1789,20 @@ func TestSetupRunPageHandsOverSecretFileAndOpensBrowser(t *testing.T) {
 	system := &setupFakeSystem{printers: []string{"Harbour Front"}}
 	handoverRoot := t.TempDir()
 	lockName := uniqueSetupLockName(t)
+	oldPair := setupPairForPage
+	t.Cleanup(func() { setupPairForPage = oldPair })
+	setupPairForPage = func(ctx context.Context, configPath, service, code, queue, name string, color bool) (setupPairResult, error) {
+		return setupPairResult{
+			config: Config{CAFile: "trusted-ca-from-config"},
+			response: pairExchangeResponse{
+				PrintPCID:   "harbour-front-pc",
+				PrinterID:   "harbour-front",
+				PrinterName: name,
+				Token:       token,
+			},
+			codeSent: true,
+		}, nil
+	}
 	var (
 		browserErr           error
 		browserPath          string

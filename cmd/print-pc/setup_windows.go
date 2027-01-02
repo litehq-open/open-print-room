@@ -154,18 +154,21 @@ func verifyInstalledAdminManifest() error {
 	return nil
 }
 
-// setupExplorerPath returns explorer.exe from the real System32 folder, not
+// setupExplorerPath returns explorer.exe from the real Windows folder, not
 // from the environment. Opening the handover shortcut through explorer.exe
 // asks the signed-in user's desktop shell to start the browser, so the
 // browser does not run with setup's administrator rights.
 func setupExplorerPath() (string, error) {
-	dir, err := system32Path()
+	dir, err := realGetWindowsDirectory()
 	if err != nil {
-		return "", errors.New("cannot locate the Windows system folder")
+		return "", errors.New("cannot locate the Windows folder")
+	}
+	if dir == "" || !filepath.IsAbs(dir) {
+		return "", errors.New("cannot locate the Windows folder")
 	}
 	explorer := filepath.Join(dir, "explorer.exe")
 	if _, err := os.Stat(explorer); err != nil {
-		return "", errors.New("cannot find explorer.exe in the Windows system folder")
+		return "", errors.New("cannot find explorer.exe in the Windows folder")
 	}
 	return explorer, nil
 }

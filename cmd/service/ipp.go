@@ -1160,7 +1160,9 @@ func resolveIPPJob(op, job *ipp.Group, printer protocol.Printer, base protocol.O
 		opts = protocol.Options{
 			Paper:  defaultPaperFor(printer),
 			Copies: 1,
-			Color:  printer.Color,
+			// Missing print-color-mode means monochrome until the service
+			// can tell whether a page has colour on it.
+			Color: false,
 		}
 	}
 	if opts.Copies == 0 {
@@ -1206,11 +1208,14 @@ func resolveIPPJob(op, job *ipp.Group, printer protocol.Printer, base protocol.O
 			}
 			switch string(a.Values[0]) {
 			case "color":
+				if !printer.Color {
+					return res, ipp.StatusClientErrorAttributesOrValuesNotSupported
+				}
 				opts.Color = true
-			case "monochrome":
+			case "monochrome", "auto":
+				// "auto" is not advertised; a client that sends it gets
+				// monochrome until colour detection exists.
 				opts.Color = false
-			case "auto":
-				opts.Color = printer.Color
 			default:
 				return res, ipp.StatusClientErrorAttributesOrValuesNotSupported
 			}
@@ -1547,11 +1552,7 @@ func (s *Service) ippPrinterAttributes(person string, printer protocol.Printer, 
 		up = int64(maxIPPJobID)
 	}
 	defPaper := defaultPaperFor(printer)
-	colorDefault := "monochrome"
-	if printer.Color {
-		colorDefault = "color"
-	}
-	colorSupported := []string{"auto", "monochrome"}
+	colorSupported := []string{"monochrome"}
 	colorPPM := int32(0)
 	if printer.Color {
 		colorSupported = append(colorSupported, "color")
@@ -1597,6 +1598,7 @@ func (s *Service) ippPrinterAttributes(person string, printer protocol.Printer, 
 		ippAttrNoValue("job-constraints-supported"),
 		ippAttrKeyword("job-creation-attributes-supported",
 			"copies", "media", "media-col", "sides", "print-color-mode",
+			"print-quality", "printer-resolution", "orientation-requested",
 			"document-format", "job-name", "document-name"),
 		ippAttrBool("job-ids-supported", true),
 		ippAttrInteger("job-password-supported", 0),
@@ -1640,7 +1642,7 @@ func (s *Service) ippPrinterAttributes(person string, printer protocol.Printer, 
 		ippAttrBool("page-ranges-supported", false),
 		ippAttrInteger("pages-per-minute", 1),
 		ippAttrInteger("pages-per-minute-color", colorPPM),
-		ippAttrKeyword("print-color-mode-default", colorDefault),
+		ippAttrKeyword("print-color-mode-default", "monochrome"),
 		ippAttrKeyword("print-color-mode-supported", colorSupported...),
 		ippAttrKeyword("print-content-optimize-default", "auto"),
 		ippAttrKeyword("print-content-optimize-supported", "auto", "text", "text-and-graphics", "graphic", "photo"),
@@ -1662,7 +1664,7 @@ func (s *Service) ippPrinterAttributes(person string, printer protocol.Printer, 
 		ippAttrText("printer-info", printer.Name),
 		ippAttrBool("printer-is-accepting-jobs", true),
 		ippAttrText("printer-location", ""),
-		ippAttrText("printer-make-and-model", "Open Print Room"),
+		ippAttrText("printer-make-and-model", printer.Name),
 		ippAttrNoValue("printer-mandatory-job-attributes"),
 		ippAttrURI("printer-more-info", s.publicURL),
 		ippAttrName("printer-name", printer.Name),

@@ -198,6 +198,14 @@ func ippReqURI(name, value string) ipp.Attribute {
 	return ipp.Attribute{Tag: ipp.TagURI, Name: name, Values: [][]byte{[]byte(value)}}
 }
 
+func ippReqResolution(name string, x, y int32, units byte) ipp.Attribute {
+	b := make([]byte, 9)
+	binary.BigEndian.PutUint32(b[0:4], uint32(x))
+	binary.BigEndian.PutUint32(b[4:8], uint32(y))
+	b[8] = units
+	return ipp.Attribute{Tag: ipp.TagResolution, Name: name, Values: [][]byte{b}}
+}
+
 func ippGetPrinterRequest(reqID int32, requested ...string) *ipp.Request {
 	op := ippOpAttrs()
 	if len(requested) > 0 {
@@ -887,13 +895,16 @@ func TestIPPGetPrinterAttributes(t *testing.T) {
 		t.Errorf("sides-default = (%q, %v), want one-sided", v, ok)
 	}
 	colorModes := ippStringsAttr(t, g, "print-color-mode-supported")
-	for _, want := range []string{"auto", "color", "monochrome"} {
+	for _, want := range []string{"color", "monochrome"} {
 		if !ippContainsString(colorModes, want) {
 			t.Errorf("print-color-mode-supported = %v, missing %q", colorModes, want)
 		}
 	}
-	if v, ok := g.Keyword("print-color-mode-default"); !ok || v != "color" {
-		t.Errorf("print-color-mode-default = (%q, %v), want color", v, ok)
+	if ippContainsString(colorModes, "auto") {
+		t.Errorf("print-color-mode-supported = %v, must not advertise auto", colorModes)
+	}
+	if v, ok := g.Keyword("print-color-mode-default"); !ok || v != "monochrome" {
+		t.Errorf("print-color-mode-default = (%q, %v), want monochrome", v, ok)
 	}
 	media := ippStringsAttr(t, g, "media-supported")
 	if !ippContainsString(media, "A4") || !ippContainsString(media, "A3") {
@@ -997,6 +1008,9 @@ func TestIPPGetPrinterAttributes(t *testing.T) {
 	if v, ok := g.Text("printer-info"); !ok || v != "Front office" {
 		t.Errorf("printer-info = (%q, %v), want Front office", v, ok)
 	}
+	if v, ok := g.Text("printer-make-and-model"); !ok || v != "Front office" {
+		t.Errorf("printer-make-and-model = (%q, %v), want Front office", v, ok)
+	}
 	if v, ok := g.Bool("printer-is-accepting-jobs"); !ok || !v {
 		t.Errorf("printer-is-accepting-jobs = (%v, %v), want true", v, ok)
 	}
@@ -1036,8 +1050,8 @@ func TestIPPGetPrinterAttributes(t *testing.T) {
 	if ippContainsString(monoColor, "color") {
 		t.Errorf("mono print-color-mode-supported = %v, must not offer color", monoColor)
 	}
-	if !ippContainsString(monoColor, "monochrome") || !ippContainsString(monoColor, "auto") {
-		t.Errorf("mono print-color-mode-supported = %v, want auto and monochrome", monoColor)
+	if len(monoColor) != 1 || monoColor[0] != "monochrome" {
+		t.Errorf("mono print-color-mode-supported = %v, want only monochrome", monoColor)
 	}
 	if v, ok := mono.Keyword("print-color-mode-default"); !ok || v != "monochrome" {
 		t.Errorf("mono print-color-mode-default = (%q, %v), want monochrome", v, ok)
@@ -1194,8 +1208,7 @@ func TestIPPPrintJobPDFAndOptions(t *testing.T) {
 	}
 
 	// Default format is application/pdf, and with no job template attributes
-	// the printer defaults apply: A4, 1 copy, the printer's colour default,
-	// one-sided.
+	// the printer defaults apply: A4, 1 copy, monochrome, one-sided.
 	rateSafe()
 	httpResp, body, resp := ippDoDoc(t, env, token, ippPrintJobRequest(1, ""), pdf)
 	if httpResp.StatusCode != http.StatusOK {
@@ -1214,8 +1227,10 @@ func TestIPPPrintJobPDFAndOptions(t *testing.T) {
 	if resp.Version != (ipp.Version{Major: 1, Minor: 1}) || resp.RequestID != 1 {
 		t.Errorf("response version %d.%d id %d, want 1.1 id 1", resp.Version.Major, resp.Version.Minor, resp.RequestID)
 	}
-	if bytes.Contains(body, []byte(token)) {
-		t.Error("Print-Job response echoes the address token")
+	// The address token appears only inside job-uri (the printer URI plus the
+	// job id), never anywhere else in the response.
+	if rest := bytes.ReplaceAll(body, []byte(printerURI), nil); bytes.Contains(rest, []byte(token)) {
+		t.Error("Print-Job response echoes the address token outside job-uri")
 	}
 	jobID := ippResponseJobID(t, resp)
 	if jobID != 1 {
@@ -1233,7 +1248,7 @@ func TestIPPPrintJobPDFAndOptions(t *testing.T) {
 	}
 
 	j := env.ippJobByID(1)
-	wantOpts := protocol.Options{Paper: protocol.PaperA4, Copies: 1, Color: true}
+	wantOpts := protocol.Options{Paper: protocol.PaperA4, Copies: 1, Color: false}
 	if j.Options != wantOpts {
 		t.Errorf("stored options = %+v, want %+v", j.Options, wantOpts)
 	}
@@ -1308,7 +1323,8 @@ func TestIPPPrintJobPDFAndOptions(t *testing.T) {
 		t.Errorf("explicit job pages = %d total %d, want 1/3", j.Pages, j.TotalPages)
 	}
 
-	// media-col with a media-size-name keyword.
+	// media-col with a media-size-name keyword. print-color-mode auto is not
+	// advertised and is treated as monochrome.
 	rateSafe()
 	colName := ippCollectionBody(
 		ippCollectionMember(ipp.TagKeyword, "media-size-name", []byte("iso_a3_297x420mm")),
@@ -1319,7 +1335,7 @@ func TestIPPPrintJobPDFAndOptions(t *testing.T) {
 	), makeTestPDF(1))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 	j = env.ippJobByID(ippResponseJobID(t, resp))
-	wantOpts = protocol.Options{Paper: protocol.PaperA3, Copies: 1, Color: true}
+	wantOpts = protocol.Options{Paper: protocol.PaperA3, Copies: 1, Color: false}
 	if j.Options != wantOpts {
 		t.Errorf("media-col name options = %+v, want %+v", j.Options, wantOpts)
 	}
@@ -1334,7 +1350,7 @@ func TestIPPPrintJobPDFAndOptions(t *testing.T) {
 	), makeTestPDF(1))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 	j = env.ippJobByID(ippResponseJobID(t, resp))
-	wantOpts = protocol.Options{Paper: protocol.PaperA4, Copies: 1, Color: true}
+	wantOpts = protocol.Options{Paper: protocol.PaperA4, Copies: 1, Color: false}
 	if j.Options != wantOpts {
 		t.Errorf("media-col dimensions options = %+v, want %+v", j.Options, wantOpts)
 	}
@@ -1360,6 +1376,17 @@ func TestIPPPrintJobPDFAndOptions(t *testing.T) {
 	// The marker PDF parses with the same page count as the plain one.
 	if j := env.ippJobByID(ippResponseJobID(t, resp)); j.Pages != 1 {
 		t.Errorf("marker PDF pages = %d, want 1", j.Pages)
+	}
+
+	// print-color-mode auto is not advertised, is accepted, and is treated
+	// as monochrome, also on the monochrome printer.
+	rateSafe()
+	_, _, resp = ippDoDoc(t, env, monoToken, ippPrintJobRequest(8, "application/pdf",
+		ippReqKeyword("print-color-mode", "auto"),
+	), makeTestPDF(1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if j := env.ippJobByID(ippResponseJobID(t, resp)); j.Options.Color {
+		t.Errorf("auto print-color-mode stored options = %+v, want monochrome", j.Options)
 	}
 
 	before := env.ippSnapshot()
@@ -1450,8 +1477,8 @@ func TestIPPPrintJobPWGRaster(t *testing.T) {
 	if j.Pages != 1 || j.TotalPages != 1 {
 		t.Errorf("sRGB raster pages = %d total %d, want 1/1", j.Pages, j.TotalPages)
 	}
-	if j.Options != (protocol.Options{Paper: protocol.PaperA4, Copies: 1, Color: true}) {
-		t.Errorf("sRGB raster options = %+v, want A4 1 colour", j.Options)
+	if j.Options != (protocol.Options{Paper: protocol.PaperA4, Copies: 1, Color: false}) {
+		t.Errorf("sRGB raster options = %+v, want A4 1 monochrome", j.Options)
 	}
 	blob, err := os.ReadFile(filepath.Join(env.dir, "files", j.FileID+".pdf"))
 	if err != nil {
@@ -1468,7 +1495,8 @@ func TestIPPPrintJobPWGRaster(t *testing.T) {
 	}
 	env.ippAssertNoTempFiles()
 
-	// Two pages with two-sided printing: total pages counts copies too.
+	// Two pages with two-sided printing: total pages counts copies too. The
+	// second page is the back side, converted into the same PDF.
 	clock.Tick(2 * time.Minute)
 	twoPages := ippRasterStream(ippRasterTinySRGBPage(2), ippRasterTinySRGBPage(2))
 	_, _, resp = ippDoDoc(t, env, token, ippPrintJobRequest(2, "image/pwg-raster",
@@ -1483,6 +1511,14 @@ func TestIPPPrintJobPWGRaster(t *testing.T) {
 	if !j.Options.Duplex || j.Options.Copies != 2 {
 		t.Errorf("two-page raster options = %+v, want duplex and 2 copies", j.Options)
 	}
+	twoBlob, err := os.ReadFile(filepath.Join(env.dir, "files", j.FileID+".pdf"))
+	if err != nil {
+		t.Fatalf("read converted two-sided blob error = %v", err)
+	}
+	if n, err := protocol.CountPages(twoBlob); err != nil || n != 2 {
+		t.Errorf("converted two-sided PDF pages = (%d, %v), want 2", n, err)
+	}
+	env.ippAssertNoTempFiles()
 
 	// sGray on the monochrome printer.
 	clock.Tick(2 * time.Minute)
@@ -1617,7 +1653,7 @@ func TestIPPCreateJobSendDocument(t *testing.T) {
 		t.Fatalf("stored jobs after Send-Document = %d, want 1", len(jobs))
 	}
 	j := env.ippJobByID(1)
-	wantOpts := protocol.Options{Paper: protocol.PaperA4, Copies: 2, Color: true, Duplex: true}
+	wantOpts := protocol.Options{Paper: protocol.PaperA4, Copies: 2, Color: false, Duplex: true}
 	if j.Options != wantOpts {
 		t.Errorf("Send-Document options = %+v, want %+v", j.Options, wantOpts)
 	}
@@ -2744,6 +2780,263 @@ func TestIPPProtocolErrors(t *testing.T) {
 	env.ippAssertNoStoredJob("protocol error requests")
 	if snap := env.ippSnapshot(); snap.replays != 0 || snap.pending != 0 || snap.nextID != 1 {
 		t.Errorf("protocol error requests changed IPP state: %+v", snap)
+	}
+	env.ippAssertNoTempFiles()
+}
+
+// TestIPPWindows10Sequence follows the request sequence Windows 10 sends with
+// the inbox IPP class driver, hand-built with sample Harbour House names:
+// Get-Printer-Attributes (with and without requested-attributes and
+// document-format), Validate-Job, Create-Job with the Windows job template
+// attributes, Send-Document carrying a PDF, then Get-Job-Attributes.
+func TestIPPWindows10Sequence(t *testing.T) {
+	env, clock := newIPPClockEnv(t, nil)
+	token := env.ippNewAddress("member-001", "harbour-front")
+	printerURI := "https://prints.harbour-house.example/print/" + token
+	const (
+		sampleUser = "Harbour House user"
+		sampleJob  = "Harbour House quarterly report"
+		sampleDoc  = "Harbour House quarterly report.pdf"
+	)
+	pdf := makeTestPDF(3)
+
+	// Get-Printer-Attributes with document-format and no requested-attributes.
+	_, _, resp := ippDo(t, env, token, ippRequest(ipp.OpGetPrinterAttributes, 1,
+		ippGroup(ipp.DelimiterOperation, ippOpAttrs(
+			ippReqMime("document-format", "application/pdf"),
+			ippReqName("requesting-user-name", sampleUser),
+		)...)))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	g := ippPrinterGroup(t, resp)
+	if v, ok := g.Get("printer-name").StringValue(); !ok || v != "Front office" {
+		t.Errorf("printer-name = (%q, %v), want Front office", v, ok)
+	}
+
+	// Get-Printer-Attributes with requested-attributes.
+	_, _, resp = ippDo(t, env, token, ippRequest(ipp.OpGetPrinterAttributes, 2,
+		ippGroup(ipp.DelimiterOperation, ippOpAttrs(
+			ippReqKeyword("requested-attributes", "printer-description", "job-template"),
+			ippReqMime("document-format", "application/pdf"),
+		)...)))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	g = ippPrinterGroup(t, resp)
+	for _, name := range []string{"document-format-supported", "sides-supported", "media-col-database", "print-color-mode-supported"} {
+		if g.Get(name) == nil {
+			t.Errorf("Get-Printer-Attributes missing %q", name)
+		}
+	}
+
+	jobAttrs := []ipp.Attribute{
+		ippReqName("job-name", sampleJob),
+		ippReqInteger("copies", 2),
+		ippReqAttr(ipp.TagBegCollection, "media-col", ippCollectionBody(
+			ippCollectionMemberCollection("media-size", ippMediaSizeBody(protocol.PaperA4)),
+			ippCollectionMember(ipp.TagKeyword, "media-type", []byte("stationery")),
+			ippCollectionMember(ipp.TagKeyword, "media-source", []byte("auto")),
+		)),
+		ippReqKeyword("print-color-mode", "monochrome"),
+		ippReqAttr(ipp.TagEnum, "print-quality", ippIntValue(4)),
+		ippReqKeyword("sides", "one-sided"),
+		ippReqResolution("printer-resolution", 600, 600, 3),
+		ippReqKeyword("multiple-document-handling", "separate-documents-uncollated-copies"),
+	}
+
+	// Validate-Job accepts the whole job template without creating anything.
+	_, _, resp = ippDo(t, env, token, ippRequest(ipp.OpValidateJob, 3,
+		ippGroup(ipp.DelimiterOperation, ippOpAttrs(
+			ippReqMime("document-format", "application/pdf"),
+			ippReqName("requesting-user-name", sampleUser),
+		)...),
+		ippGroup(ipp.DelimiterJob, jobAttrs...)))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	env.ippAssertNoStoredJob("Windows 10 Validate-Job")
+
+	// Create-Job reserves the job; nothing is queued until Send-Document.
+	_, _, resp = ippDo(t, env, token, ippRequest(ipp.OpCreateJob, 4,
+		ippGroup(ipp.DelimiterOperation, ippOpAttrs(
+			ippReqMime("document-format", "application/pdf"),
+			ippReqName("requesting-user-name", sampleUser),
+		)...),
+		ippGroup(ipp.DelimiterJob, jobAttrs...)))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 1 {
+		t.Fatalf("Windows 10 Create-Job job-id = %d, want 1", id)
+	}
+	env.ippAssertNoStoredJob("Windows 10 Create-Job")
+	if snap := env.ippSnapshot(); snap.pending != 1 || snap.replays != 1 || snap.nextID != 2 {
+		t.Errorf("after Windows 10 Create-Job snapshot = %+v", snap)
+	}
+
+	// Send-Document with last-document=true completes the job.
+	_, _, resp = ippDoDoc(t, env, token, ippRequest(ipp.OpSendDocument, 5,
+		ippGroup(ipp.DelimiterOperation, ippOpAttrs(
+			ippReqInteger("job-id", 1),
+			ippReqBool("last-document", true),
+			ippReqMime("document-format", "application/pdf"),
+			ippReqName("requesting-user-name", sampleUser),
+			ippReqName("document-name", sampleDoc),
+		)...)), pdf)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 1 {
+		t.Errorf("Windows 10 Send-Document job-id = %d, want 1", id)
+	}
+	if uri := ippResponseJobURI(t, resp); uri != printerURI+"/1" {
+		t.Errorf("Windows 10 Send-Document job-uri = %q, want %q", uri, printerURI+"/1")
+	}
+	j := env.ippJobByID(1)
+	wantOpts := protocol.Options{Paper: protocol.PaperA4, Copies: 2, Color: false, Duplex: false}
+	if j.Options != wantOpts {
+		t.Errorf("Windows 10 job options = %+v, want %+v", j.Options, wantOpts)
+	}
+	if j.Pages != 3 || j.TotalPages != 6 {
+		t.Errorf("Windows 10 job pages = %d total %d, want 3/6", j.Pages, j.TotalPages)
+	}
+	if j.Person != "member-001" || j.Printer != "harbour-front" {
+		t.Errorf("Windows 10 job owner/printer = %q/%q, want member-001/harbour-front", j.Person, j.Printer)
+	}
+	if snap := env.ippSnapshot(); snap.pending != 0 || snap.jobs != 1 || snap.files != 1 {
+		t.Errorf("after Windows 10 Send-Document snapshot = %+v", snap)
+	}
+
+	// Get-Job-Attributes.
+	clock.Tick(time.Second)
+	_, _, resp = ippDo(t, env, token, ippGetJobRequest(6, 1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	jg := ippJobGroup(t, resp)
+	if v, ok := jg.Get("job-name").StringValue(); !ok || v != "job" {
+		t.Errorf("Windows 10 job-name = (%q, %v), want job", v, ok)
+	}
+	if v, ok := jg.Enum("job-state"); !ok || v != 3 {
+		t.Errorf("Windows 10 job-state = (%d, %v), want 3", v, ok)
+	}
+
+	// Sample client names never appear in responses or logs.
+	logs := env.logs.String()
+	for _, secret := range []string{token, sampleUser, sampleJob, sampleDoc, "member-001"} {
+		if strings.Contains(logs, secret) {
+			t.Errorf("service logs contain private value %q", secret)
+		}
+	}
+	env.ippAssertNoTempFiles()
+}
+
+// TestIPPWindows11Sequence covers the Windows 11 differences: the job carries
+// orientation-requested (standard values 3 to 6) and no
+// multiple-document-handling, and both are tolerated.
+func TestIPPWindows11Sequence(t *testing.T) {
+	env, clock := newIPPClockEnv(t, nil)
+	token := env.ippNewAddress("member-001", "harbour-front")
+	printerURI := "https://prints.harbour-house.example/print/" + token
+	const sampleUser = "Harbour House staff"
+	for i, orientation := range []int32{3, 6} {
+		reqID := int32(i*2 + 1)
+		_, _, resp := ippDo(t, env, token, ippRequest(ipp.OpCreateJob, reqID,
+			ippGroup(ipp.DelimiterOperation, ippOpAttrs(
+				ippReqMime("document-format", "application/pdf"),
+				ippReqName("requesting-user-name", sampleUser),
+				ippReqName("job-name", "Harbour House memo"),
+			)...),
+			ippGroup(ipp.DelimiterJob,
+				ippReqInteger("copies", 1),
+				ippReqAttr(ipp.TagBegCollection, "media-col", ippCollectionBody(
+					ippCollectionMemberCollection("media-size", ippMediaSizeBody(protocol.PaperA4)),
+				)),
+				ippReqKeyword("print-color-mode", "color"),
+				ippReqAttr(ipp.TagEnum, "orientation-requested", ippIntValue(orientation)),
+			)))
+		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+		jobID := ippResponseJobID(t, resp)
+		_, _, resp = ippDoDoc(t, env, token, ippRequest(ipp.OpSendDocument, reqID+1,
+			ippGroup(ipp.DelimiterOperation, ippOpAttrs(
+				ippReqInteger("job-id", jobID),
+				ippReqBool("last-document", true),
+				ippReqMime("document-format", "application/pdf"),
+			)...)), makeTestPDF(1))
+		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+		if id := ippResponseJobID(t, resp); id != jobID {
+			t.Errorf("orientation %d: Send-Document job-id = %d, want %d", orientation, id, jobID)
+		}
+		if uri := ippResponseJobURI(t, resp); uri != printerURI+"/"+strconv.Itoa(int(jobID)) {
+			t.Errorf("orientation %d: job-uri = %q", orientation, uri)
+		}
+		j := env.ippJobByID(jobID)
+		if j.Options != (protocol.Options{Paper: protocol.PaperA4, Copies: 1, Color: true}) {
+			t.Errorf("orientation %d: options = %+v, want A4 1 colour", orientation, j.Options)
+		}
+		clock.Tick(2 * time.Minute)
+	}
+	logs := env.logs.String()
+	for _, secret := range []string{token, sampleUser, "member-001"} {
+		if strings.Contains(logs, secret) {
+			t.Errorf("service logs contain private value %q", secret)
+		}
+	}
+	env.ippAssertNoTempFiles()
+}
+
+// TestIPPMacSequence follows a hand-built macOS AirPrint style sequence with
+// sample Harbour House names: Get-Printer-Attributes with requested-attributes
+// all, Validate-Job, then Print-Job with a PDF and job template attributes.
+func TestIPPMacSequence(t *testing.T) {
+	env, clock := newIPPClockEnv(t, nil)
+	token := env.ippNewAddress("member-001", "harbour-front")
+	printerURI := "https://prints.harbour-house.example/print/" + token
+	const (
+		sampleUser = "Harbour House designer"
+		sampleJob  = "Harbour House poster"
+	)
+	pdf := makeTestPDF(2)
+
+	_, _, resp := ippDo(t, env, token, ippGetPrinterRequest(1, "all"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	ippPrinterGroup(t, resp)
+
+	jobAttrs := []ipp.Attribute{
+		ippReqName("job-name", sampleJob),
+		ippReqInteger("copies", 2),
+		ippReqAttr(ipp.TagBegCollection, "media-col", ippCollectionBody(
+			ippCollectionMemberCollection("media-size", ippMediaSizeBody(protocol.PaperA3)),
+			ippCollectionMember(ipp.TagKeyword, "media-type", []byte("stationery")),
+		)),
+		ippReqKeyword("sides", "two-sided-long-edge"),
+		ippReqKeyword("print-color-mode", "color"),
+	}
+	_, _, resp = ippDo(t, env, token, ippRequest(ipp.OpValidateJob, 2,
+		ippGroup(ipp.DelimiterOperation, ippOpAttrs(
+			ippReqMime("document-format", "application/pdf"),
+			ippReqName("requesting-user-name", sampleUser),
+		)...),
+		ippGroup(ipp.DelimiterJob, jobAttrs...)))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	env.ippAssertNoStoredJob("Mac Validate-Job")
+
+	_, _, resp = ippDoDoc(t, env, token, ippRequest(ipp.OpPrintJob, 3,
+		ippGroup(ipp.DelimiterOperation, ippOpAttrs(
+			ippReqMime("document-format", "application/pdf"),
+			ippReqName("requesting-user-name", sampleUser),
+		)...),
+		ippGroup(ipp.DelimiterJob, jobAttrs...)), pdf)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 1 {
+		t.Errorf("Mac Print-Job job-id = %d, want 1", id)
+	}
+	if uri := ippResponseJobURI(t, resp); uri != printerURI+"/1" {
+		t.Errorf("Mac Print-Job job-uri = %q, want %q", uri, printerURI+"/1")
+	}
+	j := env.ippJobByID(1)
+	wantOpts := protocol.Options{Paper: protocol.PaperA3, Copies: 2, Color: true, Duplex: true}
+	if j.Options != wantOpts {
+		t.Errorf("Mac job options = %+v, want %+v", j.Options, wantOpts)
+	}
+	if j.Pages != 2 || j.TotalPages != 4 {
+		t.Errorf("Mac job pages = %d total %d, want 2/4", j.Pages, j.TotalPages)
+	}
+	clock.Tick(time.Second)
+	logs := env.logs.String()
+	for _, secret := range []string{token, sampleUser, sampleJob, "member-001"} {
+		if strings.Contains(logs, secret) {
+			t.Errorf("service logs contain private value %q", secret)
+		}
 	}
 	env.ippAssertNoTempFiles()
 }

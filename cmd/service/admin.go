@@ -153,6 +153,10 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	}
 	zoneName := s.timeZoneName
 	loc := s.location
+	companies := make(map[string]string, len(s.peopleOrder))
+	for _, person := range s.peopleOrder {
+		companies[person] = s.companyFor(person)
+	}
 	s.mu.Unlock()
 	if loc == nil {
 		loc = time.UTC
@@ -212,7 +216,12 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 <ul>
 `)
 	for _, person := range s.peopleOrder {
-		b.WriteString("<li>" + html.EscapeString(person) + "</li>\n")
+		company := companies[person]
+		b.WriteString("<li>" + html.EscapeString(person) + " (company: " + html.EscapeString(company) + ")" +
+			"<form method=\"post\" action=\"/admin/people/" + html.EscapeString(person) + "/company\">" +
+			"<input type=\"hidden\" name=\"csrf\" value=\"" + csrf + "\">" +
+			"<label>Company <input name=\"company\" value=\"" + html.EscapeString(company) + "\"></label>" +
+			"<button type=\"submit\">Save company</button></form></li>\n")
 	}
 	b.WriteString(`</ul>
 <h2>Printers</h2>
@@ -317,14 +326,31 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, c := range counts {
 		b.WriteString("<h3>" + html.EscapeString(c.Person) + "</h3>\n")
-		b.WriteString("<p>Pages: " + strconv.Itoa(c.Pages) + ", jobs: " + strconv.Itoa(c.Jobs) + "</p>\n")
+		b.WriteString("<p>Pages: " + strconv.Itoa(c.Pages) +
+			", jobs: " + strconv.Itoa(c.Jobs) +
+			", two-sided sheets: " + strconv.Itoa(c.TwoSidedSheets) +
+			", one-sided sheets: " + strconv.Itoa(c.OneSidedSheets) + "</p>\n")
 		b.WriteString("<ul>\n")
 		for _, sp := range c.Split {
-			b.WriteString("<li>color " + strconv.FormatBool(sp.Color) +
+			b.WriteString("<li>company " + html.EscapeString(sp.Company) +
+				", printer " + html.EscapeString(sp.Printer) +
+				", color " + strconv.FormatBool(sp.Color) +
 				", paper " + html.EscapeString(sp.Paper) +
-				": " + strconv.Itoa(sp.Pages) + " pages, " + strconv.Itoa(sp.Jobs) + " jobs</li>\n")
+				", sides " + html.EscapeString(sp.Sides) +
+				": " + strconv.Itoa(sp.Pages) + " pages" +
+				", " + strconv.Itoa(sp.Jobs) + " jobs" +
+				", " + strconv.Itoa(sp.TwoSidedSheets) + " two-sided sheets" +
+				", " + strconv.Itoa(sp.OneSidedSheets) + " one-sided sheets</li>\n")
 		}
 		b.WriteString("</ul>\n")
+		for _, d := range c.Days {
+			b.WriteString("<h4>" + html.EscapeString(d.Date) + "</h4>\n")
+			writeAdminCountBucket(&b, d.countBucket)
+		}
+		for _, w := range c.Weeks {
+			b.WriteString("<h4>Week " + html.EscapeString(w.WeekStart) + " to " + html.EscapeString(w.WeekEnd) + "</h4>\n")
+			writeAdminCountBucket(&b, w.countBucket)
+		}
 	}
 	b.WriteString("<h2>Personal printer addresses</h2>\n<ul>\n")
 	activeAddress := make(map[string]bool)
@@ -378,6 +404,25 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	}
 	b.WriteString("</body>\n</html>\n")
 	writeHTML(w, http.StatusOK, b.String())
+}
+
+func writeAdminCountBucket(b *strings.Builder, c countBucket) {
+	b.WriteString("<p>Pages: " + strconv.Itoa(c.Pages) +
+		", jobs: " + strconv.Itoa(c.Jobs) +
+		", two-sided sheets: " + strconv.Itoa(c.TwoSidedSheets) +
+		", one-sided sheets: " + strconv.Itoa(c.OneSidedSheets) + "</p><ul>\n")
+	for _, sp := range c.Split {
+		b.WriteString("<li>company " + html.EscapeString(sp.Company) +
+			", printer " + html.EscapeString(sp.Printer) +
+			", paper " + html.EscapeString(sp.Paper) +
+			", color " + strconv.FormatBool(sp.Color) +
+			", sides " + html.EscapeString(sp.Sides) +
+			": " + strconv.Itoa(sp.Pages) + " pages" +
+			", " + strconv.Itoa(sp.Jobs) + " jobs" +
+			", " + strconv.Itoa(sp.TwoSidedSheets) + " two-sided sheets" +
+			", " + strconv.Itoa(sp.OneSidedSheets) + " one-sided sheets</li>\n")
+	}
+	b.WriteString("</ul>\n")
 }
 
 func (s *Service) printerLabel(id string) string {
@@ -446,6 +491,10 @@ func (s *Service) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
 func (s *Service) handleAdminPeoplePath(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/admin/people/")
 	parts := strings.Split(rest, "/")
+	if len(parts) == 2 && parts[0] != "" && parts[1] == "company" {
+		s.handleAdminCompany(w, r)
+		return
+	}
 	createLink := len(parts) == 2 && parts[0] != "" && parts[1] == "links"
 	withdrawLink := len(parts) == 4 && parts[0] != "" && parts[1] == "links" && parts[2] != "" && parts[3] == "withdraw"
 	createAddr := len(parts) == 2 && parts[0] != "" && parts[1] == "addresses"
@@ -564,6 +613,44 @@ func (s *Service) handleAdminPeoplePath(w http.ResponseWriter, r *http.Request) 
 	link.Withdrawn = true
 	if err := s.saveLinksLocked(); err != nil {
 		link.Withdrawn = wasWithdrawn
+		s.mu.Unlock()
+		writePlain(w, http.StatusInternalServerError, "Something went wrong.")
+		return
+	}
+	s.mu.Unlock()
+	w.Header().Set("Location", "/admin")
+	w.WriteHeader(http.StatusSeeOther)
+}
+
+func (s *Service) handleAdminCompany(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writePlain(w, http.StatusMethodNotAllowed, "That method is not allowed here.")
+		return
+	}
+	if _, ok := s.adminPostOK(w, r); !ok {
+		return
+	}
+	person := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/admin/people/"), "/company")
+	if person == "" || strings.Contains(person, "/") || !s.peopleSet[person] {
+		writePlain(w, http.StatusNotFound, "That person was not found.")
+		return
+	}
+	company := r.PostForm.Get("company")
+	if !validCompany(company) {
+		writePlain(w, http.StatusBadRequest, "That company is not valid.")
+		return
+	}
+	s.mu.Lock()
+	old, had := s.companyOverrides[person]
+	// Keep an explicit empty value so it overrides a company from config
+	// after restart.
+	s.companyOverrides[person] = company
+	if err := s.saveSettingsLocked(); err != nil {
+		if had {
+			s.companyOverrides[person] = old
+		} else {
+			delete(s.companyOverrides, person)
+		}
 		s.mu.Unlock()
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.")
 		return

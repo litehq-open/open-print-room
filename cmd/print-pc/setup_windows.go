@@ -282,11 +282,30 @@ func registerAppWith(ctx context.Context, runner commandRunner, version, directo
 	return nil
 }
 
+// exitCodeError is implemented by failed command errors, including
+// *exec.ExitError, so a missing registry key can be told apart from a real
+// failure.
+type exitCodeError interface {
+	ExitCode() int
+}
+
+// registryKeyMissing reports whether a reg.exe query failed only because the
+// key is absent. reg.exe exits 1 when the key is not found; any other failure,
+// such as access denied (exit 5), is a real error.
+func registryKeyMissing(err error) bool {
+	var exitErr exitCodeError
+	if !errors.As(err, &exitErr) {
+		return false
+	}
+	return exitErr.ExitCode() == 1
+}
+
 func removeAppRegistration(ctx context.Context, runner commandRunner) error {
 	if _, err := runner(ctx, "reg.exe", "query", uninstallRegistryKey); err != nil {
-		// reg.exe exits non-zero when the key is absent, and its message text
-		// is translated on non-English Windows, so trust the exit status.
-		return nil
+		if registryKeyMissing(err) {
+			return nil
+		}
+		return errors.New("cannot check Open Print Room in Installed apps")
 	}
 	if _, err := runner(ctx, "reg.exe", "delete", uninstallRegistryKey, "/f"); err != nil {
 		return errors.New("cannot remove Open Print Room from Installed apps")

@@ -16,6 +16,18 @@ import (
 	"unsafe"
 )
 
+type fakeExitError struct {
+	code int
+}
+
+func (e fakeExitError) Error() string {
+	return fmt.Sprintf("exit status %d", e.code)
+}
+
+func (e fakeExitError) ExitCode() int {
+	return e.code
+}
+
 func TestRegisterAppWritesInstalledAppsEntry(t *testing.T) {
 	var calls [][]string
 	runner := func(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -99,13 +111,30 @@ func TestRemoveAppRegistration(t *testing.T) {
 			t.Fatalf("unexpected registry call for a missing key: %s %v", name, args)
 		}
 		// Localised text, as on a non-English Windows.
-		return []byte("ERROR: Der angegebene Registrierungsschlüssel wurde nicht gefunden."), errors.New("exit status 1")
+		return []byte("ERROR: Der angegebene Registrierungsschlüssel wurde nicht gefunden."), fakeExitError{code: 1}
 	}
 	if err := removeAppRegistration(context.Background(), missing); err != nil {
 		t.Fatalf("missing registry key should be treated as removed: %v", err)
 	}
 	if missingCalls != 1 {
 		t.Errorf("missing key calls = %d, want 1 query and no delete", missingCalls)
+	}
+
+	for _, code := range []int{2, 5} {
+		queryCalls := 0
+		queryFailed := func(_ context.Context, name string, args ...string) ([]byte, error) {
+			queryCalls++
+			if name != "reg.exe" || len(args) != 2 || args[0] != "query" || args[1] != uninstallRegistryKey {
+				t.Fatalf("unexpected registry call when query exits %d: %s %v", code, name, args)
+			}
+			return []byte("ERROR: Access is denied."), fakeExitError{code: code}
+		}
+		if err := removeAppRegistration(context.Background(), queryFailed); err == nil {
+			t.Fatalf("registry query exiting %d was treated as a missing key", code)
+		}
+		if queryCalls != 1 {
+			t.Errorf("query exit %d calls = %d, want 1 query and no delete", code, queryCalls)
+		}
 	}
 
 	denied := func(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -354,6 +383,138 @@ func TestUninstallAllStopsWhenServiceRemovalFails(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dataRoot, "print-pc.json")); err != nil {
 		t.Fatalf("data was removed although the service removal failed: %v", err)
+	}
+}
+
+func TestUninstallAllContinuesWhenRegistryKeyIsMissing(t *testing.T) {
+	programData := t.TempDir()
+	t.Setenv("ProgramData", programData)
+	oldInstallDir := installDir
+	t.Cleanup(func() { installDir = oldInstallDir })
+	installRoot := filepath.Join(t.TempDir(), "Program Files", "Open Print Room")
+	installDir = installRoot
+	if err := os.MkdirAll(installRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(installRoot, "print-pc.exe")
+	if err := os.WriteFile(exe, []byte("program"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dataRoot := filepath.Join(programData, "Open Print Room")
+	if err := os.MkdirAll(dataRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataRoot, "print-pc.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldRunner := runWindowsCommand
+	t.Cleanup(func() { runWindowsCommand = oldRunner })
+	registryDeletes := 0
+	runWindowsCommand = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		switch {
+		case name == "sc.exe" && len(args) > 0 && args[0] == "query":
+			return []byte("FAILED 1060: The specified service does not exist as an installed service."), errors.New("exit status 1060")
+		case name == "reg.exe" && len(args) > 0 && args[0] == "query":
+			return []byte("ERROR: The system was unable to find the specified registry key or value."), fakeExitError{code: 1}
+		case name == "reg.exe" && len(args) > 0 && args[0] == "delete":
+			registryDeletes++
+			return nil, nil
+		}
+		return nil, nil
+	}
+	oldExecutable := executablePath
+	t.Cleanup(func() { executablePath = oldExecutable })
+	executablePath = func() (string, error) { return exe, nil }
+	oldSelfDelete := startSelfDelete
+	t.Cleanup(func() { startSelfDelete = oldSelfDelete })
+	selfDeleteCalled := false
+	startSelfDelete = func(exePath, dir string) error {
+		selfDeleteCalled = true
+		return nil
+	}
+
+	if err := uninstallAllWith(context.Background(), true); err != nil {
+		t.Fatalf("missing registry key stopped uninstall: %v", err)
+	}
+	if registryDeletes != 0 {
+		t.Errorf("registry delete calls = %d, want 0", registryDeletes)
+	}
+	if _, err := os.Stat(dataRoot); !os.IsNotExist(err) {
+		t.Fatalf("data folder remains after uninstall: %v", err)
+	}
+	if _, err := os.Stat(exe); err != nil {
+		t.Fatalf("running program was removed before self-delete: %v", err)
+	}
+	if !selfDeleteCalled {
+		t.Error("self delete was not scheduled")
+	}
+}
+
+func TestUninstallAllStopsWhenRegistryQueryFails(t *testing.T) {
+	programData := t.TempDir()
+	t.Setenv("ProgramData", programData)
+	oldInstallDir := installDir
+	t.Cleanup(func() { installDir = oldInstallDir })
+	installRoot := filepath.Join(t.TempDir(), "Program Files", "Open Print Room")
+	installDir = installRoot
+	if err := os.MkdirAll(installRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(installRoot, "print-pc.exe")
+	oldExe := filepath.Join(installRoot, "print-pc.old.exe")
+	for _, path := range []string{exe, oldExe} {
+		if err := os.WriteFile(path, []byte("program"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dataRoot := filepath.Join(programData, "Open Print Room")
+	if err := os.MkdirAll(dataRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dataFile := filepath.Join(dataRoot, "print-pc.json")
+	if err := os.WriteFile(dataFile, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldRunner := runWindowsCommand
+	t.Cleanup(func() { runWindowsCommand = oldRunner })
+	registryDeleted := false
+	runWindowsCommand = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		switch {
+		case name == "sc.exe" && len(args) > 0 && args[0] == "query":
+			return []byte("FAILED 1060: The specified service does not exist as an installed service."), errors.New("exit status 1060")
+		case name == "reg.exe" && len(args) > 0 && args[0] == "query":
+			return []byte("ERROR: Access is denied."), fakeExitError{code: 5}
+		case name == "reg.exe" && len(args) > 0 && args[0] == "delete":
+			registryDeleted = true
+			return nil, nil
+		}
+		return nil, nil
+	}
+	oldExecutable := executablePath
+	t.Cleanup(func() { executablePath = oldExecutable })
+	executablePath = func() (string, error) { return exe, nil }
+	oldSelfDelete := startSelfDelete
+	t.Cleanup(func() { startSelfDelete = oldSelfDelete })
+	selfDeleteCalled := false
+	startSelfDelete = func(exePath, dir string) error {
+		selfDeleteCalled = true
+		return nil
+	}
+
+	err := uninstallAllWith(context.Background(), true)
+	if err == nil {
+		t.Fatal("uninstall succeeded although the registry query was denied")
+	}
+	if registryDeleted {
+		t.Error("registry entry was deleted although its query failed")
+	}
+	if selfDeleteCalled {
+		t.Error("self delete was scheduled although the registry query failed")
+	}
+	for _, path := range []string{dataFile, exe, oldExe} {
+		if _, statErr := os.Stat(path); statErr != nil {
+			t.Errorf("uninstall removed %s although the registry query failed: %v", path, statErr)
+		}
 	}
 }
 

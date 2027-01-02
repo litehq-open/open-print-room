@@ -63,16 +63,15 @@ type ippReplayRecord struct {
 }
 
 // ippPendingJob is a Create-Job job that is waiting for its one document.
-// Pending jobs are not queued, have no stored document and are not persisted
-// across a restart.
+// Pending jobs are not queued and have no stored document.
 type ippPendingJob struct {
-	JobID     int32
-	Person    string
-	PrinterID string
-	TokenHash string
-	Options   protocol.Options
-	Format    string
-	ExpiresAt time.Time
+	JobID     int32            `json:"job_id"`
+	Person    string           `json:"person"`
+	PrinterID string           `json:"printer_id"`
+	TokenHash string           `json:"token_hash"`
+	Options   protocol.Options `json:"options"`
+	Format    string           `json:"format"`
+	ExpiresAt time.Time        `json:"expires_at"`
 }
 
 // ippRateCounter is one fixed-window counter per address token hash.
@@ -81,13 +80,14 @@ type ippRateCounter struct {
 	Count int
 }
 
-// ippStoredState is the on-disk IPP state: the next job id, the mapping from
-// stored job records to IPP job ids and the replay records. It never holds a
-// token, a document name or document content.
+// ippStoredState is the on-disk IPP state: the next job id, job-id mappings,
+// replay records and pending reservations. It never holds a token, document
+// name or document content.
 type ippStoredState struct {
 	NextJobID int32              `json:"next_job_id"`
 	JobIDs    map[string]int32   `json:"job_ids"`
 	Replays   []*ippReplayRecord `json:"replays"`
+	Pending   []*ippPendingJob   `json:"pending,omitempty"`
 }
 
 // ippReply is an IPP response under construction. It is written after all
@@ -345,12 +345,36 @@ func (s *Service) loadIPPState() error {
 		s.ippIDToRec[id] = recID
 	}
 	now := s.now()
+	for _, p := range state.Pending {
+		if p == nil || p.JobID <= 0 || p.Person == "" || p.PrinterID == "" || p.TokenHash == "" || !now.Before(p.ExpiresAt) {
+			continue
+		}
+		if _, exists := s.ippPending[p.JobID]; !exists {
+			cp := *p
+			s.ippPending[p.JobID] = &cp
+		}
+		if p.JobID >= s.ippNextJobID {
+			s.ippNextJobID = p.JobID + 1
+		}
+	}
+	for id := range s.ippPending {
+		if _, completed := s.ippIDToRec[id]; completed {
+			delete(s.ippPending, id)
+		}
+	}
 	for _, r := range state.Replays {
 		if r == nil || r.Identity == "" || r.JobID <= 0 || !now.Before(r.Exp) {
 			continue
 		}
 		if r.JobID >= s.ippNextJobID {
 			s.ippNextJobID = r.JobID + 1
+		}
+		if r.RecordID != "" {
+			if _, ok := s.jobs[r.RecordID]; !ok {
+				continue
+			}
+		} else if _, ok := s.ippPending[r.JobID]; !ok {
+			continue
 		}
 		if _, dup := s.ippReplays[r.Identity]; dup {
 			continue
@@ -362,6 +386,11 @@ func (s *Service) loadIPPState() error {
 }
 
 func (s *Service) saveIPPStateLocked() error {
+	if s.saveIPPStateHook != nil {
+		if err := s.saveIPPStateHook(); err != nil {
+			return err
+		}
+	}
 	state := ippStoredState{
 		NextJobID: s.ippNextJobID,
 		JobIDs:    make(map[string]int32, len(s.ippJobIDs)),
@@ -372,6 +401,11 @@ func (s *Service) saveIPPStateLocked() error {
 	state.Replays = make([]*ippReplayRecord, 0, len(s.ippReplays))
 	for _, r := range s.ippReplays {
 		state.Replays = append(state.Replays, r)
+	}
+	state.Pending = make([]*ippPendingJob, 0, len(s.ippPending))
+	for _, p := range s.ippPending {
+		cp := *p
+		state.Pending = append(state.Pending, &cp)
 	}
 	sort.Slice(state.Replays, func(i, j int) bool {
 		return state.Replays[i].Identity < state.Replays[j].Identity
@@ -390,6 +424,11 @@ func (s *Service) sweepIPPStateLocked(now time.Time) {
 	for id, p := range s.ippPending {
 		if !now.Before(p.ExpiresAt) {
 			delete(s.ippPending, id)
+			for identity, replay := range s.ippReplays {
+				if replay != nil && replay.RecordID == "" && replay.JobID == id {
+					delete(s.ippReplays, identity)
+				}
+			}
 		}
 	}
 	for key, w := range s.ippRate {
@@ -484,9 +523,9 @@ func (s *Service) addIPPReplayLocked(rec *ippReplayRecord, now time.Time) {
 	s.trimIPPReplaysLocked(now)
 }
 
-// ippReplayIdentity identifies one logical request: address token hash,
-// operation, request-id and, for Send-Document, the reserved job-id.
-func ippReplayIdentity(op ipp.OperationID, tokenHash string, requestID int32, extra string) string {
+// ippReplayIdentity identifies one logical request by address, operation and
+// request-id. Request content and job-id belong in the replay key.
+func ippReplayIdentity(op ipp.OperationID, tokenHash string, requestID int32) string {
 	h := sha256.New()
 	h.Write([]byte("open-print-room-ipp-replay\x00"))
 	h.Write([]byte{byte(op >> 8), byte(op), 0})
@@ -494,13 +533,12 @@ func ippReplayIdentity(op ipp.OperationID, tokenHash string, requestID int32, ex
 	h.Write([]byte{0})
 	h.Write([]byte(strconv.FormatInt(int64(requestID), 10)))
 	h.Write([]byte{0})
-	h.Write([]byte(extra))
 	return hex.EncodeToString(h.Sum(nil))
 }
 
 // ippReplayKey identifies the content of one logical request: the identity
 // plus the document digest, the resolved options and the document format.
-func ippReplayKey(identity string, docSum []byte, opts protocol.Options, format string) string {
+func ippReplayKey(identity string, docSum []byte, opts protocol.Options, format, extra string) string {
 	h := sha256.New()
 	h.Write([]byte("open-print-room-ipp-key\x00"))
 	h.Write([]byte(identity))
@@ -508,6 +546,8 @@ func ippReplayKey(identity string, docSum []byte, opts protocol.Options, format 
 	h.Write(docSum)
 	h.Write([]byte{0})
 	h.Write([]byte(format))
+	h.Write([]byte{0})
+	h.Write([]byte(extra))
 	h.Write([]byte{0})
 	h.Write([]byte(opts.Paper))
 	h.Write([]byte{0})
@@ -558,8 +598,8 @@ func (s *Service) ippPrintJob(req *ipp.Request, doc io.Reader, ctx *ippRequestCo
 	if st != ipp.StatusSuccessfulOK {
 		return ippErrorReply(st)
 	}
-	identity := ippReplayIdentity(req.Operation, ctx.tokenHash, req.RequestID, "")
-	key := ippReplayKey(identity, docSum, resolved.Options, resolved.Format)
+	identity := ippReplayIdentity(req.Operation, ctx.tokenHash, req.RequestID)
+	key := ippReplayKey(identity, docSum, resolved.Options, resolved.Format, "")
 
 	return s.withIPPLock(func(now time.Time) ippReply {
 		if rec := s.findIPPReplayLocked(identity, now); rec != nil {
@@ -572,23 +612,16 @@ func (s *Service) ippPrintJob(req *ipp.Request, doc io.Reader, ctx *ippRequestCo
 		if err != nil {
 			return ippErrorReply(ipp.StatusServerErrorInternalError)
 		}
-		j, _, err := s.createJob(ctx.person, "", "", ctx.printer.ID, resolved.Options, pages, pdf)
-		if err != nil {
-			return ippErrorReply(ipp.StatusServerErrorInternalError)
-		}
-		s.ippJobIDs[j.ID] = id
-		s.ippIDToRec[id] = j.ID
-		s.addIPPReplayLocked(&ippReplayRecord{
+		replay := &ippReplayRecord{
 			Identity: identity,
 			Key:      key,
 			JobID:    id,
-			RecordID: j.ID,
 			Options:  resolved.Options,
 			Format:   resolved.Format,
 			Exp:      now.Add(ippReplayTTL),
-		}, now)
-		if err := s.saveIPPStateLocked(); err != nil {
-			s.logger.Printf("ipp state could not be saved")
+		}
+		if err := s.createIPPQueuedJobLocked(ctx.person, ctx.printer.ID, resolved.Options, resolved.Format, pages, pdf, replay, nil); err != nil {
+			return ippErrorReply(ipp.StatusServerErrorInternalError)
 		}
 		return ippJobReply(ipp.StatusSuccessfulOK, id, ctx.printerURI)
 	})
@@ -601,8 +634,8 @@ func (s *Service) ippCreateJob(req *ipp.Request, ctx *ippRequestContext) ippRepl
 	if st != ipp.StatusSuccessfulOK {
 		return ippErrorReply(st)
 	}
-	identity := ippReplayIdentity(req.Operation, ctx.tokenHash, req.RequestID, "")
-	key := ippReplayKey(identity, nil, resolved.Options, resolved.Format)
+	identity := ippReplayIdentity(req.Operation, ctx.tokenHash, req.RequestID)
+	key := ippReplayKey(identity, nil, resolved.Options, resolved.Format, "")
 
 	return s.withIPPLock(func(now time.Time) ippReply {
 		if rec := s.findIPPReplayLocked(identity, now); rec != nil {
@@ -618,7 +651,7 @@ func (s *Service) ippCreateJob(req *ipp.Request, ctx *ippRequestContext) ippRepl
 		if err != nil {
 			return ippErrorReply(ipp.StatusServerErrorInternalError)
 		}
-		s.ippPending[id] = &ippPendingJob{
+		pending := &ippPendingJob{
 			JobID:     id,
 			Person:    ctx.person,
 			PrinterID: ctx.printer.ID,
@@ -626,6 +659,11 @@ func (s *Service) ippCreateJob(req *ipp.Request, ctx *ippRequestContext) ippRepl
 			Options:   resolved.Options,
 			Format:    resolved.Format,
 			ExpiresAt: now.Add(ippPendingTTL),
+		}
+		s.ippPending[id] = pending
+		oldReplays := make(map[string]*ippReplayRecord, len(s.ippReplays))
+		for oldIdentity, oldReplay := range s.ippReplays {
+			oldReplays[oldIdentity] = oldReplay
 		}
 		s.addIPPReplayLocked(&ippReplayRecord{
 			Identity: identity,
@@ -636,7 +674,10 @@ func (s *Service) ippCreateJob(req *ipp.Request, ctx *ippRequestContext) ippRepl
 			Exp:      now.Add(ippReplayTTL),
 		}, now)
 		if err := s.saveIPPStateLocked(); err != nil {
-			s.logger.Printf("ipp state could not be saved")
+			delete(s.ippPending, id)
+			s.ippReplays = oldReplays
+			s.ippNextJobID = id
+			return ippErrorReply(ipp.StatusServerErrorInternalError)
 		}
 		return ippJobReply(ipp.StatusSuccessfulOK, id, ctx.printerURI)
 	})
@@ -652,7 +693,14 @@ func (s *Service) ippSendDocument(req *ipp.Request, doc io.Reader, ctx *ippReque
 	if st != ipp.StatusSuccessfulOK {
 		return ippErrorReply(st)
 	}
-	identity := ippReplayIdentity(req.Operation, ctx.tokenHash, req.RequestID, strconv.FormatInt(int64(jobID), 10))
+	identity := ippReplayIdentity(req.Operation, ctx.tokenHash, req.RequestID)
+	s.ippMu.Lock()
+	s.sweepIPPStateLocked(s.now())
+	if replay := s.findIPPReplayLocked(identity, s.now()); replay != nil && replay.JobID != jobID {
+		s.ippMu.Unlock()
+		return ippErrorReply(ipp.StatusClientErrorBadRequest)
+	}
+	s.ippMu.Unlock()
 
 	// last-document must be present and true: this service accepts one
 	// document per job.
@@ -688,7 +736,7 @@ func (s *Service) ippSendDocument(req *ipp.Request, doc io.Reader, ctx *ippReque
 		cp := *pending
 		pendingCopy = &cp
 	}
-	if replay != nil {
+	if replay != nil && replay.JobID == jobID {
 		base = replay.Options
 		baseFormat = replay.Format
 	} else if pendingCopy != nil {
@@ -697,7 +745,7 @@ func (s *Service) ippSendDocument(req *ipp.Request, doc io.Reader, ctx *ippReque
 	}
 	s.ippMu.Unlock()
 
-	if replay == nil {
+	if replay == nil || replay.JobID != jobID {
 		if pendingCopy == nil || pendingCopy.TokenHash != ctx.tokenHash ||
 			pendingCopy.Person != ctx.person || pendingCopy.PrinterID != ctx.printer.ID {
 			return ippErrorReply(ipp.StatusClientErrorNotFound)
@@ -726,11 +774,11 @@ func (s *Service) ippSendDocument(req *ipp.Request, doc io.Reader, ctx *ippReque
 		s.dropOwnPending(jobID, ctx)
 		return ippErrorReply(st)
 	}
-	key := ippReplayKey(identity, docSum, resolved.Options, resolved.Format)
+	key := ippReplayKey(identity, docSum, resolved.Options, resolved.Format, strconv.FormatInt(int64(jobID), 10))
 
 	return s.withIPPLock(func(now time.Time) ippReply {
 		if rec := s.findIPPReplayLocked(identity, now); rec != nil {
-			if rec.Key != key {
+			if rec.JobID != jobID || rec.Key != key {
 				return ippErrorReply(ipp.StatusClientErrorBadRequest)
 			}
 			return ippJobReply(ipp.StatusSuccessfulOK, rec.JobID, ctx.printerURI)
@@ -739,27 +787,95 @@ func (s *Service) ippSendDocument(req *ipp.Request, doc io.Reader, ctx *ippReque
 		if p == nil || p.TokenHash != ctx.tokenHash || p.Person != ctx.person || p.PrinterID != ctx.printer.ID {
 			return ippErrorReply(ipp.StatusClientErrorNotFound)
 		}
-		j, _, err := s.createJob(ctx.person, "", "", ctx.printer.ID, resolved.Options, pages, pdf)
-		if err != nil {
-			return ippErrorReply(ipp.StatusServerErrorInternalError)
-		}
-		delete(s.ippPending, jobID)
-		s.ippJobIDs[j.ID] = jobID
-		s.ippIDToRec[jobID] = j.ID
-		s.addIPPReplayLocked(&ippReplayRecord{
+		replay := &ippReplayRecord{
 			Identity: identity,
 			Key:      key,
 			JobID:    jobID,
-			RecordID: j.ID,
 			Options:  resolved.Options,
 			Format:   resolved.Format,
 			Exp:      now.Add(ippReplayTTL),
-		}, now)
-		if err := s.saveIPPStateLocked(); err != nil {
-			s.logger.Printf("ipp state could not be saved")
+		}
+		if err := s.createIPPQueuedJobLocked(ctx.person, ctx.printer.ID, resolved.Options, resolved.Format, pages, pdf, replay, p); err != nil {
+			return ippErrorReply(ipp.StatusServerErrorInternalError)
 		}
 		return ippJobReply(ipp.StatusSuccessfulOK, jobID, ctx.printerURI)
 	})
+}
+
+// createIPPQueuedJobLocked persists replay identity before exposing the job to
+// the print PC. ippMu is held by the caller throughout this transaction.
+func (s *Service) createIPPQueuedJobLocked(person, printerID string, opts protocol.Options, format string, pages int, pdf []byte, replay *ippReplayRecord, pending *ippPendingJob) error {
+	jobID := replay.JobID
+	oldNext := s.ippNextJobID
+	if pending == nil {
+		oldNext = jobID
+	}
+	recordID, err := randomHex(16)
+	if err != nil {
+		s.ippNextJobID = oldNext
+		return err
+	}
+	replay.RecordID = "job-" + recordID
+	s.ippJobIDs[replay.RecordID] = jobID
+	s.ippIDToRec[jobID] = replay.RecordID
+	s.ippReplays[replay.Identity] = replay
+	if err := s.saveIPPStateLocked(); err != nil {
+		delete(s.ippJobIDs, replay.RecordID)
+		delete(s.ippIDToRec, jobID)
+		delete(s.ippReplays, replay.Identity)
+		s.ippNextJobID = oldNext
+		return err
+	}
+
+	sum := sha256.Sum256(pdf)
+	now := s.now()
+	j := &JobRecord{
+		ID: replay.RecordID, Person: person, Printer: printerID, Options: opts,
+		Pages: pages, TotalPages: pages * opts.Copies, State: protocol.StateQueued,
+		CreatedAt: now, ExpiresAt: now.Add(s.retention), FileID: recordID,
+		Size: int64(len(pdf)), SHA256: hex.EncodeToString(sum[:]),
+	}
+	s.mu.Lock()
+	if err := atomicWriteFile(s.blobPath(recordID), pdf); err != nil {
+		s.mu.Unlock()
+		s.rollbackIPPQueuedJobLocked(replay, pending, oldNext)
+		return err
+	}
+	if err := s.saveJobLocked(j); err != nil {
+		s.removeBlobLocked(recordID)
+		s.mu.Unlock()
+		s.rollbackIPPQueuedJobLocked(replay, pending, oldNext)
+		return err
+	}
+	s.jobs[j.ID] = j
+	if pending != nil {
+		delete(s.ippPending, pending.JobID)
+	}
+	if err := s.saveIPPStateLocked(); err != nil {
+		delete(s.jobs, j.ID)
+		_ = os.Remove(s.jobPath(j.ID))
+		s.removeBlobLocked(recordID)
+		if pending != nil {
+			s.ippPending[pending.JobID] = pending
+		}
+		s.mu.Unlock()
+		s.rollbackIPPQueuedJobLocked(replay, pending, oldNext)
+		return err
+	}
+	s.signalLocked()
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Service) rollbackIPPQueuedJobLocked(replay *ippReplayRecord, pending *ippPendingJob, oldNext int32) {
+	delete(s.ippJobIDs, replay.RecordID)
+	delete(s.ippIDToRec, replay.JobID)
+	delete(s.ippReplays, replay.Identity)
+	if pending != nil {
+		s.ippPending[pending.JobID] = pending
+	}
+	s.ippNextJobID = oldNext
+	_ = s.saveIPPStateLocked()
 }
 
 // dropOwnPending removes a pending Create-Job job if it belongs to this

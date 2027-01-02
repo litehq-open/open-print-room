@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -56,6 +57,106 @@ func newIPPEnvInDir(t *testing.T, dir string, modify func(*Config)) *testEnv {
 		logs:    logs,
 		cfg:     cfg,
 		dir:     dir,
+	}
+}
+
+func TestIPPStateSaveFailuresDoNotAcknowledgeJobs(t *testing.T) {
+	env := newIPPEnv(t, nil)
+	token := env.ippNewAddress("member-001", "harbour-front")
+	pdf := makeTestPDF(1)
+	fail := func() error { return errors.New("save failed") }
+
+	env.svc.saveIPPStateHook = fail
+	_, _, resp := ippDoDoc(t, env, token, ippPrintJobRequest(31, "application/pdf"), pdf)
+	ippExpectStatus(t, resp, ipp.StatusServerErrorInternalError)
+	env.ippAssertNoStoredJob("Print-Job state save failure")
+	if snap := env.ippSnapshot(); snap.replays != 0 || snap.pending != 0 || snap.nextID != 1 {
+		t.Fatalf("after failed Print-Job state save = %+v", snap)
+	}
+
+	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(32, "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusServerErrorInternalError)
+	if snap := env.ippSnapshot(); snap.replays != 0 || snap.pending != 0 || snap.nextID != 1 {
+		t.Fatalf("after failed Create-Job state save = %+v", snap)
+	}
+	env.svc.saveIPPStateHook = nil
+	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(32, "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 1 {
+		t.Fatalf("Create-Job retry id = %d, want 1", id)
+	}
+	before := env.ippSnapshot()
+
+	env.svc.saveIPPStateHook = fail
+	_, _, resp = ippDoDoc(t, env, token, ippSendDocumentRequest(33, 1, true, ""), pdf)
+	ippExpectStatus(t, resp, ipp.StatusServerErrorInternalError)
+	if snap := env.ippSnapshot(); snap != before {
+		t.Fatalf("after failed Send-Document state save = %+v, want %+v", snap, before)
+	}
+	env.ippAssertNoStoredJob("Send-Document state save failure")
+	env.svc.saveIPPStateHook = nil
+	_, _, resp = ippDoDoc(t, env, token, ippSendDocumentRequest(33, 1, true, ""), pdf)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 1 || len(env.ippJobs()) != 1 || len(env.jobFiles()) != 1 {
+		t.Fatalf("Send-Document retry id/jobs/files = %d/%d/%d, want 1/1/1", id, len(env.ippJobs()), len(env.jobFiles()))
+	}
+	_, _, resp = ippDoDoc(t, env, token, ippPrintJobRequest(31, "application/pdf"), pdf)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 2 || len(env.ippJobs()) != 2 || len(env.jobFiles()) != 2 {
+		t.Fatalf("Print-Job retry id/jobs/files = %d/%d/%d, want 2/2/2", id, len(env.ippJobs()), len(env.jobFiles()))
+	}
+}
+
+func TestIPPReplayWithoutJobRecordIsDiscarded(t *testing.T) {
+	dir := t.TempDir()
+	env := newIPPEnvInDir(t, dir, nil)
+	token := env.ippNewAddress("member-001", "harbour-front")
+	pdf := makeTestPDF(1)
+	_, _, resp := ippDoDoc(t, env, token, ippPrintJobRequest(41, "application/pdf"), pdf)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+
+	// Simulate a crash after replay state became durable but before the job
+	// record was written.
+	jobs := env.ippJobs()
+	if len(jobs) != 1 {
+		t.Fatalf("stored jobs = %d, want 1", len(jobs))
+	}
+	_ = os.Remove(env.svc.jobPath(jobs[0].ID))
+	_ = os.Remove(env.svc.blobPath(jobs[0].FileID))
+
+	env2 := newIPPEnvInDir(t, dir, nil)
+	_, _, resp = ippDoDoc(t, env2, token, ippPrintJobRequest(41, "application/pdf"), pdf)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if len(env2.ippJobs()) != 1 || len(env2.jobFiles()) != 1 {
+		t.Fatalf("after replay recovery jobs/files = %d/%d, want 1/1", len(env2.ippJobs()), len(env2.jobFiles()))
+	}
+}
+
+func TestIPPPendingCreateJobExpiresAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	env := newIPPEnvInDir(t, dir, nil)
+	clock := &ippClock{now: time.Now().UTC()}
+	env.svc.now = clock.Now
+	token := env.ippNewAddress("member-001", "harbour-front")
+	_, _, resp := ippDo(t, env, token, ippCreateJobRequest(51, "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 1 {
+		t.Fatalf("Create-Job id = %d, want 1", id)
+	}
+
+	clock.Tick(ippPendingTTL + time.Second)
+	env.svc.ippMu.Lock()
+	env.svc.ippPending[1].ExpiresAt = clock.Now().Add(-time.Second)
+	if err := env.svc.saveIPPStateLocked(); err != nil {
+		env.svc.ippMu.Unlock()
+		t.Fatalf("save expired pending state error = %v", err)
+	}
+	env.svc.ippMu.Unlock()
+	env2 := newIPPEnvInDir(t, dir, nil)
+	env2.svc.now = clock.Now
+	ippExpectDocStatus(t, env2, token, ippSendDocumentRequest(52, 1, true, ""), makeTestPDF(1), ipp.StatusClientErrorNotFound)
+	if snap := env2.ippSnapshot(); snap.pending != 0 || snap.jobs != 0 || snap.files != 0 {
+		t.Fatalf("expired pending job left state behind: %+v", snap)
 	}
 }
 
@@ -1686,6 +1787,26 @@ func TestIPPCreateJobSendDocument(t *testing.T) {
 	rateSafe()
 	ippExpectDocStatus(t, env, token, ippSendDocumentRequest(2, 1, true, ""), makeTestPDF(1), ipp.StatusClientErrorBadRequest)
 	env.ippAssertSnapshotUnchanged(before, "conflicting Send-Document retry")
+	ippExpectDocStatus(t, env, token, ippSendDocumentRequest(2, 1, true, "", ippReqInteger("copies", 3)), pdf, ipp.StatusClientErrorBadRequest)
+	env.ippAssertSnapshotUnchanged(before, "Send-Document retry with changed options")
+
+	// A replay identity is independent of job-id. A conflict must leave a
+	// different pending job available for a fresh request-id.
+	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(4, "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 2 {
+		t.Fatalf("second Create-Job job-id = %d, want 2", id)
+	}
+	before = env.ippSnapshot()
+	ippExpectDocStatus(t, env, token, ippSendDocumentRequest(2, 2, true, ""), pdf, ipp.StatusClientErrorBadRequest)
+	if after := env.ippSnapshot(); after.pending != before.pending || after.jobs != before.jobs || after.files != before.files {
+		t.Fatalf("different-job replay conflict changed state: before %+v after %+v", before, after)
+	}
+	_, _, resp = ippDoDoc(t, env, token, ippSendDocumentRequest(5, 2, true, ""), pdf)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 2 {
+		t.Errorf("second pending Send-Document job-id = %d, want 2", id)
+	}
 
 	// A new Send-Document request-id for the finished job finds nothing.
 	rateSafe()
@@ -3066,13 +3187,12 @@ func TestIPPStatePersistsAcrossRestart(t *testing.T) {
 		t.Fatalf("before restart snapshot = %+v", snap)
 	}
 
-	// The stored IPP state holds no token, person id, document name or
-	// document content.
+	// The stored IPP state holds no token, document name or document content.
 	stateData, err := os.ReadFile(filepath.Join(dir, "ipp_state.json"))
 	if err != nil {
 		t.Fatalf("read ipp_state.json error = %v", err)
 	}
-	for _, secret := range []string{token, "member-001", markerDoc, markerName} {
+	for _, secret := range []string{token, markerDoc, markerName} {
 		if bytes.Contains(stateData, []byte(secret)) {
 			t.Errorf("ipp_state.json contains private value %q", secret)
 		}
@@ -3122,17 +3242,24 @@ func TestIPPStatePersistsAcrossRestart(t *testing.T) {
 		t.Errorf("Get-Jobs after restart ids = %v, want [3 1]", got)
 	}
 
-	// The Create-Job replay record survived, but the pending job did not:
-	// its retry answers with the same job-id and Send-Document finds nothing.
+	// The pending Create-Job job survives restart and can still accept its
+	// document after an idempotent Create-Job retry.
 	_, _, resp = ippDo(t, env2, token, ippCreateJobRequest(6, "application/pdf"))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 	if id := ippResponseJobID(t, resp); id != 2 {
 		t.Errorf("Create-Job retry after restart job-id = %d, want 2", id)
 	}
-	if snap := env2.ippSnapshot(); snap.pending != 0 {
-		t.Errorf("pending after restart = %d, want 0", snap.pending)
+	if snap := env2.ippSnapshot(); snap.pending != 1 {
+		t.Errorf("pending after restart = %d, want 1", snap.pending)
 	}
-	ippExpectDocStatus(t, env2, token, ippSendDocumentRequest(8, 2, true, ""), pdf, ipp.StatusClientErrorNotFound)
+	_, _, resp = ippDoDoc(t, env2, token, ippSendDocumentRequest(8, 2, true, ""), pdf)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 2 {
+		t.Errorf("Send-Document after Create-Job restart job-id = %d, want 2", id)
+	}
+	if snap := env2.ippSnapshot(); snap.pending != 0 || snap.jobs != 2 {
+		t.Errorf("after Send-Document following restart = %+v, want 0 pending, 2 jobs", snap)
+	}
 	env2.ippAssertNoTempFiles()
 	env.ippAssertNoTempFiles()
 }

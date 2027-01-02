@@ -117,6 +117,7 @@ type Service struct {
 	adminInFlight    int
 	notify           chan struct{}
 	saveJobHook       func(*JobRecord) error
+	saveIPPStateHook  func() error
 	saveLinksHook     func() error
 	saveAddressesHook func() error
 

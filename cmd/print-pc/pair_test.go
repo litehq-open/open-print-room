@@ -73,7 +73,20 @@ func TestPairPrintPCExchange(t *testing.T) {
 			caPath := filepath.Join(dir, "ca.pem")
 			_ = os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600)
 			configPath := filepath.Join(dir, "config.json")
-			original := []byte(`{"service_url":"https://kept.example","print_pc_id":"kept-pc","token":"kept-token","queue":"Kept","printer_id":"kept-printer","temp_dir":"/tmp/kept","timeout_minutes":9,"poll_seconds":9}`)
+			original, err := json.Marshal(Config{
+				ServiceURL:     "https://kept.example",
+				PrintPCID:      "kept-pc",
+				Token:          "kept-token",
+				Queue:          "Kept",
+				PrinterID:      "kept-printer",
+				CAFile:         caPath,
+				TempDir:        "/tmp/kept",
+				TimeoutMinutes: 9,
+				PollSeconds:    9,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
 			if err := os.WriteFile(configPath, original, 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -171,7 +184,24 @@ func TestPairPrintPCPrinterNameRefusedOn400(t *testing.T) {
 				t.Fatal(err)
 			}
 			configPath := filepath.Join(dir, "config.json")
-			err := pairPrintPC(context.Background(), server.URL, "23456-789AB", configPath, tc.queue, "", false)
+			original, err := json.Marshal(Config{
+				ServiceURL:     "https://kept.example",
+				PrintPCID:      "kept-pc",
+				Token:          "kept-token",
+				Queue:          "Kept",
+				PrinterID:      "kept-printer",
+				CAFile:         caPath,
+				TempDir:        "/tmp/kept",
+				TimeoutMinutes: 9,
+				PollSeconds:    9,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(configPath, original, 0600); err != nil {
+				t.Fatal(err)
+			}
+			err = pairPrintPC(context.Background(), server.URL, "23456-789AB", configPath, tc.queue, "", false)
 			if err == nil {
 				t.Fatal("pairing 400 returned nil")
 			}
@@ -185,8 +215,9 @@ func TestPairPrintPCPrinterNameRefusedOn400(t *testing.T) {
 					t.Errorf("pairing 400 error = %q, should not mention %q", err.Error(), bad)
 				}
 			}
-			if _, statErr := os.Stat(configPath); !os.IsNotExist(statErr) {
-				t.Fatalf("config was written on 400: %v", statErr)
+			after, readErr := os.ReadFile(configPath)
+			if readErr != nil || string(after) != string(original) {
+				t.Fatalf("config was written on 400: %s %v", after, readErr)
 			}
 		})
 	}

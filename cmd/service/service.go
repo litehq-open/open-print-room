@@ -80,10 +80,18 @@ type Service struct {
 	timeZoneName string
 	location     *time.Location
 
-	printersByID map[string]protocol.Printer
-	printers     []protocol.Printer
-	peopleSet    map[string]bool
-	peopleOrder  []string
+	printersByID     map[string]protocol.Printer
+	printers         []protocol.Printer
+	peopleSet        map[string]bool
+	peopleOrder      []string
+	pairings         []pairingRecord
+	usedPairingCodes []usedPairingCode
+	withdrawals      []printerWithdrawal
+	pairedPrinters   []pairedPrinterRecord
+	pairedPrinterIDs map[string]bool
+	newIDSecret      func() (string, error)
+	pairFailures     map[string][]time.Time
+
 	// configCompanies holds the companies from the config file.
 	// companyOverrides holds the companies changed on the admin page; an
 	// empty value is an explicit override that clears the config company.
@@ -125,6 +133,8 @@ type Service struct {
 	saveIPPStateHook  func() error
 	saveLinksHook     func() error
 	saveAddressesHook func() error
+	savePairingsHook  func() error
+	savePrintPCsHook  func() error
 
 	sweepStop chan struct{}
 	sweepDone chan struct{}
@@ -320,6 +330,9 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 		configCompanies:     configCompanies,
 		companyOverrides:    companyOverrides,
 		printPCs:            printPCs,
+		pairedPrinterIDs:    make(map[string]bool),
+		newIDSecret:         randomPairSecret,
+		pairFailures:        make(map[string][]time.Time),
 		connectedHash:       connectedHash,
 		adminHash:           cfg.AdminPasswordHash,
 		verifyAdminPassword: verifyPassword,
@@ -347,6 +360,9 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 	}
 	if err := s.loadPrintAddresses(); err != nil {
 		return nil, errors.New("stored printer addresses could not be read")
+	}
+	if err := s.loadPairings(); err != nil {
+		return nil, errors.New("stored pairing records could not be read")
 	}
 	if err := s.loadUsedJTI(); err != nil {
 		return nil, errors.New("stored used passes could not be read")
@@ -427,6 +443,31 @@ func (s *Service) Sweep() {
 func (s *Service) sweepLocked(now time.Time) {
 	expiredNow := 0
 	for _, j := range s.jobs {
+		removed := false
+		for _, event := range s.withdrawals {
+			if event.Printer == j.Printer && !j.CreatedAt.After(event.At) {
+				removed = true
+				break
+			}
+		}
+		if removed && !j.Reported && (j.State == protocol.StateQueued || j.State == protocol.StateOffered || j.State == protocol.StatePrinting || j.State == protocol.StateUnknown) {
+			updated := *j
+			updated.State = protocol.StateFailed
+			updated.Detail = "printer removed"
+			oldFile := updated.FileID
+			updated.FileID = ""
+			if err := s.saveJobLocked(&updated); err != nil {
+				// The withdrawal is already durable. Keep the job out of the
+				// queue and leave the blob id for the next sweep to retry.
+				j.State = protocol.StateFailed
+				j.Detail = "printer removed"
+				s.logger.Printf("a job record could not be saved")
+				continue
+			}
+			*j = updated
+			s.removeBlobLocked(oldFile)
+			continue
+		}
 		updated := *j
 		changed := false
 		expired := false
@@ -473,7 +514,9 @@ func (s *Service) sweepLocked(now time.Time) {
 
 	referenced := make(map[string]bool)
 	for _, j := range s.jobs {
-		if j.State != protocol.StateExpired && j.State != protocol.StatePrinted && j.State != protocol.StateFailed && j.FileID != "" {
+		// Keep a blob while any job record still points at it, including a
+		// terminal record whose updated save has not succeeded yet.
+		if j.FileID != "" {
 			referenced[j.FileID+".pdf"] = true
 		}
 	}
@@ -692,6 +735,35 @@ func (s *Service) newMemberSession(person string, printers []string, linkID stri
 	return s.signValue("member", ms)
 }
 
+// printersSnapshotLocked returns a copy of the printer list. The caller holds
+// s.mu.
+func (s *Service) printersSnapshotLocked() []protocol.Printer {
+	out := make([]protocol.Printer, len(s.printers))
+	for i, p := range s.printers {
+		cp := p
+		cp.Paper = append([]string(nil), p.Paper...)
+		out[i] = cp
+	}
+	return out
+}
+
+// printersSnapshot returns a copy of the printer list taken under s.mu.
+func (s *Service) printersSnapshot() []protocol.Printer {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.printersSnapshotLocked()
+}
+
+// printerIn finds a printer by id in a snapshot.
+func printerIn(printers []protocol.Printer, id string) (protocol.Printer, bool) {
+	for _, p := range printers {
+		if p.ID == id {
+			return p, true
+		}
+	}
+	return protocol.Printer{}, false
+}
+
 // memberSessionAllowed checks that the person, the personal link (if the
 // session came from one) and every printer in the session are still allowed.
 func (s *Service) memberSessionAllowed(ms memberSession) bool {
@@ -711,8 +783,9 @@ func (s *Service) memberSessionAllowed(ms memberSession) bool {
 			}
 		}
 	}
+	printers := s.printersSnapshotLocked()
 	for _, id := range ms.Printers {
-		if _, ok := s.printersByID[id]; !ok {
+		if _, ok := printerIn(printers, id); !ok {
 			return false
 		}
 	}

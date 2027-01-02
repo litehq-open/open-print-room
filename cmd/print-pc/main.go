@@ -15,11 +15,23 @@ const programVersion = "1.0.0"
 
 func main() {
 	configPath := flag.String("config", defaultConfigPath(), "path to the print-pc config file")
+	pairMode := flag.Bool("pair", false, "pair this print computer")
+	serviceURL := flag.String("service", "", "service https URL")
+	pairCode := flag.String("code", "", "one-time pairing code")
+	queue := flag.String("queue", "", "printer queue")
+	name := flag.String("name", "", "printer display name")
+	color := flag.Bool("color", false, "printer supports color")
 	install := flag.Bool("install", false, "install and start the Windows service")
 	uninstall := flag.Bool("uninstall", false, "stop and remove the Windows service")
 	flag.Parse()
-	if *install && *uninstall {
-		fmt.Fprintln(os.Stderr, "print-pc: choose either -install or -uninstall")
+	modes := 0
+	for _, enabled := range []bool{*install, *uninstall, *pairMode} {
+		if enabled {
+			modes++
+		}
+	}
+	if modes > 1 {
+		fmt.Fprintln(os.Stderr, "print-pc: choose only one of -install, -uninstall or -pair")
 		os.Exit(1)
 	}
 	if *install || *uninstall {
@@ -39,7 +51,17 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	if err := runPlatform(ctx, *configPath); err != nil {
+	var err error
+	if *pairMode {
+		if *serviceURL == "" || *pairCode == "" {
+			err = fmt.Errorf("-pair requires -service and -code")
+		} else {
+			err = pairPrintPC(ctx, *serviceURL, *pairCode, *configPath, *queue, *name, *color)
+		}
+	} else {
+		err = runPlatform(ctx, *configPath)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "print-pc:", err)
 		os.Exit(1)
 	}

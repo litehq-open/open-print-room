@@ -334,7 +334,7 @@ Request body:
 ```
 
 - `print_pc` must match the token's print PC, otherwise `403` with code `forbidden`.
-- `version` is the print PC program version.
+- `version` is the print PC program version, at most 64 bytes with no control characters; otherwise `400` with code `bad_request`.
 - Response `200`:
 
 ```json
@@ -445,6 +445,7 @@ The admin runs the settings page. The admin session cookie is `opr_admin`, separ
 - Returns the HTML settings page: people and their companies, printers, print PCs, connected system, personal links, the building time zone, the job queue and page counts per person.
 - Each person has a company form at `POST /admin/people/{person}/company`. It requires the admin session and `csrf`; the company is plain text, may be empty, and is saved as an override in `data_dir/settings.json`. Saving the time zone alone stores no companies. An override wins over the company in the config file, including an explicit empty override saved by submitting an empty company. There is no admin control to remove an override; to follow the config file again, remove the person's entry from `companies` in `settings.json` and restart. Invalid control characters or text over 200 bytes is refused.
 - The building time zone is an admin setting: an IANA time zone name, for example `Pacific/Auckland`. The default is `UTC`. Page counts use it to decide which local date a job belongs to and which local dates `from` and `to` cover (section 5.3).
+- The **Print computers** list shows id, printer name, version, last-seen time in the building time zone and status (`never seen`, `up to date` or `behind`). Paired computers have a CSRF-protected withdraw button; next to it the page says "Waiting print jobs of this printer are cancelled." Withdrawing stops all waiting jobs of that printer, also when a second computer serves it. Config-file computers are read-only. The **Add a print computer** form makes a one-time pairing code.
 - The settings page has a form `POST /admin/settings/timezone` with hidden field `csrf` and field `time_zone`. Success: `303 See Other` to `/admin`. An invalid or unknown time zone name is refused in the settings with `400` and a plain message, and the setting is not changed. An unknown zone is refused, never guessed.
 - The job queue lists all jobs, newest first, with ties broken by job id so the order is always the same. Each job shows its job id, person, printer, options (`color`, `paper`, copies), `pages`, total pages = pages x copies, state (an `offered` job is shown as `printing`), created time and, when printed, printed time. Times are shown in the building time zone. The queue never shows a file name or file content.
 - The page counts section uses the same helper and response totals, split dimensions, per-day and per-week sums as `GET /connected/v1/page-counts` (section 5.3). People with no printed jobs in the period are omitted.
@@ -492,6 +493,9 @@ Paths are relative to the service address. Every API path has the `v1` prefix.
 | POST | `/admin/people/{person}/addresses` | Admin's browser | `opr_admin` session cookie and CSRF token | `201` one-time printer address |
 | POST | `/admin/people/{person}/addresses/{address_id}/replace` | Admin's browser | `opr_admin` session cookie and CSRF token | `201` replacement address shown once; old address withdrawn |
 | POST | `/admin/people/{person}/addresses/{address_id}/withdraw` | Admin's browser | `opr_admin` session cookie and CSRF token | `303` to `/admin`, address withdrawn |
+| POST | `/admin/print-pcs/pair` | Admin browser | Admin session and CSRF | `201` one-time pairing code, expiry and service URL |
+| POST | `/admin/print-pcs/{id}/withdraw` | Admin browser | Admin session and CSRF | `303` to `/admin`, paired computer revoked |
+| POST | `/print-pc/v1/pair` | Print PC | One-time pairing code in JSON | `200` print PC id, printer id/name and token once |
 | POST | `/print-pc/v1/claim` | Print PC | Bearer print PC token | `200` job offer (`job_id`, `printer_id`, `pages`, `copies`, `color`, `duplex`, `paper`, `size`, `sha256`) or `204` when none |
 | GET | `/print-pc/v1/jobs/{job_id}/file` | Print PC the job was offered to | Bearer print PC token | `200` `application/pdf` bytes |
 | GET | `/print-pc/v1/jobs/{job_id}/state` | Print PC the job was offered to | Bearer print PC token | `200` job state (`queued`, `offered`, `printing`, `printed`, `failed`, `unknown`, `expired`) |
@@ -500,3 +504,68 @@ Paths are relative to the service address. Every API path has the `v1` prefix.
 | GET | `/connected/v1/people` | Connected system | Bearer connected-system token | `200` list of `person` and `company` objects |
 | GET | `/connected/v1/printers` | Connected system | Bearer connected-system token | `200` list of printers with `paper`, `color`, `duplex` and `pdf_direct` |
 | GET | `/connected/v1/page-counts` | Connected system | Bearer connected-system token | `200` list of `person`, `pages`, `jobs`, `two_sided_sheets`, `one_sided_sheets`, and `split` buckets by `company`/`printer`/`paper`/`color`/`sides`, each with `pages`, `jobs`, `two_sided_sheets` and `one_sided_sheets`; `days` and `weeks` use the same totals and buckets, with weeks clipped to the requested date range; dates are local to the building time zone |
+
+### 4.7 Pairing a print computer
+
+An admin can make a one-time pairing code in the **Add a print computer**
+section. A code is ten characters displayed as two groups of five. Each
+character is selected with `crypto/rand` from digits 2-9 and letters A-Z
+excluding I, L and O. The 31-symbol alphabet gives about 49.5 bits of entropy.
+Codes are valid for 15 minutes and stored only as SHA-256 hashes in
+`pairing.json`. Input accepts lowercase and optional dashes or spaces; the
+service uppercases and removes separators before hashing, and rejects other
+characters. The admin page shows the code once, its expiry and the service
+URL. The print computer exchanges the code for a 128-bit bearer token; only
+the token hash is stored in `print_pcs.json`. The print computer, any new
+paired printer record and the consumed code hash are committed together in
+`print_pcs.json`, so a failed commit leaves neither change durable. Only
+paired print computers are stored in full in `print_pcs.json`; config-file
+print computers are stored only as their heartbeat version and last-seen time,
+merged by id on startup. A config-file print computer removed from the config
+file is never resurrected, and a printer removed from the config file is not
+rebuilt as a paired printer. If the code
+remains in `pairing.json` after a restart, the consumed hash takes precedence;
+cleanup of that file is best effort. Unknown, expired and used
+codes all return the same `404 not_found` response, with the same status and
+body. Attempts are reserved
+before verification and limited to 10 per client IP per minute. Inactive IP
+entries expire and the in-memory table is bounded. At most 32 pairing codes
+may be outstanding at once; making another returns `429` with a plain message.
+Pairing codes and tokens are never written to logs.
+
+Withdrawing a paired print computer first commits its revocation, withdrawal
+record and any paired printer removal in one atomic write. Waiting jobs for
+that printer that have not been reported printed become failed with the detail
+`printer removed`; interrupted job saves are retried at startup and when the
+admin queue is viewed. The job record is saved before its private file is
+deleted. Jobs already reported printed keep their state and page counts.
+Paired printer ownership is stored apart from the creating computer: a paired
+printer is removed when no paired print computer remains bound to it, and
+config-file printers remain.
+
+`POST /print-pc/v1/pair` has no bearer authentication. A new printer request
+uses this shape:
+
+```json
+{"code":"<one-time code>","version":"1.0.0","queue":"Front office","printer_name":"Front office","color":false}
+```
+
+The service creates a printer and binds the print computer to it. When the
+admin selected an existing printer, the printer fields in the request are
+ignored. `version` is validated like the heartbeat version. A successful
+response contains `print_pc_id`, `printer_id`,
+`printer_name` and the raw `token` once. The command `print-pc -pair -service
+<url> -code <code> -config <path>` stores the result in the local config. A
+new config gets `temp_dir` set to the `tmp` folder next to the config file, so
+the install folder rule accepts it. Pairing checks that the config folder can
+be written before it sends the code, so an unwritable folder never uses the
+code. Its HTTP client refuses redirects to another host or to a non-HTTPS
+address. Paired computers can be withdrawn in the admin page; config-file
+computers are listed as read-only.
+
+Heartbeats carry the program `version`. The admin page shows each computer's
+printer name, its label when set, its version and last-seen time in the
+building time zone. A computer is `behind`
+when its numeric version is less than the service's `latestPrintPCVersion`.
+Heartbeat version and last-seen state is written to disk no more than once
+per minute.

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"html"
 	"net/http"
 	"sort"
@@ -139,6 +140,7 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	}
 	csrf := html.EscapeString(s.csrfForSession(as.Sid))
 	s.mu.Lock()
+	s.sweepLocked(s.now())
 	links := make([]LinkRecord, 0, len(s.links))
 	for _, l := range s.links {
 		links = append(links, *l)
@@ -157,7 +159,19 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	for _, person := range s.peopleOrder {
 		companies[person] = s.companyFor(person)
 	}
+	printPCs := append([]PrintPCConfig(nil), s.printPCs...)
+	printers := s.printersSnapshotLocked()
 	s.mu.Unlock()
+	printerByID := make(map[string]protocol.Printer, len(printers))
+	for _, p := range printers {
+		printerByID[p.ID] = p
+	}
+	printerLabel := func(id string) string {
+		if p, ok := printerByID[id]; ok && p.Name != "" {
+			return id + " (" + p.Name + ")"
+		}
+		return id
+	}
 	if loc == nil {
 		loc = time.UTC
 	}
@@ -227,7 +241,7 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 <h2>Printers</h2>
 <ul>
 `)
-	for _, p := range s.printers {
+	for _, p := range printers {
 		b.WriteString("<li>" + html.EscapeString(p.ID) + " (" + html.EscapeString(p.Name) + "): paper " +
 			html.EscapeString(strings.Join(p.Paper, ", ")) +
 			", color " + boolWord(p.Color) +
@@ -238,10 +252,50 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 <h2>Print PCs</h2>
 <ul>
 `)
-	for _, pc := range s.printPCs {
-		b.WriteString("<li>" + html.EscapeString(pc.ID) + " for printer " + html.EscapeString(pc.Printer) + "</li>\n")
+	for _, pc := range printPCs {
+		status := "never seen"
+		if !pc.LastSeen.IsZero() {
+			status = "up to date"
+			if numericVersionLess(pc.Version, latestPrintPCVersion) {
+				status = "behind"
+			}
+		}
+		name := pc.PrinterName
+		if p, ok := printerByID[pc.Printer]; ok && p.Name != "" {
+			name = p.Name
+		}
+		if name == "" {
+			name = printerLabel(pc.Printer)
+		}
+		lastSeen := "never"
+		if !pc.LastSeen.IsZero() {
+			lastSeen = formatAdminTime(pc.LastSeen, loc)
+		}
+		b.WriteString("<li>" + html.EscapeString(pc.ID) + " for " + html.EscapeString(name))
+		if pc.Label != "" {
+			b.WriteString(", label " + html.EscapeString(pc.Label))
+		}
+		b.WriteString(", version " + html.EscapeString(pc.Version) +
+			", last seen " + html.EscapeString(lastSeen) +
+			", " + status)
+		if pc.Paired {
+			b.WriteString("<form method=\"post\" action=\"/admin/print-pcs/" + html.EscapeString(pc.ID) +
+				"/withdraw\"><input type=\"hidden\" name=\"csrf\" value=\"" + csrf +
+				"\"><button type=\"submit\">Withdraw</button></form> Waiting print jobs of this printer are cancelled.")
+		} else {
+			b.WriteString(" (set in the config file)")
+		}
+		b.WriteString("</li>\n")
 	}
 	b.WriteString(`</ul>
+<h2>Add a print computer</h2>
+<form method="post" action="/admin/print-pcs/pair">
+<input type="hidden" name="csrf" value="` + csrf + `">
+<p><label>Printer <select name="printer"><option value="">A new printer from the computer</option>`)
+	for _, p := range printers {
+		b.WriteString("<option value=\"" + html.EscapeString(p.ID) + "\">" + html.EscapeString(p.Name) + "</option>")
+	}
+	b.WriteString(`</select></label></p><p><label>Computer label <input name="label" maxlength="120"></label></p><button type="submit">Make pairing code</button></form>
 <h2>Connected system</h2>
 `)
 	if s.connectedHash != "" {
@@ -282,7 +336,7 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 		b.WriteString("<form method=\"post\" action=\"/admin/people/" + html.EscapeString(person) + "/links\">")
 		b.WriteString("<input type=\"hidden\" name=\"csrf\" value=\"" + csrf + "\">")
 		b.WriteString("<p>For " + html.EscapeString(person) + ": ")
-		for _, p := range s.printers {
+		for _, p := range printers {
 			b.WriteString("<label><input type=\"checkbox\" name=\"printers\" value=\"" + html.EscapeString(p.ID) + "\"> " +
 				html.EscapeString(p.ID) + "</label> ")
 		}
@@ -300,13 +354,16 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 		b.WriteString("<div class=\"job\">\n")
 		b.WriteString("<p>Job: " + html.EscapeString(j.ID) + "</p>\n")
 		b.WriteString("<p>Person: " + html.EscapeString(j.Person) + "</p>\n")
-		b.WriteString("<p>Printer: " + html.EscapeString(s.printerLabel(j.Printer)) + "</p>\n")
+		b.WriteString("<p>Printer: " + html.EscapeString(printerLabel(j.Printer)) + "</p>\n")
 		b.WriteString("<p>Options: color " + strconv.FormatBool(j.Options.Color) +
 			", paper " + html.EscapeString(j.Options.Paper) +
 			", copies " + strconv.Itoa(j.Options.Copies) + "</p>\n")
 		b.WriteString("<p>Pages: " + strconv.Itoa(j.Pages) + "</p>\n")
 		b.WriteString("<p>Total pages: " + strconv.Itoa(j.Pages*j.Options.Copies) + "</p>\n")
 		b.WriteString("<p>State: " + html.EscapeString(string(state)) + "</p>\n")
+		if j.Detail != "" {
+			b.WriteString("<p>Detail: " + html.EscapeString(j.Detail) + "</p>\n")
+		}
 		b.WriteString("<p>Created: " + html.EscapeString(formatAdminTime(j.CreatedAt, loc)) + "</p>\n")
 		if j.PrintedAt != nil {
 			b.WriteString("<p>Printed: " + html.EscapeString(formatAdminTime(*j.PrintedAt, loc)) + "</p>\n")
@@ -365,7 +422,7 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	for _, a := range addresses {
 		b.WriteString("<li>" + html.EscapeString(a.ID) + " for " + html.EscapeString(a.Person) +
 			", printer " + html.EscapeString(a.Printer))
-		if p, ok := s.printersByID[a.Printer]; ok {
+		if p, ok := printerByID[a.Printer]; ok {
 			b.WriteString(" (" + html.EscapeString(p.Name) + ")")
 		}
 		b.WriteString(", created " + html.EscapeString(a.CreatedAt.UTC().Format(time.RFC3339)) + ", ")
@@ -385,7 +442,7 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	}
 	b.WriteString("</ul>\n")
 	for _, person := range s.peopleOrder {
-		for _, p := range s.printers {
+		for _, p := range printers {
 			if activeAddress[person+"\x00"+p.ID] {
 				continue
 			}
@@ -418,13 +475,6 @@ func writeAdminCountBucket(b *strings.Builder, c countBucket) {
 			", " + strconv.Itoa(sp.OneSidedSheets) + " one-sided sheets</li>\n")
 	}
 	b.WriteString("</ul>\n")
-}
-
-func (s *Service) printerLabel(id string) string {
-	if p, ok := s.printersByID[id]; ok && p.Name != "" {
-		return id + " (" + p.Name + ")"
-	}
-	return id
 }
 
 func formatAdminTime(t time.Time, loc *time.Location) string {
@@ -468,6 +518,139 @@ func (s *Service) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	w.Header().Set("Location", "/admin")
 	w.WriteHeader(http.StatusSeeOther)
+}
+
+func (s *Service) handleAdminPair(w http.ResponseWriter, r *http.Request) {
+	as, ok := s.readAdminFormSession(w, r)
+	if !ok {
+		return
+	}
+	if r.Method != http.MethodPost {
+		writePlain(w, http.StatusMethodNotAllowed, "That method is not allowed here.")
+		return
+	}
+	printer := r.PostForm.Get("printer")
+	label := strings.TrimSpace(r.PostForm.Get("label"))
+	if len(label) > 120 {
+		writePlain(w, http.StatusBadRequest, "The label is too long.")
+		return
+	}
+	if printer != "" {
+		printers := s.printersSnapshot()
+		if _, known := printerIn(printers, printer); !known {
+			writePlain(w, http.StatusBadRequest, "Choose a known printer.")
+			return
+		}
+	}
+	code, expires, err := s.issuePairing(printer, label)
+	if err != nil {
+		if errors.Is(err, errTooManyPairingCodes) {
+			writePlain(w, http.StatusTooManyRequests, "Too many pairing codes are waiting. Try again after one expires.")
+			return
+		}
+		writePlain(w, http.StatusInternalServerError, "Something went wrong.")
+		return
+	}
+	s.mu.Lock()
+	loc := s.location
+	s.mu.Unlock()
+	if loc == nil {
+		loc = time.UTC
+	}
+	page := `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Pair print computer</title></head>
+<body>
+<h1>Pair print computer</h1>
+<p>Enter this code in print-pc within 15 minutes. It works once.</p>
+<p><strong>` + html.EscapeString(displayPairCode(code)) + `</strong></p>
+<p>Service: ` + html.EscapeString(s.publicURL) + `</p>
+<p>Expires: ` + html.EscapeString(formatAdminTime(expires, loc)) + `</p>
+<p>Return to the print computer and run its pairing command.</p>
+<a href="/admin">Back to admin</a>
+</body>
+</html>
+`
+	_ = as
+	writeHTML(w, http.StatusCreated, page)
+}
+
+func (s *Service) readAdminFormSession(w http.ResponseWriter, r *http.Request) (adminSession, bool) {
+	var zero adminSession
+	as, ok := s.readAdminSession(r)
+	if !ok {
+		writePlain(w, http.StatusUnauthorized, "Please sign in as admin.")
+		return zero, false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
+	if r.ParseForm() != nil || !constantTimeEqual(r.PostForm.Get("csrf"), s.csrfForSession(as.Sid)) {
+		writePlain(w, http.StatusForbidden, "That form could not be accepted.")
+		return zero, false
+	}
+	return as, true
+}
+
+func (s *Service) handleAdminWithdrawPC(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writePlain(w, 405, "That method is not allowed here.")
+		return
+	}
+	if _, ok := s.readAdminFormSession(w, r); !ok {
+		return
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/admin/print-pcs/"), "/withdraw")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, pc := range s.printPCs {
+		if pc.ID != id || !pc.Paired {
+			continue
+		}
+		newPCs := append(append([]PrintPCConfig(nil), s.printPCs[:i]...), s.printPCs[i+1:]...)
+		newWithdrawals := append(append([]printerWithdrawal(nil), s.withdrawals...), printerWithdrawal{Printer: pc.Printer, PrintPC: pc.ID, At: s.now()})
+		stillBound := false
+		for _, other := range newPCs {
+			if other.Paired && other.Printer == pc.Printer {
+				stillBound = true
+				break
+			}
+		}
+		removePrinter := !stillBound && s.pairedPrinterIDs[pc.Printer]
+		newPairedPrinters := s.pairedPrinters
+		if removePrinter {
+			kept := make([]pairedPrinterRecord, 0, len(s.pairedPrinters))
+			for _, p := range s.pairedPrinters {
+				if p.ID != pc.Printer {
+					kept = append(kept, p)
+				}
+			}
+			newPairedPrinters = kept
+		}
+		// The revocation and withdrawal record are one atomic commit. The
+		// token is dead as soon as this returns.
+		store := printPCStore{
+			PrintPCs:       newPCs,
+			PairedPrinters: newPairedPrinters,
+			UsedCodes:      s.usedPairingCodes,
+			Withdrawals:    newWithdrawals,
+		}
+		if err := s.writePrintPCStoreLocked(store); err != nil {
+			writePlain(w, 500, "Something went wrong.")
+			return
+		}
+		s.printPCs = newPCs
+		s.withdrawals = newWithdrawals
+		s.pairedPrinters = newPairedPrinters
+		if removePrinter {
+			delete(s.pairedPrinterIDs, pc.Printer)
+			s.removePrinterLocked(pc.Printer)
+		}
+		// Waiting jobs are failed after revocation and retried on every sweep.
+		s.sweepLocked(s.now())
+		w.Header().Set("Location", "/admin")
+		w.WriteHeader(http.StatusSeeOther)
+		return
+	}
+	writePlain(w, 404, "Print computer not found.")
 }
 
 func (s *Service) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
@@ -524,10 +707,11 @@ func (s *Service) handleAdminPeoplePath(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if createLink {
+		printers := s.printersSnapshot()
 		chosen := make([]string, 0, len(r.PostForm["printers"]))
 		seen := make(map[string]bool)
 		for _, id := range r.PostForm["printers"] {
-			if _, ok := s.printersByID[id]; !ok {
+			if _, ok := printerIn(printers, id); !ok {
 				writePlain(w, http.StatusBadRequest, "Choose one or more known printers.")
 				return
 			}
@@ -657,7 +841,8 @@ func (s *Service) handleAdminCompany(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) showPrintAddress(w http.ResponseWriter, person string, rec *PrintAddressRecord, token string) {
 	printerName := ""
-	if p, ok := s.printersByID[rec.Printer]; ok {
+	printers := s.printersSnapshot()
+	if p, ok := printerIn(printers, rec.Printer); ok {
 		printerName = p.Name
 	}
 	address := s.publicURL + "/print/" + token
@@ -677,7 +862,8 @@ func (s *Service) showPrintAddress(w http.ResponseWriter, person string, rec *Pr
 
 func (s *Service) handleCreateAddress(w http.ResponseWriter, r *http.Request, person string) {
 	printerID := r.PostForm.Get("printer")
-	if _, ok := s.printersByID[printerID]; !ok {
+	printers := s.printersSnapshot()
+	if _, ok := printerIn(printers, printerID); !ok {
 		writePlain(w, http.StatusBadRequest, "Choose a known printer.")
 		return
 	}

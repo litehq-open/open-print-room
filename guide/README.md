@@ -62,11 +62,13 @@ An IPP client sends jobs directly to its personal printer address. The supported
 
 Place the executable in `C:\Program Files\Open Print Room` and run `print-pc.exe -install -config <path>` from an elevated prompt. Install only changes files inside `C:\Program Files\Open Print Room` and `%ProgramData%\Open Print Room`, so the config file, `temp_dir` and `journal_path` must be inside one of those folders; the default config and data folder is `%ProgramData%\Open Print Room`, and a path elsewhere is refused before anything is changed. The command registers and starts the Windows service; when the service already exists it copies the new executable next to the old one, stops the service, swaps the files, starts the service, and removes the old executable only after the service is running, putting the old executable and service back if the start fails. It protects the program and data folders for SYSTEM and Administrators, and enables the PrintService operational event log while recording whether it was already enabled. Run `print-pc.exe -uninstall` to stop and remove the service and restore the event log to its prior enabled state; if the service cannot be removed, uninstall stops with an error and leaves the saved log state in place. Startup does not change the event log.
 
+To pair a print computer, run `print-pc.exe -pair -service <url> -code <code> -config <path>` with a one-time code from the admin page. Pairing checks that the config folder can be written before it sends the code, so a code is never used when the config cannot be saved. A new config gets `temp_dir` set to the `tmp` folder next to the config file, which the install folder rule accepts; existing config values are kept unless pairing replaces them.
+
 On this route `event_pages` is always `null`: Windows reports one page for every job passed through the print PC. The reported count is PDF pages multiplied by copies and event data is never used for a check.
 
 ## Files in this folder
 
 - `README.md` (this file): who talks to whom, the rules in short, and the sample names.
-- `protocol.md`: every message, its exact shape, the states, and the summary table.
+- `protocol.md`: every message, its exact shape, the pairing flow, states, admin actions and summary table.
 
 `protocol.md` is the contract for the code. If the code and the guide disagree, the guide is fixed first.

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/litehq-open/open-print-room/internal/ipp"
 	"github.com/litehq-open/open-print-room/internal/protocol"
 )
 

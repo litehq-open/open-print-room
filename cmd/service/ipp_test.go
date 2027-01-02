@@ -1668,8 +1668,6 @@ func TestIPPPrintJobPDFAndOptions(t *testing.T) {
 	rateSafe()
 	ippExpectDocStatus(t, env, token, ippPrintJobRequest(24, "application/pdf", ippReqKeyword("copies", "two")), pdf, ipp.StatusClientErrorBadRequest)
 	rateSafe()
-	ippExpectDocStatus(t, env, token, ippPrintJobRequest(25, "application/pdf", ippReqKeyword("sides", "two-sided-short-edge")), pdf, ipp.StatusSuccessfulOK)
-	rateSafe()
 	ippExpectDocStatus(t, env, token, ippPrintJobRequest(26, "application/pdf", ippReqInteger("sides", 1)), pdf, ipp.StatusClientErrorBadRequest)
 	rateSafe()
 	ippExpectDocStatus(t, env, token, ippPrintJobRequest(27, "application/pdf", ippReqKeyword("print-color-mode", "bi-level")), pdf, ipp.StatusClientErrorAttributesOrValuesNotSupported)

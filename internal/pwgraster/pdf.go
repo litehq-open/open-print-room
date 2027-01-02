@@ -174,6 +174,8 @@ func convert(data []byte, limit int) ([]byte, int, error) {
 type pdfPageWriter struct {
 	doc         *pdfDoc
 	pageIdx     int
+	h           pageHeader
+	grayRow     []byte
 	zw          *zlib.Writer
 	lenStart    int
 	streamStart int
@@ -183,6 +185,11 @@ func (w *pdfPageWriter) begin(h pageHeader) error {
 	b := w.doc.b
 	pageIdx := w.pageIdx
 	w.pageIdx++
+	w.h = h
+	w.grayRow = nil
+	if h.colorSpace == colorSpaceBlack {
+		w.grayRow = make([]byte, h.width)
+	}
 
 	pageNum := 3 + 3*pageIdx
 	imageNum := pageNum + 1
@@ -212,10 +219,14 @@ func (w *pdfPageWriter) begin(h pageHeader) error {
 	b.writeString(" /Height ")
 	b.writeString(strconv.Itoa(h.height))
 	b.writeString(" /ColorSpace /")
-	if h.colorSpace == colorSpaceCMYK {
+	switch h.colorSpace {
+	case colorSpaceCMYK:
 		b.writeString("DeviceCMYK")
-	} else {
+	case colorSpaceSRGB:
 		b.writeString("DeviceRGB")
+	default:
+		// sGray (18) and Device black (3) are both DeviceGray in the PDF.
+		b.writeString("DeviceGray")
 	}
 	b.writeString(" /BitsPerComponent 8 /Filter /FlateDecode /Length ")
 	if b.err != nil {
@@ -236,7 +247,29 @@ func (w *pdfPageWriter) row(row []byte) error {
 	if w.zw == nil {
 		return errOutputTooLarge
 	}
-	if _, err := w.zw.Write(row); err != nil {
+	out := row
+	switch {
+	case w.h.colorSpace == colorSpaceSgray:
+		// 8-bit DeviceGray: 0 is black and 255 is white, already PDF order.
+	case w.h.colorSpace == colorSpaceBlack && w.h.bitsPerColor == 8:
+		// Ink 0 is white and 255 is black; DeviceGray is the reverse.
+		out = w.grayRow
+		for i := 0; i < w.h.width; i++ {
+			out[i] = 255 - row[i]
+		}
+	case w.h.colorSpace == colorSpaceBlack && w.h.bitsPerColor == 1:
+		// Packed ink bits, MSB first: 0 is no ink (white), 1 is black.
+		// Bits past width are padding and are ignored.
+		out = w.grayRow
+		for x := 0; x < w.h.width; x++ {
+			if row[x>>3]&(1<<uint(7-(x&7))) != 0 {
+				out[x] = 0x00
+			} else {
+				out[x] = 0xFF
+			}
+		}
+	}
+	if _, err := w.zw.Write(out); err != nil {
 		if w.doc.b.err != nil {
 			return w.doc.b.err
 		}

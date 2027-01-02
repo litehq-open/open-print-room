@@ -1,19 +1,23 @@
 // Package pwgraster converts PWG Raster (PWG 5102.4) print streams to PDF.
 //
-// It supports 8-bit DeviceCMYK (color space 6) and 8-bit sRGB (color space 19)
-// page bitmaps, the two color layouts used by image/pwg-raster clients.
+// It supports the page bitmap layouts of PWG 5102.4 Table 12 (page 30) that
+// IPP Everywhere clients send: 8-bit DeviceCMYK (color space 6), 8-bit sRGB
+// (color space 19), 8-bit sGray (color space 18, DeviceGray), 8-bit Device
+// black (color space 3, ink) and 1-bit Device black (color space 3, packed
+// rows, ink). Gray and black pages are written as 8-bit DeviceGray PDF images.
 package pwgraster
 
 import (
 	"encoding/binary"
 	"errors"
+
+	"github.com/litehq-open/open-print-room/internal/protocol"
 )
 
 const (
 	syncWord       = 0x52615332 // "RaS2"
 	pageHeaderSize = 1796
 
-	maxPages         = 100
 	maxWidth         = 20000
 	maxHeight        = 20000
 	maxPixelsPerPage = 80_000_000
@@ -21,8 +25,11 @@ const (
 	maxResolution    = 100000
 	maxOutputBytes   = 256 << 20
 
-	colorSpaceCMYK = 6
-	colorSpaceSRGB = 19
+	// ColorSpaceEnum values from PWG 5102.4 Table 3 (page 15).
+	colorSpaceBlack = 3
+	colorSpaceCMYK  = 6
+	colorSpaceSgray = 18
+	colorSpaceSRGB  = 19
 )
 
 var (
@@ -51,6 +58,8 @@ type pageHeader struct {
 	resY         int
 	bytesPerLine int
 	pixelBytes   int
+	rowBytes     int
+	bitsPerColor int
 	colorSpace   uint32
 	totalPages   uint32
 }
@@ -80,26 +89,54 @@ func parsePageHeader(b []byte) (pageHeader, error) {
 	numColors := u32(420)
 	totalPages := u32(452)
 
-	if bitsPerColor != 8 {
-		return h, errBits
-	}
 	var pixelBytes int
-	var wantBitsPerPixel, wantColors uint32
+	var wantBitsPerColor, wantBitsPerPixel, wantColors uint32
 	switch colorSpace {
 	case colorSpaceCMYK:
+		wantBitsPerColor = 8
 		pixelBytes = 4
 		wantBitsPerPixel = 32
 		wantColors = 4
 	case colorSpaceSRGB:
+		wantBitsPerColor = 8
 		pixelBytes = 3
 		wantBitsPerPixel = 24
 		wantColors = 3
+	case colorSpaceSgray:
+		// sGray (color space 18): 8 bits, 1 color, 8 bpp, DeviceGray
+		// semantics, 0 black and 255 white. PWG 5102.4 Table 3 page 15 and
+		// Table 12 page 30.
+		wantBitsPerColor = 8
+		pixelBytes = 1
+		wantBitsPerPixel = 8
+		wantColors = 1
+	case colorSpaceBlack:
+		// Black (color space 3) is ink: 0 is no ink (white), max is black.
+		// PWG 5102.4 section 4.3.2.10 page 20 and Table 12 page 30.
+		switch bitsPerColor {
+		case 8:
+			pixelBytes = 1
+			wantBitsPerPixel = 8
+		case 1:
+			// 1 bit per color: 8 pixels packed MSB first per octet; the
+			// run-length unit is one packed octet. PWG 5102.4 section 4.4
+			// page 23 and section 4.4.1 page 24.
+			pixelBytes = 1
+			wantBitsPerPixel = 1
+		default:
+			return h, errBits
+		}
+		wantBitsPerColor = bitsPerColor
+		wantColors = 1
 	default:
 		return h, errColorSpace
 	}
-	// Color order 0 is the only defined value (chunky pixels). Zero means the
-	// producer left the optional consistency fields unset; any other value must
-	// match the color space exactly.
+	if bitsPerColor != wantBitsPerColor {
+		return h, errBits
+	}
+	// Color order 0 is the only defined value (chunky pixels, PWG 5102.4
+	// Table 2 page 15). Zero means the producer left the optional consistency
+	// fields unset; any other value must match the color space exactly.
 	if colorOrder != 0 {
 		return h, errLayout
 	}
@@ -118,12 +155,23 @@ func parsePageHeader(b []byte) (pageHeader, error) {
 	if resX == 0 || resY == 0 || resX > maxResolution || resY > maxResolution {
 		return h, errResolution
 	}
-	required := int64(width) * int64(pixelBytes)
+	// BytesPerLine is the minimum line size from PWG 5102.4 section 4.3.2.6
+	// page 19: TRUNCATE((BitsPerPixel * Width + 7) / 8). For 1-bit black that
+	// is one packed octet per 8 pixels; for the 8-bit spaces it is one octet
+	// per color component. Larger lines are padding, which the decoder
+	// ignores; the line must still align to the run-length unit.
+	var rowBytes int64
+	if colorSpace == colorSpaceBlack && bitsPerColor == 1 {
+		rowBytes = (int64(width) + 7) / 8
+	} else {
+		rowBytes = int64(width) * int64(pixelBytes)
+	}
+	required := rowBytes
 	if int64(bytesPerLine) < required || int64(bytesPerLine) > maxBytesPerLine ||
 		int64(bytesPerLine)%int64(pixelBytes) != 0 {
 		return h, errBytesPerLine
 	}
-	if totalPages > uint32(maxPages) {
+	if totalPages > uint32(protocol.MaxPages) {
 		return h, errTooManyPages
 	}
 	return pageHeader{
@@ -133,6 +181,8 @@ func parsePageHeader(b []byte) (pageHeader, error) {
 		resY:         int(resY),
 		bytesPerLine: int(bytesPerLine),
 		pixelBytes:   pixelBytes,
+		rowBytes:     int(rowBytes),
+		bitsPerColor: int(bitsPerColor),
 		colorSpace:   colorSpace,
 		totalPages:   totalPages,
 	}, nil
@@ -163,9 +213,11 @@ func (r *rasterReader) readLine(h pageHeader, line []byte) (int, error) {
 		ctrl := r.data[r.pos]
 		r.pos++
 		if ctrl == 128 {
-			// Clear the rest of the line: white for sRGB, no ink for CMYK.
+			// Clear the rest of the line: white for sRGB and sGray, no ink
+			// for CMYK and black. For 1-bit black, zero octets carry no ink
+			// bits and also clear to white.
 			fill := byte(0x00)
-			if h.colorSpace == colorSpaceSRGB {
+			if h.colorSpace == colorSpaceSRGB || h.colorSpace == colorSpaceSgray {
 				fill = 0xFF
 			}
 			for i := filled; i < len(line); i++ {
@@ -233,7 +285,7 @@ func scanPages(data []byte, w pageWriter) (int, error) {
 	pages := 0
 	declared := uint32(0)
 	for r.pos < len(r.data) {
-		if pages >= maxPages {
+		if pages >= protocol.MaxPages {
 			return 0, errTooManyPages
 		}
 		if len(r.data)-r.pos < pageHeaderSize {
@@ -255,7 +307,6 @@ func scanPages(data []byte, w pageWriter) (int, error) {
 			return 0, err
 		}
 		line := make([]byte, h.bytesPerLine)
-		rowBytes := h.width * h.pixelBytes
 		rows := 0
 		for rows < h.height {
 			repeat, err := r.readLine(h, line)
@@ -265,7 +316,7 @@ func scanPages(data []byte, w pageWriter) (int, error) {
 			if repeat > h.height-rows {
 				return 0, errTooManyLines
 			}
-			row := line[:rowBytes]
+			row := line[:h.rowBytes]
 			for i := 0; i < repeat; i++ {
 				if err := w.row(row); err != nil {
 					return 0, err

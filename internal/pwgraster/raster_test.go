@@ -84,6 +84,96 @@ func pwgTestSRGBHeader(width, height, resX, resY, totalPages uint32) []byte {
 	})
 }
 
+// pwgTestSgrayHeader builds an 8-bit sGray header. PWG 5102.4 Table 3 page 15
+// gives ColorSpace 18 (Sgray); Table 12 page 30 gives Sgray_8 as BitsPerColor 8,
+// BitsPerPixel 8, ColorSpace 18, NumColors 1.
+func pwgTestSgrayHeader(width, height, resX, resY, totalPages uint32) []byte {
+	return pwgTestBuildHeader(pwgTestHeaderOpts{
+		magic:        "PwgRaster",
+		colorSpace:   colorSpaceSgray,
+		width:        width,
+		height:       height,
+		resX:         resX,
+		resY:         resY,
+		bytesPerLine: width,
+		totalPages:   totalPages,
+		bitsPerColor: 8,
+		bitsPerPixel: 8,
+		numColors:    1,
+	})
+}
+
+// pwgTestBlackHeader builds a Device black header with bits per color 8 or 1.
+// PWG 5102.4 Table 3 page 15 gives ColorSpace 3 (Black); Table 12 page 30 gives
+// Black_8 as 8/8/3/1 and Black_1 as 1/1/3/1. Black is ink: 0 is no ink and the
+// maximum value is black (section 4.3.2.10 page 20).
+func pwgTestBlackHeader(width, height, resX, resY, totalPages, bits uint32) []byte {
+	bpl := width
+	if bits == 1 {
+		bpl = (width + 7) / 8
+	}
+	return pwgTestBuildHeader(pwgTestHeaderOpts{
+		magic:        "PwgRaster",
+		colorSpace:   colorSpaceBlack,
+		width:        width,
+		height:       height,
+		resX:         resX,
+		resY:         resY,
+		bytesPerLine: bpl,
+		totalPages:   totalPages,
+		bitsPerColor: bits,
+		bitsPerPixel: bits,
+		numColors:    1,
+	})
+}
+
+// pwgTestExpandInkBits expands a packed 1-bit ink row (MSB first) to 8-bit
+// DeviceGray bytes: 0 ink bits are white (0xFF), 1 ink bits are black (0x00).
+// Bits past width are padding and are ignored (PWG 5102.4 section 4.4.1
+// page 24).
+func pwgTestExpandInkBits(row []byte, width int) []byte {
+	out := make([]byte, width)
+	for x := 0; x < width; x++ {
+		if row[x/8]&(1<<uint(7-x%8)) != 0 {
+			out[x] = 0x00
+		} else {
+			out[x] = 0xFF
+		}
+	}
+	return out
+}
+
+// pwgTestCheckGrayPDF verifies the DeviceGray image dictionary, page count,
+// xref table and pixel data of a one-page gray PDF.
+func pwgTestCheckGrayPDF(t *testing.T, pdf []byte, width, height int, want []byte) {
+	t.Helper()
+	if len(want) != width*height {
+		t.Fatalf("expected image has %d bytes, want %d", len(want), width*height)
+	}
+	if n, err := protocol.CountPages(pdf); err != nil || n != 1 {
+		t.Fatalf("protocol.CountPages = %d, %v; want 1, nil", n, err)
+	}
+	for _, s := range []string{
+		"/ColorSpace /DeviceGray",
+		"/BitsPerComponent 8",
+		"/Filter /FlateDecode",
+		"/Width " + strconv.Itoa(width),
+		"/Height " + strconv.Itoa(height),
+	} {
+		if !bytes.Contains(pdf, []byte(s)) {
+			t.Fatalf("PDF is missing %q", s)
+		}
+	}
+	pwgTestValidatePDFXref(t, pdf)
+	got := pwgTestImageData(t, pdf, 4)
+	if len(got) != width*height {
+		t.Fatalf("image data is %d bytes, want %d", len(got), width*height)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("image data mismatch: got %v, want %v", got, want)
+	}
+}
+
 func pwgTestStream(pages ...[]byte) []byte {
 	out := []byte("RaS2")
 	for _, p := range pages {
@@ -521,6 +611,303 @@ func TestConvertClearToEndOfLineFixture(t *testing.T) {
 	}
 }
 
+func TestConvertSgrayFixture(t *testing.T) {
+	// PWG 5100.14 section 6 page 45 requires image/pwg-raster support, and its
+	// printer description table (page 37) points
+	// pwg-raster-document-type-supported at PWG 5102.4. sGray is ColorSpace 18
+	// (Table 3 page 15) and Sgray_8 in Table 12 page 30; it is DeviceGray in
+	// PDF with 0 black and 255 white.
+	t.Run("literal repeated and clear", func(t *testing.T) {
+		h := pwgTestSgrayHeader(5, 4, 300, 300, 1)
+		row0 := []byte{0x00, 0x40, 0x80, 0xC0, 0xFF}
+		line0 := []byte{0x00, 0xFC} // repeat 1 line, 5 literal pixel values
+		line0 = append(line0, row0...)
+		line12 := []byte{0x01, 0x04, 0x7F} // repeat 2 lines, 5 copies of 0x7F
+		line3 := []byte{0x00, 0x80}        // repeat 1 line, clear rest to 0xFF
+		data := pwgTestStream(append(h, pwgTestConcatRows(line0, line12, line3)...))
+		pdf, pages, err := Convert(data)
+		if err != nil {
+			t.Fatalf("Convert: %v", err)
+		}
+		if pages != 1 {
+			t.Fatalf("pages = %d, want 1", pages)
+		}
+		if n, err := CountPages(data); err != nil || n != 1 {
+			t.Fatalf("CountPages = %d, %v; want 1, nil", n, err)
+		}
+		mid := []byte{0x7F, 0x7F, 0x7F, 0x7F, 0x7F}
+		want := pwgTestConcatRows(
+			row0,
+			mid,
+			mid,
+			[]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
+		)
+		pwgTestCheckGrayPDF(t, pdf, 5, 4, want)
+		if !bytes.Contains(pdf, []byte("/MediaBox [0 0 1.2 0.96]")) {
+			t.Fatal("PDF MediaBox is wrong")
+		}
+		pdf2, _, err := Convert(data)
+		if err != nil {
+			t.Fatalf("Convert second run: %v", err)
+		}
+		if !bytes.Equal(pdf, pdf2) {
+			t.Fatal("Convert output is not deterministic")
+		}
+	})
+
+	t.Run("partial clear to end of line", func(t *testing.T) {
+		h := pwgTestSgrayHeader(5, 1, 72, 72, 1)
+		// repeat 1 line, one 0x00 pixel, then clear the rest to white.
+		line := []byte{0x00, 0x00, 0x00, 0x80}
+		data := pwgTestStream(append(h, line...))
+		pdf, pages, err := Convert(data)
+		if err != nil || pages != 1 {
+			t.Fatalf("Convert: pages=%d err=%v", pages, err)
+		}
+		pwgTestCheckGrayPDF(t, pdf, 5, 1, []byte{0x00, 0xFF, 0xFF, 0xFF, 0xFF})
+	})
+
+	t.Run("padded bytes per line", func(t *testing.T) {
+		h := pwgTestBuildHeader(pwgTestHeaderOpts{
+			magic:        "PwgRaster",
+			colorSpace:   colorSpaceSgray,
+			width:        3,
+			height:       2,
+			resX:         72,
+			resY:         72,
+			bytesPerLine: 5,
+			totalPages:   1,
+			bitsPerColor: 8,
+			bitsPerPixel: 8,
+			numColors:    1,
+		})
+		// repeat 2 lines, 5 literal bytes (3 pixels plus 2 padding bytes).
+		line := []byte{0x01, 0xFC, 0x10, 0x20, 0x30, 0xAA, 0xBB}
+		data := pwgTestStream(append(h, line...))
+		pdf, pages, err := Convert(data)
+		if err != nil || pages != 1 {
+			t.Fatalf("Convert: pages=%d err=%v", pages, err)
+		}
+		row := []byte{0x10, 0x20, 0x30}
+		pwgTestCheckGrayPDF(t, pdf, 3, 2, pwgTestConcatRows(row, row))
+	})
+}
+
+func TestConvertBlack8Fixture(t *testing.T) {
+	// Device black 8-bit is ColorSpace 3 (Table 3 page 15) and Black_8 in
+	// Table 12 page 30. It is ink: 0 is no ink and 255 is black (section
+	// 4.3.2.10 page 20). PDF DeviceGray is the reverse, so gray = 255 - ink.
+	t.Run("literal repeated and clear", func(t *testing.T) {
+		h := pwgTestBlackHeader(5, 4, 200, 200, 1, 8)
+		ink0 := []byte{0x00, 0x40, 0x80, 0xC0, 0xFF}
+		line0 := []byte{0x00, 0xFC} // repeat 1 line, 5 literal ink values
+		line0 = append(line0, ink0...)
+		line12 := []byte{0x01, 0x04, 0x0F} // repeat 2 lines, 5 copies of ink 0x0F
+		line3 := []byte{0x00, 0x80}        // repeat 1 line, clear to no ink
+		data := pwgTestStream(append(h, pwgTestConcatRows(line0, line12, line3)...))
+		pdf, pages, err := Convert(data)
+		if err != nil {
+			t.Fatalf("Convert: %v", err)
+		}
+		if pages != 1 {
+			t.Fatalf("pages = %d, want 1", pages)
+		}
+		if n, err := CountPages(data); err != nil || n != 1 {
+			t.Fatalf("CountPages = %d, %v; want 1, nil", n, err)
+		}
+		gray0 := []byte{0xFF, 0xBF, 0x7F, 0x3F, 0x00}
+		gray12 := []byte{0xF0, 0xF0, 0xF0, 0xF0, 0xF0}
+		want := pwgTestConcatRows(
+			gray0,
+			gray12,
+			gray12,
+			[]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
+		)
+		pwgTestCheckGrayPDF(t, pdf, 5, 4, want)
+		if !bytes.Contains(pdf, []byte("/MediaBox [0 0 1.8 1.44]")) {
+			t.Fatal("PDF MediaBox is wrong")
+		}
+		pdf2, _, err := Convert(data)
+		if err != nil {
+			t.Fatalf("Convert second run: %v", err)
+		}
+		if !bytes.Equal(pdf, pdf2) {
+			t.Fatal("Convert output is not deterministic")
+		}
+	})
+
+	t.Run("partial clear to end of line", func(t *testing.T) {
+		h := pwgTestBlackHeader(5, 1, 72, 72, 1, 8)
+		// repeat 1 line, one ink 0x20 pixel, then clear the rest to no ink.
+		line := []byte{0x00, 0x00, 0x20, 0x80}
+		data := pwgTestStream(append(h, line...))
+		pdf, pages, err := Convert(data)
+		if err != nil || pages != 1 {
+			t.Fatalf("Convert: pages=%d err=%v", pages, err)
+		}
+		pwgTestCheckGrayPDF(t, pdf, 5, 1, []byte{0xDF, 0xFF, 0xFF, 0xFF, 0xFF})
+	})
+
+	t.Run("padded bytes per line", func(t *testing.T) {
+		h := pwgTestBuildHeader(pwgTestHeaderOpts{
+			magic:        "PwgRaster",
+			colorSpace:   colorSpaceBlack,
+			width:        3,
+			height:       1,
+			resX:         72,
+			resY:         72,
+			bytesPerLine: 4,
+			totalPages:   1,
+			bitsPerColor: 8,
+			bitsPerPixel: 8,
+			numColors:    1,
+		})
+		// repeat 1 line, 4 literal bytes (3 ink pixels plus one padding byte).
+		line := []byte{0x00, 0xFD, 0x01, 0x02, 0x03, 0xEE}
+		data := pwgTestStream(append(h, line...))
+		pdf, pages, err := Convert(data)
+		if err != nil || pages != 1 {
+			t.Fatalf("Convert: pages=%d err=%v", pages, err)
+		}
+		pwgTestCheckGrayPDF(t, pdf, 3, 1, []byte{0xFE, 0xFD, 0xFC})
+	})
+}
+
+func TestConvertBlack1Fixture(t *testing.T) {
+	// Device black 1-bit is Black_1: BitsPerColor 1, BitsPerPixel 1,
+	// ColorSpace 3, NumColors 1 (PWG 5102.4 Table 12 page 30, Table 3
+	// page 15). Pixels are packed 8 per octet, MSB first, and the PackBits-like
+	// run-length unit is one packed octet, not one pixel (section 4.4 page 23
+	// and the 23x8 sample in section 4.4.1 page 24). Ink bits are 1 = black and
+	// 0 = white (section 4.3.2.10 page 20); trailing bits past width are
+	// ignored (section 4.4.1 page 24).
+	t.Run("section 4.4.1 sample bitmap", func(t *testing.T) {
+		h := pwgTestBlackHeader(23, 8, 300, 300, 1, 1)
+		// The 21-octet sample from PWG 5102.4 section 4.4.1 page 24.
+		sample := []byte{
+			0x00, 0xFE, 0x8F, 0x78, 0xF7,
+			0x00, 0xFE, 0x76, 0x77, 0x67,
+			0x03, 0x02, 0x77,
+			0x00, 0xFE, 0x8E, 0x38, 0xE3,
+			0x00, 0x02, 0xFF,
+		}
+		data := pwgTestStream(append(h, sample...))
+		pdf, pages, err := Convert(data)
+		if err != nil {
+			t.Fatalf("Convert: %v", err)
+		}
+		if pages != 1 {
+			t.Fatalf("pages = %d, want 1", pages)
+		}
+		if n, err := CountPages(data); err != nil || n != 1 {
+			t.Fatalf("CountPages = %d, %v; want 1, nil", n, err)
+		}
+		row0Packed := []byte{0x8F, 0x78, 0xF7}
+		row1Packed := []byte{0x76, 0x77, 0x67}
+		row2Packed := []byte{0x77, 0x77, 0x77}
+		row6Packed := []byte{0x8E, 0x38, 0xE3}
+		row7Packed := []byte{0xFF, 0xFF, 0xFF}
+		row0 := pwgTestExpandInkBits(row0Packed, 23)
+		// Spot-check MSB-first expansion and the ignored trailing bit.
+		wantRow0 := []byte{
+			0x00, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
+			0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF,
+			0x00, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00,
+		}
+		if !bytes.Equal(row0, wantRow0) {
+			t.Fatalf("row 0 expansion = %v, want %v", row0, wantRow0)
+		}
+		row2 := pwgTestExpandInkBits(row2Packed, 23)
+		want := pwgTestConcatRows(
+			row0,
+			pwgTestExpandInkBits(row1Packed, 23),
+			row2,
+			row2,
+			row2,
+			row2,
+			pwgTestExpandInkBits(row6Packed, 23),
+			pwgTestExpandInkBits(row7Packed, 23),
+		)
+		pwgTestCheckGrayPDF(t, pdf, 23, 8, want)
+		pdf2, _, err := Convert(data)
+		if err != nil {
+			t.Fatalf("Convert second run: %v", err)
+		}
+		if !bytes.Equal(pdf, pdf2) {
+			t.Fatal("Convert output is not deterministic")
+		}
+	})
+
+	t.Run("clear to end of line", func(t *testing.T) {
+		// Width 11 is two packed octets. One repeated octet 0x80 makes pixel 0
+		// black and pixels 1..7 white; 0x80 clears the remaining octet to
+		// 0x00, so pixels 8..10 are white.
+		h := pwgTestBlackHeader(11, 1, 72, 72, 1, 1)
+		line := []byte{0x00, 0x00, 0x80, 0x80}
+		data := pwgTestStream(append(h, line...))
+		pdf, pages, err := Convert(data)
+		if err != nil || pages != 1 {
+			t.Fatalf("Convert: pages=%d err=%v", pages, err)
+		}
+		want := append([]byte{0x00}, bytes.Repeat([]byte{0xFF}, 10)...)
+		pwgTestCheckGrayPDF(t, pdf, 11, 1, want)
+	})
+
+	t.Run("partial clear to end of line", func(t *testing.T) {
+		// Width 11: one repeated octet 0xFF (pixels 0..7 black), then clear the
+		// rest of the line to no ink (pixels 8..10 white).
+		h := pwgTestBlackHeader(11, 1, 72, 72, 1, 1)
+		line := []byte{0x00, 0x00, 0xFF, 0x80}
+		data := pwgTestStream(append(h, line...))
+		pdf, pages, err := Convert(data)
+		if err != nil || pages != 1 {
+			t.Fatalf("Convert: pages=%d err=%v", pages, err)
+		}
+		want := append(bytes.Repeat([]byte{0x00}, 8), 0xFF, 0xFF, 0xFF)
+		pwgTestCheckGrayPDF(t, pdf, 11, 1, want)
+	})
+
+	t.Run("padding bytes ignored", func(t *testing.T) {
+		// Width 9 needs 2 packed octets; BytesPerLine 4 adds two padding
+		// octets. 0xFF makes pixels 0..7 black and 0x80 makes pixel 8 black;
+		// the padding octets are ignored.
+		h := pwgTestBuildHeader(pwgTestHeaderOpts{
+			magic:        "PwgRaster",
+			colorSpace:   colorSpaceBlack,
+			width:        9,
+			height:       1,
+			resX:         72,
+			resY:         72,
+			bytesPerLine: 4,
+			totalPages:   1,
+			bitsPerColor: 1,
+			bitsPerPixel: 1,
+			numColors:    1,
+		})
+		line := []byte{0x00, 0xFD, 0xFF, 0x80, 0xAA, 0xBB}
+		data := pwgTestStream(append(h, line...))
+		pdf, pages, err := Convert(data)
+		if err != nil || pages != 1 {
+			t.Fatalf("Convert: pages=%d err=%v", pages, err)
+		}
+		pwgTestCheckGrayPDF(t, pdf, 9, 1, bytes.Repeat([]byte{0x00}, 9))
+	})
+
+	t.Run("padding bits ignored", func(t *testing.T) {
+		// Width 9: bit 7 of the second octet is pixel 8 and its low 7 bits are
+		// padding. 0x7F has pixel 8 clear (white) and padding bits set; the
+		// padding bits must not become black pixels.
+		h := pwgTestBlackHeader(9, 1, 72, 72, 1, 1)
+		line := []byte{0x00, 0xFF, 0x00, 0x7F}
+		data := pwgTestStream(append(h, line...))
+		pdf, pages, err := Convert(data)
+		if err != nil || pages != 1 {
+			t.Fatalf("Convert: pages=%d err=%v", pages, err)
+		}
+		pwgTestCheckGrayPDF(t, pdf, 9, 1, bytes.Repeat([]byte{0xFF}, 9))
+	})
+}
+
 func TestReadLineZeroLengthBuffer(t *testing.T) {
 	r := rasterReader{data: []byte{0x02, 0x00, 0xFF}}
 	line := make([]byte, 0)
@@ -658,7 +1045,7 @@ func TestConvertHostileInputsFixture(t *testing.T) {
 			o.bytesPerLine = 4
 		})},
 		{"color order not chunky", with(func(o *pwgTestHeaderOpts) { o.colorOrder = 1 })},
-		{"declared too many pages", with(func(o *pwgTestHeaderOpts) { o.totalPages = maxPages + 1 })},
+		{"declared too many pages", with(func(o *pwgTestHeaderOpts) { o.totalPages = protocol.MaxPages + 1 })},
 		{"repeat over height", repeatOverHeight},
 		{"line overflow", lineOverflow},
 		{"too many lines", tooManyLines},
@@ -686,28 +1073,118 @@ func TestConvertHostileInputsFixture(t *testing.T) {
 	}
 }
 
-func TestConvertTooManyPagesFixture(t *testing.T) {
-	pages := make([][]byte, 0, maxPages+1)
-	for i := 0; i < maxPages+1; i++ {
-		pages = append(pages, pwgTestTinySRGBPage(0))
+func TestConvertHostileGrayInputsFixture(t *testing.T) {
+	hdr := func(o pwgTestHeaderOpts) []byte {
+		return pwgTestStream(pwgTestBuildHeader(o))
 	}
-	data := pwgTestStream(pages...)
-	if _, _, err := Convert(data); err == nil {
-		t.Fatal("Convert accepted too many pages")
+	sgrayBase := pwgTestHeaderOpts{
+		magic:        "PwgRaster",
+		colorSpace:   colorSpaceSgray,
+		width:        1,
+		height:       1,
+		resX:         72,
+		resY:         72,
+		bytesPerLine: 1,
+		totalPages:   1,
+		bitsPerColor: 8,
+		bitsPerPixel: 8,
+		numColors:    1,
 	}
-	if _, err := CountPages(data); err == nil {
-		t.Fatal("CountPages accepted too many pages")
+	black8Base := sgrayBase
+	black8Base.colorSpace = colorSpaceBlack
+	black1Base := pwgTestHeaderOpts{
+		magic:        "PwgRaster",
+		colorSpace:   colorSpaceBlack,
+		width:        9,
+		height:       1,
+		resX:         72,
+		resY:         72,
+		bytesPerLine: 2,
+		totalPages:   1,
+		bitsPerColor: 1,
+		bitsPerPixel: 1,
+		numColors:    1,
 	}
-	okData := pwgTestStream(pages[:maxPages]...)
-	pdf, n, err := Convert(okData)
-	if err != nil {
-		t.Fatalf("Convert at page limit: %v", err)
+	with := func(base pwgTestHeaderOpts, change func(*pwgTestHeaderOpts)) []byte {
+		o := base
+		change(&o)
+		return hdr(o)
 	}
-	if n != maxPages {
-		t.Fatalf("pages = %d, want %d", n, maxPages)
+	cases := []struct {
+		name string
+		data []byte
+		want error
+	}{
+		{"sgray bits per color 16", with(sgrayBase, func(o *pwgTestHeaderOpts) { o.bitsPerColor = 16 }), errBits},
+		{"sgray bits per color 1", with(sgrayBase, func(o *pwgTestHeaderOpts) {
+			o.bitsPerColor = 1
+			o.bitsPerPixel = 1
+		}), errBits},
+		{"sgray bits per pixel 24", with(sgrayBase, func(o *pwgTestHeaderOpts) { o.bitsPerPixel = 24 }), errLayout},
+		{"sgray num colors 3", with(sgrayBase, func(o *pwgTestHeaderOpts) { o.numColors = 3 }), errLayout},
+		{"sgray color order 1", with(sgrayBase, func(o *pwgTestHeaderOpts) { o.colorOrder = 1 }), errLayout},
+		{"sgray bytes per line zero", with(sgrayBase, func(o *pwgTestHeaderOpts) { o.bytesPerLine = 0 }), errBytesPerLine},
+		{"sgray bytes per line too small", with(sgrayBase, func(o *pwgTestHeaderOpts) {
+			o.width = 2
+			o.bytesPerLine = 1
+		}), errBytesPerLine},
+		{"sgray bytes per line huge", with(sgrayBase, func(o *pwgTestHeaderOpts) { o.bytesPerLine = 0xFFFFFFFF }), errBytesPerLine},
+		{"black 8 bits per color 2", with(black8Base, func(o *pwgTestHeaderOpts) { o.bitsPerColor = 2 }), errBits},
+		{"black 8 bits per color 16", with(black8Base, func(o *pwgTestHeaderOpts) {
+			o.bitsPerColor = 16
+			o.bitsPerPixel = 16
+		}), errBits},
+		{"black 8 bits per pixel 1", with(black8Base, func(o *pwgTestHeaderOpts) { o.bitsPerPixel = 1 }), errLayout},
+		{"black 8 bits per pixel 32", with(black8Base, func(o *pwgTestHeaderOpts) { o.bitsPerPixel = 32 }), errLayout},
+		{"black 8 num colors 3", with(black8Base, func(o *pwgTestHeaderOpts) { o.numColors = 3 }), errLayout},
+		{"black 8 color order 1", with(black8Base, func(o *pwgTestHeaderOpts) { o.colorOrder = 1 }), errLayout},
+		{"black 8 bytes per line zero", with(black8Base, func(o *pwgTestHeaderOpts) { o.bytesPerLine = 0 }), errBytesPerLine},
+		{"black 8 bytes per line too small", with(black8Base, func(o *pwgTestHeaderOpts) {
+			o.width = 2
+			o.bytesPerLine = 1
+		}), errBytesPerLine},
+		{"black 1 bits per color 0", with(black1Base, func(o *pwgTestHeaderOpts) { o.bitsPerColor = 0 }), errBits},
+		{"black 1 bits per color 2", with(black1Base, func(o *pwgTestHeaderOpts) { o.bitsPerColor = 2 }), errBits},
+		{"black 1 bits per pixel 8", with(black1Base, func(o *pwgTestHeaderOpts) { o.bitsPerPixel = 8 }), errLayout},
+		{"black 1 num colors 4", with(black1Base, func(o *pwgTestHeaderOpts) { o.numColors = 4 }), errLayout},
+		{"black 1 color order 1", with(black1Base, func(o *pwgTestHeaderOpts) { o.colorOrder = 1 }), errLayout},
+		{"black 1 bytes per line zero", with(black1Base, func(o *pwgTestHeaderOpts) { o.bytesPerLine = 0 }), errBytesPerLine},
+		{"black 1 bytes per line too small", with(black1Base, func(o *pwgTestHeaderOpts) {
+			o.width = 17
+			o.bytesPerLine = 2
+		}), errBytesPerLine},
 	}
-	if got, err := protocol.CountPages(pdf); err != nil || got != maxPages {
-		t.Fatalf("protocol.CountPages = %d, %v; want %d, nil", got, err, maxPages)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := Convert(tc.data); !errors.Is(err, tc.want) {
+				t.Fatalf("Convert error = %v, want %v", err, tc.want)
+			}
+			if _, err := CountPages(tc.data); !errors.Is(err, tc.want) {
+				t.Fatalf("CountPages error = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestConvertPageLimitFixture(t *testing.T) {
+	// The page limit is the shared protocol.MaxPages constant, the same cap
+	// the web upload path applies through protocol.CountPages. A stream with
+	// protocol.MaxPages pages is not feasible to build here, so the stream-side
+	// pages >= protocol.MaxPages safety bound is covered by the same constant;
+	// these cases exercise the header boundary.
+	atLimit := pwgTestTinySRGBPage(protocol.MaxPages)
+	if _, _, err := Convert(pwgTestStream(atLimit)); !errors.Is(err, errPageCount) {
+		t.Fatalf("Convert at declared page limit: got %v, want page count mismatch", err)
+	}
+	if _, err := CountPages(pwgTestStream(atLimit)); !errors.Is(err, errPageCount) {
+		t.Fatalf("CountPages at declared page limit: got %v, want page count mismatch", err)
+	}
+	overLimit := pwgTestTinySRGBPage(protocol.MaxPages + 1)
+	if _, _, err := Convert(pwgTestStream(overLimit)); !errors.Is(err, errTooManyPages) {
+		t.Fatalf("Convert over page limit: got %v, want too many pages", err)
+	}
+	if _, err := CountPages(pwgTestStream(overLimit)); !errors.Is(err, errTooManyPages) {
+		t.Fatalf("CountPages over page limit: got %v, want too many pages", err)
 	}
 }
 

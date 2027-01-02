@@ -925,7 +925,7 @@ func (s *Service) ippGetJobAttributes(req *ipp.Request, ctx *ippRequestContext) 
 	if job == nil {
 		if recID, ok := s.ippIDToRec[id]; ok {
 			s.mu.Lock()
-			if j := s.jobs[recID]; j != nil && j.Person == ctx.person && j.Printer == ctx.printer.ID {
+			if j := s.jobs[recID]; j != nil && j.Person == ctx.person && j.Printer == ctx.printer.ID && ippJobVisible(j) {
 				cp := *j
 				job = &cp
 			}
@@ -977,7 +977,7 @@ func (s *Service) ippGetJobs(req *ipp.Request, ctx *ippRequestContext) ippReply 
 	s.mu.Lock()
 	for id, recID := range s.ippIDToRec {
 		j := s.jobs[recID]
-		if j == nil || j.Person != ctx.person || j.Printer != ctx.printer.ID {
+		if j == nil || j.Person != ctx.person || j.Printer != ctx.printer.ID || !ippJobVisible(j) {
 			continue
 		}
 		state, _ := ippJobState(j.State)
@@ -1062,7 +1062,14 @@ func (s *Service) ippCancelJob(req *ipp.Request, ctx *ippRequestContext) ippRepl
 			s.signalLocked()
 			s.logger.Printf("job %s canceled", j.ID)
 			return ippErrorReply(ipp.StatusSuccessfulOK)
-		case protocol.StatePrinting, protocol.StatePrinted, protocol.StateUnknown:
+		case protocol.StatePrinted:
+			// RFC 8011 section 4.3.3 permits Cancel-Job only for non-terminal jobs;
+			// Windows' Microsoft IPP Class Driver uses Get-Jobs/Get-Job-Attributes
+			// for job management (Microsoft Learn, "Using Microsoft IPP Class Driver
+			// with the Universal Print connector"). Treat a late purge cancel as
+			// successful without altering the durable job record or accounting.
+			return ippErrorReply(ipp.StatusSuccessfulOK)
+		case protocol.StatePrinting, protocol.StateUnknown:
 			return ippErrorReply(ipp.StatusClientErrorNotPossible)
 		case protocol.StateFailed, protocol.StateExpired:
 			return ippErrorReply(ipp.StatusSuccessfulOK)
@@ -1089,6 +1096,23 @@ func ippJobState(state protocol.State) (int, string) {
 		return 7, "none" // canceled
 	}
 	return 6, "none"
+}
+
+// RFC 8011 section 5.3.7.2 permits zero-second Job Retention and Job Removal.
+// Terminal print records stay durable for counts and the admin queue, while
+// their IPP view is removed immediately. The Microsoft IPP Class Driver's
+// documented job-management operations include Get-Jobs/Get-Job-Attributes;
+// this endpoint therefore ends that view by returning no job after completion.
+func ippJobVisible(j *JobRecord) bool {
+	if j == nil {
+		return false
+	}
+	switch j.State {
+	case protocol.StatePrinted, protocol.StateFailed, protocol.StateExpired:
+		return false
+	default:
+		return true
+	}
 }
 
 func ippJobURI(printerURI string, id int32) string {
@@ -1785,6 +1809,7 @@ func (s *Service) ippPrinterAttributes(person string, printer protocol.Printer, 
 			"print-quality", "printer-resolution", "orientation-requested",
 			"document-format", "job-name", "document-name"),
 		ippAttrBool("job-ids-supported", true),
+		ippAttrInteger("job-retention-period", 0),
 		ippAttrKeyword("job-password-encryption-supported", "none"),
 		ippAttrNoValue("job-preferred-attributes-supported"),
 		ippAttrNoValue("job-resolvers-supported"),

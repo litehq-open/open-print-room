@@ -769,6 +769,7 @@ var ippRequiredPrinterAttributeNames = []string{
 	"job-constraints-supported",
 	"job-creation-attributes-supported",
 	"job-ids-supported",
+	"job-retention-period",
 	"job-password-encryption-supported",
 	"job-preferred-attributes-supported",
 	"job-resolvers-supported",
@@ -2508,14 +2509,7 @@ func TestIPPGetJobAttributes(t *testing.T) {
 		t.Fatalf("report failed status = %d (body %s)", httpResp.StatusCode, repBody)
 	}
 	_, _, resp = ippDo(t, env, token, ippGetJobRequest(31, 2))
-	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
-	g = ippJobGroup(t, resp)
-	if v, ok := g.Enum("job-state"); !ok || v != 8 {
-		t.Errorf("failed job-state = (%d, %v), want 8", v, ok)
-	}
-	if v, ok := g.Int("job-impressions-completed"); !ok || v != 0 {
-		t.Errorf("failed job-impressions-completed = (%d, %v), want 0", v, ok)
-	}
+	ippExpectStatus(t, resp, ipp.StatusClientErrorNotFound)
 	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(32, 2))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 
@@ -2560,14 +2554,7 @@ func TestIPPGetJobAttributes(t *testing.T) {
 	clock.Tick(25 * time.Hour)
 	env.svc.Sweep()
 	_, _, resp = ippDo(t, env, token, ippGetJobRequest(37, 4))
-	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
-	g = ippJobGroup(t, resp)
-	if v, ok := g.Enum("job-state"); !ok || v != 7 {
-		t.Errorf("expired job-state = (%d, %v), want 7", v, ok)
-	}
-	if v, ok := g.Int("job-impressions-completed"); !ok || v != 0 {
-		t.Errorf("expired job-impressions-completed = (%d, %v), want 0", v, ok)
-	}
+	ippExpectStatus(t, resp, ipp.StatusClientErrorNotFound)
 	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(38, 4))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 
@@ -2695,11 +2682,11 @@ func TestIPPGetJobs(t *testing.T) {
 	// Default lists all of this person's jobs on this printer, newest first.
 	_, _, resp := ippDo(t, env, token, ippGetJobsRequest(10, ""))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
-	if len(resp.Groups) != 1+4 {
-		t.Fatalf("Get-Jobs groups = %d, want operation and 4 jobs", len(resp.Groups))
+	if len(resp.Groups) != 1+2 {
+		t.Fatalf("Get-Jobs groups = %d, want operation and 2 visible jobs", len(resp.Groups))
 	}
-	if got := ippJobIDsInResponse(t, resp); !ippSameIDs(got, []int32{4, 3, 2, 1}) {
-		t.Errorf("Get-Jobs ids = %v, want [4 3 2 1]", got)
+	if got := ippJobIDsInResponse(t, resp); !ippSameIDs(got, []int32{4, 3}) {
+		t.Errorf("Get-Jobs ids = %v, want [4 3]", got)
 	}
 	g := ippJobGroups(resp)[0]
 	if v, ok := g.URI("job-uri"); !ok || v != printerURI+"/4" {
@@ -2732,13 +2719,13 @@ func TestIPPGetJobs(t *testing.T) {
 	}
 	_, _, resp = ippDo(t, env, token, ippGetJobsRequest(12, "completed"))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
-	if got := ippJobIDsInResponse(t, resp); !ippSameIDs(got, []int32{2, 1}) {
-		t.Errorf("Get-Jobs completed ids = %v, want [2 1]", got)
+	if got := ippJobIDsInResponse(t, resp); len(got) != 0 {
+		t.Errorf("Get-Jobs completed ids = %v, want none after zero-second retention", got)
 	}
 	_, _, resp = ippDo(t, env, token, ippGetJobsRequest(13, "all"))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
-	if got := ippJobIDsInResponse(t, resp); !ippSameIDs(got, []int32{4, 3, 2, 1}) {
-		t.Errorf("Get-Jobs all ids = %v, want [4 3 2 1]", got)
+	if got := ippJobIDsInResponse(t, resp); !ippSameIDs(got, []int32{4, 3}) {
+		t.Errorf("Get-Jobs all ids = %v, want [4 3]", got)
 	}
 
 	// Bad which-jobs values.
@@ -2768,8 +2755,8 @@ func TestIPPGetJobs(t *testing.T) {
 	}
 	_, _, resp = ippDo(t, env, token, ippGetJobsRequest(21, ""))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
-	if got := ippJobIDsInResponse(t, resp); !ippSameIDs(got, []int32{7, 4, 3, 2, 1}) {
-		t.Errorf("Get-Jobs with a pending job ids = %v, want [7 4 3 2 1]", got)
+	if got := ippJobIDsInResponse(t, resp); !ippSameIDs(got, []int32{7, 4, 3}) {
+		t.Errorf("Get-Jobs with a pending job ids = %v, want [7 4 3]", got)
 	}
 	_, _, resp = ippDo(t, env, token, ippGetJobRequest(22, 7))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
@@ -2777,6 +2764,90 @@ func TestIPPGetJobs(t *testing.T) {
 		t.Errorf("waiting job reasons = %v, want job-incoming", reasons)
 	}
 	env.ippAssertNoTempFiles()
+}
+
+func TestIPPFinishedJobsLeaveOnlyTheIPPView(t *testing.T) {
+	env, clock := newIPPClockEnv(t, nil)
+	token := env.ippNewAddress("member-001", "harbour-front")
+	_, _, printerResp := ippDo(t, env, token, ippGetPrinterRequest(90))
+	ippExpectStatus(t, printerResp, ipp.StatusSuccessfulOK)
+	if v, ok := ippPrinterGroup(t, printerResp).Int("job-retention-period"); !ok || v != 0 {
+		t.Fatalf("job-retention-period = (%d, %v), want 0 seconds", v, ok)
+	}
+	makeFinal := func(reqID int32, result string, cancel bool) int32 {
+		t.Helper()
+		_, _, resp := ippDoDoc(t, env, token, ippPrintJobRequest(reqID, "application/pdf"), makeTestPDF(1))
+		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+		id := ippResponseJobID(t, resp)
+		job := env.ippJobByID(id)
+		if cancel {
+			_, _, resp = ippDo(t, env, token, ippCancelJobRequest(reqID+100, id))
+			ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+		} else {
+			claimed := env.claimOK(testPCFrontToken, "harbour-front-pc")
+			if claimed.JobID != job.ID {
+				t.Fatalf("claimed job %q, want %q", claimed.JobID, job.ID)
+			}
+			pages := 0
+			if result == protocol.ResultPrinted {
+				pages = job.TotalPages
+			}
+			if r, body := env.report(testPCFrontToken, job.ID, protocol.Report{Result: result, PagesPrinted: pages}); r.StatusCode != http.StatusOK {
+				t.Fatalf("report %s status = %d (body %s)", result, r.StatusCode, body)
+			}
+		}
+		return id
+	}
+
+	printedID := makeFinal(1, protocol.ResultPrinted, false)
+	failedID := makeFinal(2, protocol.ResultFailed, false)
+	canceledID := makeFinal(3, "", true)
+	// One live job remains visible through time advances and cannot be removed
+	// by an old job's zero-second retention.
+	_, _, resp := ippDoDoc(t, env, token, ippPrintJobRequest(4, "application/pdf"), makeTestPDF(1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	liveID := ippResponseJobID(t, resp)
+	live := env.ippJobByID(liveID)
+	if claim := env.claimOK(testPCFrontToken, "harbour-front-pc"); claim.JobID != live.ID {
+		t.Fatalf("claimed live job %q, want %q", claim.JobID, live.ID)
+	}
+	clock.Tick(time.Second)
+
+	for _, id := range []int32{printedID, failedID, canceledID} {
+		_, _, resp = ippDo(t, env, token, ippGetJobRequest(20+id, id))
+		ippExpectStatus(t, resp, ipp.StatusClientErrorNotFound)
+		_, _, resp = ippDo(t, env, token, ippCancelJobRequest(30+id, id))
+		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+		_, _, resp = ippDo(t, env, token, ippCancelJobRequest(40+id, id))
+		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	}
+	for _, which := range []string{"", "all", "not-completed", "completed"} {
+		_, _, resp = ippDo(t, env, token, ippGetJobsRequest(50, which))
+		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+		if got := ippJobIDsInResponse(t, resp); !ippSameIDs(got, []int32{liveID}) {
+			t.Errorf("Get-Jobs which=%q ids = %v, want live job [%d]", which, got, liveID)
+		}
+	}
+	before := env.ippSnapshot()
+	if before.jobs != 4 {
+		t.Fatalf("stored job count = %d, want 4 durable records", before.jobs)
+	}
+	for _, id := range []int32{printedID, failedID, canceledID} {
+		_, _, resp = ippDo(t, env, token, ippCancelJobRequest(60+id, id))
+		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	}
+	env.ippAssertSnapshotUnchanged(before, "late Cancel-Job on finished jobs")
+	for _, id := range []int32{printedID, failedID, canceledID} {
+		j := env.ippJobByID(id)
+		if j.ID == "" {
+			t.Errorf("durable job %d was removed from storage", id)
+		}
+	}
+	_, _, resp = ippDo(t, env, token, ippGetJobRequest(70, liveID))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if v, ok := ippJobGroup(t, resp).Enum("job-state"); !ok || v != 5 {
+		t.Errorf("still-printing job state = (%d, %v), want processing", v, ok)
+	}
 }
 
 func TestIPPCancelJob(t *testing.T) {
@@ -2822,16 +2893,9 @@ func TestIPPCancelJob(t *testing.T) {
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 	env.ippAssertSnapshotUnchanged(before, "repeat Cancel-Job")
 	_, _, resp = ippDo(t, env, token, ippGetJobRequest(4, 1))
-	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
-	g := ippJobGroup(t, resp)
-	if v, ok := g.Enum("job-state"); !ok || v != 8 {
-		t.Errorf("canceled job-state = (%d, %v), want 8", v, ok)
-	}
-	if v, ok := g.Int("job-impressions-completed"); !ok || v != 0 {
-		t.Errorf("canceled job-impressions-completed = (%d, %v), want 0", v, ok)
-	}
+	ippExpectStatus(t, resp, ipp.StatusClientErrorNotFound)
 
-	// A printing job cannot be canceled; a printed one cannot either.
+	// A printing job cannot be canceled; a printed one accepts late purge cancels.
 	clock.Tick(2 * time.Minute)
 	ippPrintJob(t, env, token, 5, makeTestPDF(1))
 	j = env.ippJobByID(2)
@@ -2848,9 +2912,11 @@ func TestIPPCancelJob(t *testing.T) {
 		t.Fatalf("report printed status = %d (body %s)", r.StatusCode, b)
 	}
 	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(7, 2))
-	ippExpectStatus(t, resp, ipp.StatusClientErrorNotPossible)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(8, 2))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 	if env.ippJobByID(2).State != protocol.StatePrinted {
-		t.Errorf("printed job changed state after refused cancel")
+		t.Errorf("printed job changed state after late cancel")
 	}
 
 	// A failed job cancel is idempotent; an unknown-result job is not

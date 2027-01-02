@@ -113,7 +113,7 @@ func TestClearedCompanyOverrideSurvivesRestart(t *testing.T) {
 		t.Fatal("admin login did not issue a pending cookie after restart")
 	}
 	loginBody := loginRec.Body.String()
-	csrf := restarted.loginCSRF(pending.Value)
+	csrf = restarted.loginCSRF(pending.Value)
 	if !strings.Contains(loginBody, csrf) {
 		t.Fatal("admin login page did not contain its CSRF value")
 	}

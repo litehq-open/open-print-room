@@ -190,6 +190,7 @@ func makeTestJob(pdf []byte, jobID string, opts protocol.Options) protocol.Job {
 		Copies:    opts.Copies,
 		Color:     opts.Color,
 		Duplex:    opts.Duplex,
+		DuplexBinding: opts.DuplexBinding,
 		Paper:     opts.Paper,
 		Size:      int64(len(pdf)),
 		SHA256:    hex.EncodeToString(sum[:]),
@@ -241,6 +242,7 @@ func TestSpoolerReceivesPJLHeadAndPDFOnce(t *testing.T) {
 		{"copies 2 mono single A4", protocol.Options{Copies: 2, Color: false, Duplex: false, Paper: protocol.PaperA4}},
 		{"copies 3 color single A3", protocol.Options{Copies: 3, Color: true, Duplex: false, Paper: protocol.PaperA3}},
 		{"copies 99 mono duplex A3", protocol.Options{Copies: 99, Color: false, Duplex: true, Paper: protocol.PaperA3}},
+		{"short-edge duplex", protocol.Options{Copies: 2, Color: false, Duplex: true, DuplexBinding: "short-edge", Paper: protocol.PaperA4}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -258,12 +260,16 @@ func TestSpoolerReceivesPJLHeadAndPDFOnce(t *testing.T) {
 				duplex = "ON"
 			}
 			render := "GRAYSCALE"
+			binding := "LONGEDGE"
+			if tc.opts.DuplexBinding == "short-edge" {
+				binding = "SHORTEDGE"
+			}
 			if tc.opts.Color {
 				render = "COLOR"
 			}
 			head := fmt.Sprintf(
-				"@PJL JOB\r\n@PJL SET COPIES=%d\r\n@PJL SET DUPLEX=%s\r\n@PJL SET BINDING=LONGEDGE\r\n@PJL SET RENDERMODE=%s\r\n@PJL SET PAPER=%s\r\n@PJL ENTER LANGUAGE=PDF\r\n",
-				tc.opts.Copies, duplex, render, tc.opts.Paper,
+				"@PJL JOB\r\n@PJL SET QTY=%d\r\n@PJL SET DUPLEX=%s\r\n@PJL SET BINDING=%s\r\n@PJL SET RENDERMODE=%s\r\n@PJL SET PAPER=%s\r\n@PJL ENTER LANGUAGE=PDF\r\n",
+				tc.opts.Copies, duplex, binding, render, tc.opts.Paper,
 			)
 			want := append([]byte(head), pdf...)
 
@@ -304,8 +310,8 @@ func TestInvalidOptionsRefused(t *testing.T) {
 		name   string
 		mutate func(*protocol.Job)
 	}{
-		{"paper with CRLF", func(j *protocol.Job) { j.Paper = "A4\r\n@PJL SET COPIES=99" }},
-		{"paper with newline", func(j *protocol.Job) { j.Paper = "A4\n@PJL SET COPIES=99" }},
+		{"paper with CRLF", func(j *protocol.Job) { j.Paper = "A4\r\n@PJL SET QTY=99" }},
+		{"paper with newline", func(j *protocol.Job) { j.Paper = "A4\n@PJL SET QTY=99" }},
 		{"paper with control char", func(j *protocol.Job) { j.Paper = "A4\x00" }},
 		{"paper outside fixed list", func(j *protocol.Job) { j.Paper = "A5" }},
 		{"copies zero", func(j *protocol.Job) { j.Copies = 0 }},

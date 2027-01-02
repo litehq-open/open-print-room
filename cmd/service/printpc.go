@@ -131,6 +131,7 @@ func (s *Service) handleClaim(w http.ResponseWriter, r *http.Request, pc PrintPC
 				Copies:    found.Options.Copies,
 				Color:     found.Options.Color,
 				Duplex:    found.Options.Duplex,
+				DuplexBinding: found.Options.DuplexBinding,
 				Paper:     found.Options.Paper,
 				Size:      found.Size,
 				SHA256:    found.SHA256,

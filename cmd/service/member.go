@@ -205,7 +205,7 @@ func (s *Service) renderMemberPage(ms memberSession) string {
 <p><label>PDF <input type="file" name="file" accept="application/pdf"></label></p>
 <p><label>Copies <input type="number" name="copies" value="1" min="1" max="99"></label></p>
 <p><label>Color <select name="color"><option value="false" selected>no</option><option value="true">yes</option></select></label></p>
-<p><label>Duplex <select name="duplex"><option value="false">no</option><option value="true">yes</option></select></label></p>
+<p><label>Sides <select name="sides"><option value="one-sided">one-sided</option><option value="two-sided-long-edge">two-sided long edge</option><option value="two-sided-short-edge">two-sided short edge</option></select></label></p>
 <p><label>Paper <select name="paper"><option value="A4">A4</option><option value="A3">A3</option></select></label></p>
 <p><button type="submit">Upload</button></p>
 </form>
@@ -306,13 +306,21 @@ func (s *Service) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		color = parsed
 	}
-	duplex, ok := parseStrictBool(r.FormValue("duplex"))
-	if !ok {
-		writePlain(w, http.StatusBadRequest, "Duplex must be true or false.")
-		return
+	duplex, binding := false, ""
+	if sides := r.FormValue("sides"); sides != "" {
+		switch sides {
+		case "one-sided":
+		case "two-sided-long-edge": duplex = true
+		case "two-sided-short-edge": duplex, binding = true, "short-edge"
+		default: writePlain(w, http.StatusBadRequest, "Sides must be one-sided or two-sided."); return
+		}
+	} else if value := r.FormValue("duplex"); value != "" {
+		var ok bool
+		duplex, ok = parseStrictBool(value)
+		if !ok { writePlain(w, http.StatusBadRequest, "Duplex must be true or false."); return }
 	}
 	paper := r.FormValue("paper")
-	opts := protocol.Options{Paper: paper, Copies: copies, Color: color, Duplex: duplex}
+	opts := protocol.Options{Paper: paper, Copies: copies, Color: color, Duplex: duplex, DuplexBinding: binding}
 	if err := opts.Validate(); err != nil {
 		writePlain(w, http.StatusBadRequest, "The job options are not valid.")
 		return

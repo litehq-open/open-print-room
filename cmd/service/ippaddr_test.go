@@ -162,8 +162,8 @@ func TestPersonalAddressCreateShowsOnceAndStoresHash(t *testing.T) {
 	}
 	// member-001 has two printers with no active address left (harbour-copy and
 	// harbour-legacy), and none for harbour-front.
-	if got := strings.Count(page, `action="/admin/people/member-001/addresses"`); got != 2 {
-		t.Errorf("create forms for member-001 = %d, want 2", got)
+	if got := strings.Count(page, `action="/admin/people/member-001/addresses"`); got != 3 {
+		t.Errorf("create forms for member-001 = %d, want 3", got)
 	}
 	if !strings.Contains(page, `name="printer" value="harbour-copy"`) {
 		t.Error("admin page does not offer a create form for a printer with no active address")
@@ -361,8 +361,8 @@ func TestPersonalAddressWithdrawImmediateIdempotentAndRollback(t *testing.T) {
 		strings.Contains(page, "/addresses/"+rec.ID+"/replace") {
 		t.Error("admin page offers Withdraw or Replace for a withdrawn address")
 	}
-	if got := strings.Count(page, `action="/admin/people/member-001/addresses"`); got != 3 {
-		t.Errorf("create forms for member-001 after withdraw = %d, want 3", got)
+	if got := strings.Count(page, `action="/admin/people/member-001/addresses"`); got != 4 {
+		t.Errorf("create forms for member-001 after withdraw = %d, want 4", got)
 	}
 
 	// A failed save rolls the withdraw back.

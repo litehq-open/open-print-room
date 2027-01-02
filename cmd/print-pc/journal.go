@@ -84,6 +84,7 @@ func validJournalEntry(e journalEntry) bool {
 			Copies: e.Job.Copies,
 			Color:  e.Job.Color,
 			Duplex: e.Job.Duplex,
+			DuplexBinding: e.Job.DuplexBinding,
 		}
 		if opts.Validate() != nil {
 			return false

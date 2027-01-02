@@ -163,7 +163,8 @@ Standalone mode works without a connected system. The admin makes one personal l
 | `printer` | a printer id in the session's allowed printers |
 | `copies` | integer 1 to 99 |
 | `color` | `true` or `false` |
-| `duplex` | `true` or `false` |
+| `sides` | `one-sided`, `two-sided-long-edge` or `two-sided-short-edge` |
+| `duplex` | `true` or `false` (accepted for older forms) |
 | `paper` | `A4` or `A3` |
 | `upload_id` | one-time upload number, random per form |
 
@@ -210,11 +211,11 @@ Standalone mode works without a connected system. The admin makes one personal l
 | Get-Jobs | `0x000A` | List this address's person's jobs for this printer |
 | Cancel-Job | `0x0008` | Cancel a job before printing |
 
-- The printer advertises the complete IPP Everywhere required attribute set. `printer-name`, `printer-info` and `printer-make-and-model` use the configured printer name. `printer-up-time`, `time-at-creation` and `time-at-processing` are Unix seconds.
-- `document-format-supported` is `application/pdf` and `image/pwg-raster`; PDF is the main format. `print-color-mode-supported` is `monochrome`, plus `color` for a color printer. The default is `monochrome`. `sides-supported` is `one-sided`, plus `two-sided-long-edge` for a duplex printer; the default is `one-sided`.
+- Each personal printer address has a kind: monochrome (the default) or color. A monochrome address advertises monochrome only and refuses `print-color-mode=color` with `client-error-attributes-or-values-not-supported` (`0x040B`). A color address advertises monochrome and color. The monochrome address uses the configured printer name; the color address appends ` color` in `printer-name`, `printer-info` and `printer-make-and-model`. There is one active address per person, printer and kind. The admin page offers both kinds; replacing or withdrawing an address works as before. The printer advertises supported values only, and omits unsupported attributes that have no real value. `printer-up-time`, `time-at-creation` and `time-at-processing` are Unix seconds.
+- `document-format-supported` is `application/pdf` and `image/pwg-raster`; PDF is the main format. `print-color-mode-supported` is `monochrome`, plus `color` for a color address. The default is `monochrome`. `sides-supported` is `one-sided`, plus `two-sided-long-edge` and `two-sided-short-edge` for a duplex printer; the default is `one-sided`.
 - `media-supported`, `media-ready` and `media-default` use `iso_a4_210x297mm` and `iso_a3_297x420mm` for configured sizes, with A4 as the default. `media-col-database`, `media-col-default` and each of `media-bottom-margin-supported`, `media-left-margin-supported`, `media-right-margin-supported` and `media-top-margin-supported` use margins of 423 (hundredths of a millimetre). The printer does not advertise borderless printing.
-- `copies-supported` is 1 to 99, with default 1. `pwg-raster-document-type-supported` is `sgray_8` and `srgb_8`, plus `cmyk_8` for a color printer. `pwg-raster-document-sheet-back` is `normal`. A `requested-attributes` subset is honoured.
-- Job options apply to Validate-Job, Print-Job, Create-Job and Send-Document. `copies` is 1 to 99, default 1. `sides` accepts `one-sided` (default) or `two-sided-long-edge`; other values are refused. `print-color-mode` accepts `color`, `monochrome` or `auto`; missing and `auto` mean monochrome. `color` is refused on a monochrome printer.
+- `copies-supported` is 1 to 99, with default 1. `pwg-raster-document-type-supported` is `sgray_8` and `srgb_8`, plus `cmyk_8` for a color address. `pwg-raster-document-sheet-back` is `normal`. A `requested-attributes` subset is honoured.
+- Job options apply to Validate-Job, Print-Job, Create-Job and Send-Document. `copies` is 1 to 99, default 1; the print PC sends the count as PJL `QTY` so copies are collated. `sides` accepts `one-sided` (default), `two-sided-long-edge` or `two-sided-short-edge`; other values are refused. Both duplex choices use the same sheets and price. `print-color-mode` accepts `color`, `monochrome` or `auto`; missing and `auto` mean monochrome. `color` is refused on a monochrome printer.
 - `media` accepts the standard names above and short names `A4` and `A3`. `media-col` accepts `media-size` dimensions in hundredths of a millimetre or `media-size-name`. A `media-col` without a size, including one with only source or type, uses the default paper. Unsupported sizes are refused. Standard values for `print-quality`, `printer-resolution`, `multiple-document-handling` and `orientation-requested` are tolerated.
 - `requesting-user-name`, `job-name` and `document-name` are never stored, logged or echoed. Jobs always use the name `job`.
 - PDF is accepted directly; PWG Raster is converted to PDF. Raster support is `sgray_8`, `srgb_8`, and `cmyk_8` on a color printer, at 8 bits, plus black at 1 bit. Other formats are refused. The document and converted PDF are each limited to 50 MB, and documents are limited by `protocol.MaxPages`. Print-Job streams through a temporary file, which is removed on every path. A refused request stores nothing.
@@ -446,7 +447,7 @@ The admin runs the settings page. The admin session cookie is `opr_admin`, separ
 - The page counts section has a form `GET /admin` with query fields `from` and `to`, ISO dates `YYYY-MM-DD`, local calendar dates in the building time zone, both inclusive. With neither field the period is the current month in the building time zone. The numbers follow the same rules as `GET /connected/v1/page-counts` (section 5.3): per person `pages` = pages x copies of printed jobs in the period, `jobs` = number of printed jobs in the period, and the split by `color`/`paper` with the same sums and fixed order. People with no printed jobs in the period are omitted.
 - A missing `from` or `to` (one given and the other absent), an invalid date, or `from` after `to` gives `400` with a plain message and no data.
 - The page renders without JavaScript and everything shown is HTML-escaped.
-- The personal printer addresses section lists each address and offers make, replace and withdraw forms. There is one active address per person and printer. Making or replacing one shows the new address once on a `201` page; that page links back to `/admin` and is not cached. Only the SHA-256 token hash is stored. Withdrawal takes effect at once.
+- The personal printer addresses section lists each address and offers make, replace and withdraw forms. Color addresses are offered only for color-capable printers. There is one active address per person, printer and kind (monochrome or color). Making or replacing one shows the new address once on a `201` page; that page links back to `/admin` and is not cached. Only the SHA-256 token hash is stored. Withdrawal takes effect at once.
 
 ### 6.4 POST /admin/logout
 
@@ -488,7 +489,7 @@ Paths are relative to the service address. Every API path has the `v1` prefix.
 | POST | `/admin/people/{person}/addresses` | Admin's browser | `opr_admin` session cookie and CSRF token | `201` one-time printer address |
 | POST | `/admin/people/{person}/addresses/{address_id}/replace` | Admin's browser | `opr_admin` session cookie and CSRF token | `201` replacement address shown once; old address withdrawn |
 | POST | `/admin/people/{person}/addresses/{address_id}/withdraw` | Admin's browser | `opr_admin` session cookie and CSRF token | `303` to `/admin`, address withdrawn |
-| POST | `/print-pc/v1/claim` | Print PC | Bearer print PC token | `200` job offer (`job_id`, `printer_id`, `pages`, `copies`, `color`, `duplex`, `paper`, `size`, `sha256`) or `204` when none |
+| POST | `/print-pc/v1/claim` | Print PC | Bearer print PC token | `200` job offer (`job_id`, `printer_id`, `pages`, `copies`, `color`, `duplex`, optional `duplex_binding`, `paper`, `size`, `sha256`) or `204` when none |
 | GET | `/print-pc/v1/jobs/{job_id}/file` | Print PC the job was offered to | Bearer print PC token | `200` `application/pdf` bytes |
 | GET | `/print-pc/v1/jobs/{job_id}/state` | Print PC the job was offered to | Bearer print PC token | `200` job state (`queued`, `offered`, `printing`, `printed`, `failed`, `unknown`, `expired`) |
 | POST | `/print-pc/v1/jobs/{job_id}/report` | Print PC the job was offered to | Bearer print PC token | `200` stored result (`printed`, `failed` or `unknown`, `pages_printed`, `event_pages`, `mismatch`); first report wins |

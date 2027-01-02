@@ -107,6 +107,7 @@ type ippRequestContext struct {
 	person     string
 	printer    protocol.Printer
 	printerURI string
+	addressKind string
 }
 
 // handleIPP serves POST /print/<token>: one personal printer address speaking
@@ -143,6 +144,9 @@ func (s *Service) handleIPP(w http.ResponseWriter, r *http.Request) {
 		s.writeIPPReply(w, req.Version, req.RequestID, ippErrorReply(ipp.StatusClientErrorNotAuthorized))
 		return
 	}
+	if addr.Kind != "color" {
+		printer.Color = false
+	}
 	if !ippVersionAccepted(req.Version) {
 		s.writeIPPReply(w, ipp.Version{Major: 1, Minor: 1}, req.RequestID, ippErrorReply(ipp.StatusServerErrorVersionNotSupported))
 		return
@@ -164,6 +168,7 @@ func (s *Service) handleIPP(w http.ResponseWriter, r *http.Request) {
 		person:     addr.Person,
 		printer:    printer,
 		printerURI: s.publicURL + "/print/" + token,
+		addressKind: addr.Kind,
 	}
 
 	now := s.now()
@@ -1364,6 +1369,9 @@ func resolveIPPJob(op, job *ipp.Group, printer protocol.Printer, base protocol.O
 				opts.Duplex = false
 			case "two-sided-long-edge":
 				opts.Duplex = true
+			case "two-sided-short-edge":
+				opts.Duplex = true
+				opts.DuplexBinding = "short-edge"
 			default:
 				return res, ipp.StatusClientErrorAttributesOrValuesNotSupported
 			}
@@ -1442,44 +1450,44 @@ func parseIPPCollection(body []byte) ([]ippColMember, bool) {
 }
 
 func parseIPPCollectionMembers(b []byte) ([]ippColMember, []byte, bool) {
+	return parseIPPCollectionMembersDepth(b, 0)
+}
+
+func parseIPPCollectionMembersDepth(b []byte, depth int) ([]ippColMember, []byte, bool) {
+	if depth > 16 {
+		return nil, nil, false
+	}
 	var out []ippColMember
 	for len(b) > 0 {
+		if len(out) >= 64 || len(b) < 5 { return nil, nil, false }
 		tag := ipp.ValueTag(b[0])
 		b = b[1:]
-		if tag < 0x10 {
-			return nil, nil, false
-		}
-		if len(b) < 2 {
-			return nil, nil, false
-		}
-		nameLen := int(binary.BigEndian.Uint16(b[:2]))
-		b = b[2:]
-		if nameLen > len(b) {
-			return nil, nil, false
-		}
-		name := string(b[:nameLen])
-		b = b[nameLen:]
-		if len(b) < 2 {
-			return nil, nil, false
-		}
-		valLen := int(binary.BigEndian.Uint16(b[:2]))
-		b = b[2:]
-		if valLen > len(b) {
-			return nil, nil, false
-		}
-		val := b[:valLen]
-		b = b[valLen:]
+		nameLen := int(binary.BigEndian.Uint16(b[:2])); b = b[2:]
+		if nameLen > len(b) { return nil, nil, false }
+		name := string(b[:nameLen]); b = b[nameLen:]
+		if len(b) < 2 { return nil, nil, false }
+		valLen := int(binary.BigEndian.Uint16(b[:2])); b = b[2:]
+		if valLen > len(b) { return nil, nil, false }
+		val := b[:valLen]; b = b[valLen:]
 		if tag == ipp.TagEndCollection {
+			if nameLen != 0 || valLen != 0 { return nil, nil, false }
 			return out, b, true
 		}
-		m := ippColMember{tag: tag, name: name, val: val}
-		if tag == ipp.TagBegCollection {
-			inner, rest, ok := parseIPPCollectionMembers(b)
-			if !ok {
-				return nil, nil, false
-			}
-			m.col = inner
-			b = rest
+		if tag != 0x4A || nameLen != 0 || valLen == 0 || len(b) < 5 { return nil, nil, false }
+		memberName := string(val)
+		valueTag := ipp.ValueTag(b[0]); b = b[1:]
+		if valueTag < 0x10 || valueTag == ipp.TagEndCollection { return nil, nil, false }
+		valueNameLen := int(binary.BigEndian.Uint16(b[:2])); b = b[2:]
+		if valueNameLen != 0 || len(b) < 2 { return nil, nil, false }
+		valueLen := int(binary.BigEndian.Uint16(b[:2])); b = b[2:]
+		if valueLen > len(b) { return nil, nil, false }
+		value := b[:valueLen]; b = b[valueLen:]
+		m := ippColMember{tag: valueTag, name: memberName, val: value}
+		if valueTag == ipp.TagBegCollection {
+			if valueLen != 0 { return nil, nil, false }
+			inner, rest, ok := parseIPPCollectionMembersDepth(b, depth+1)
+			if !ok { return nil, nil, false }
+			m.col, b = inner, rest
 		}
 		out = append(out, m)
 	}
@@ -1570,7 +1578,13 @@ func (s *Service) ippGetPrinterAttributes(req *ipp.Request, ctx *ippRequestConte
 			requested = vals
 		}
 	}
-	all := s.ippPrinterAttributes(ctx.person, ctx.printer, ctx.printerURI)
+	printer := ctx.printer
+	if ctx.addressKind != "color" {
+		printer.Color = false
+	} else {
+		printer.Name += " color"
+	}
+	all := s.ippPrinterAttributes(ctx.person, printer, ctx.printerURI)
 	selected := selectIPPPrinterAttributes(all, hasRequested, requested)
 	return ippReply{
 		status: ipp.StatusSuccessfulOK,
@@ -1587,8 +1601,6 @@ func (s *Service) ippGetPrinterAttributes(req *ipp.Request, ctx *ippRequestConte
 var ippJobTemplateAttrNames = map[string]bool{
 	"copies-default":                      true,
 	"copies-supported":                    true,
-	"feed-orientation-default":            true,
-	"feed-orientation-supported":          true,
 	"finishings-default":                  true,
 	"finishings-supported":                true,
 	"job-account-id-default":              true,
@@ -1682,18 +1694,16 @@ func selectIPPPrinterAttributes(all []ipp.Attribute, hasRequested bool, requeste
 //	charset-configured, charset-supported, color-supported,
 //	compression-supported, copies-default, copies-supported,
 //	document-format-default, document-format-supported,
-//	document-password-supported, feed-orientation-default,
-//	feed-orientation-supported, finishings-default, finishings-supported,
+//	finishings-default, finishings-supported,
 //	generated-natural-language-supported, identify-actions-default,
 //	identify-actions-supported, ipp-features-supported,
 //	ipp-versions-supported, job-account-id-default, job-account-id-supported,
 //	job-accounting-user-id-default, job-accounting-user-id-supported,
 //	job-constraints-supported, job-creation-attributes-supported,
-//	job-ids-supported, job-password-supported,
-//	job-password-encryption-supported, job-preferred-attributes-supported,
+//	job-ids-supported, job-password-encryption-supported, job-preferred-attributes-supported,
 //	job-resolvers-supported, media-bottom-margin-supported,
-//	media-col-database, media-col-database.media-source-properties,
-//	media-col-default, media-col-ready, media-col-ready.media-source-properties,
+//	media-col-database,
+//	media-col-default, media-col-ready,
 //	media-col-supported, media-default, media-left-margin-supported,
 //	media-ready, media-right-margin-supported, media-size-supported,
 //	media-source-supported, media-supported, media-top-margin-supported,
@@ -1739,7 +1749,7 @@ func (s *Service) ippPrinterAttributes(person string, printer protocol.Printer, 
 	}
 	sides := []string{"one-sided"}
 	if printer.Duplex {
-		sides = append(sides, "two-sided-long-edge")
+		sides = append(sides, "two-sided-long-edge", "two-sided-short-edge")
 	}
 	mediaSizes := make([][]byte, 0, len(printer.Paper))
 	mediaCols := make([][]byte, 0, len(printer.Paper))
@@ -1758,9 +1768,6 @@ func (s *Service) ippPrinterAttributes(person string, printer protocol.Printer, 
 		ippAttrRange("copies-supported", 1, protocol.MaxCopies),
 		ippAttrMime("document-format-default", "application/pdf"),
 		ippAttrMime("document-format-supported", "application/pdf", "image/pwg-raster"),
-		ippAttrInteger("document-password-supported", 0),
-		ippAttrEnum("feed-orientation-default", 0),
-		ippAttrEnum("feed-orientation-supported", 0),
 		ippAttrEnum("finishings-default", 3),
 		ippAttrEnum("finishings-supported", 3),
 		ippAttrNaturalLanguage("generated-natural-language-supported", "en"),
@@ -1778,16 +1785,13 @@ func (s *Service) ippPrinterAttributes(person string, printer protocol.Printer, 
 			"print-quality", "printer-resolution", "orientation-requested",
 			"document-format", "job-name", "document-name"),
 		ippAttrBool("job-ids-supported", true),
-		ippAttrInteger("job-password-supported", 0),
 		ippAttrKeyword("job-password-encryption-supported", "none"),
 		ippAttrNoValue("job-preferred-attributes-supported"),
 		ippAttrNoValue("job-resolvers-supported"),
 		ippAttrInteger("media-bottom-margin-supported", 423),
 		ippAttrCollections("media-col-database", mediaCols...),
-		ippAttrNoValue("media-col-database.media-source-properties"),
 		ippAttrCollection("media-col-default", ippMediaColBody(defPaper)),
 		ippAttrCollections("media-col-ready", mediaCols...),
-		ippAttrNoValue("media-col-ready.media-source-properties"),
 		ippAttrKeyword("media-col-supported",
 			"media-bottom-margin", "media-left-margin", "media-right-margin",
 			"media-size", "media-size-name", "media-source",
@@ -1878,8 +1882,8 @@ func (s *Service) ippPrinterAttributes(person string, printer protocol.Printer, 
 		ippAttrInteger("job-priority-supported", 100),
 		ippAttrKeyword("job-sheets-default", "none"),
 		ippAttrKeyword("job-sheets-supported", "none"),
-		ippAttrKeyword("multiple-document-handling-default", "separate-documents-uncollated-copies"),
-		ippAttrKeyword("multiple-document-handling-supported", "separate-documents-uncollated-copies"),
+		ippAttrKeyword("multiple-document-handling-default", "separate-documents-collated-copies"),
+		ippAttrKeyword("multiple-document-handling-supported", "separate-documents-collated-copies"),
 		ippAttrInteger("number-up-default", 1),
 		ippAttrInteger("number-up-supported", 1),
 		ippAttrKeyword("print-scaling-default", "auto"),
@@ -2064,19 +2068,19 @@ func ippCollectionBody(parts ...[]byte) []byte {
 }
 
 func ippCollectionMember(tag ipp.ValueTag, name string, value []byte) []byte {
-	b := make([]byte, 0, 1+2+len(name)+2+len(value))
-	b = append(b, byte(tag), byte(len(name)>>8), byte(len(name)))
+	b := make([]byte, 0, 1+2+len(name)+1+2+2+len(value))
+	b = append(b, 0x4A, 0, 0, byte(len(name)>>8), byte(len(name)))
 	b = append(b, name...)
-	b = append(b, byte(len(value)>>8), byte(len(value)))
+	b = append(b, byte(tag), 0, 0, byte(len(value)>>8), byte(len(value)))
 	b = append(b, value...)
 	return b
 }
 
 func ippCollectionMemberCollection(name string, body []byte) []byte {
-	b := make([]byte, 0, 1+2+len(name)+2+len(body))
-	b = append(b, byte(ipp.TagBegCollection), byte(len(name)>>8), byte(len(name)))
+	b := make([]byte, 0, 1+2+len(name)+1+4+len(body))
+	b = append(b, 0x4A, 0, 0, byte(len(name)>>8), byte(len(name)))
 	b = append(b, name...)
-	b = append(b, 0, 0)
+	b = append(b, byte(ipp.TagBegCollection), 0, 0, 0, 0)
 	b = append(b, body...)
 	return b
 }

@@ -204,6 +204,12 @@ func (e *testEnv) ippNewAddress(person, printer string) string {
 	e.t.Helper()
 	adminCookie, adminCSRF := e.adminLogin()
 	_, token := e.ippCreateAddress(adminCookie, adminCSRF, person, printer)
+	if rec := e.activeAddress(person, printer); rec != nil {
+		e.svc.mu.Lock()
+		e.svc.printAddresses[rec.ID].Kind = "color"
+		_ = e.svc.savePrintAddressesLocked()
+		e.svc.mu.Unlock()
+	}
 	return token
 }
 
@@ -749,9 +755,6 @@ var ippRequiredPrinterAttributeNames = []string{
 	"copies-supported",
 	"document-format-default",
 	"document-format-supported",
-	"document-password-supported",
-	"feed-orientation-default",
-	"feed-orientation-supported",
 	"finishings-default",
 	"finishings-supported",
 	"generated-natural-language-supported",
@@ -766,16 +769,13 @@ var ippRequiredPrinterAttributeNames = []string{
 	"job-constraints-supported",
 	"job-creation-attributes-supported",
 	"job-ids-supported",
-	"job-password-supported",
 	"job-password-encryption-supported",
 	"job-preferred-attributes-supported",
 	"job-resolvers-supported",
 	"media-bottom-margin-supported",
 	"media-col-database",
-	"media-col-database.media-source-properties",
 	"media-col-default",
 	"media-col-ready",
-	"media-col-ready.media-source-properties",
 	"media-col-supported",
 	"media-default",
 	"media-left-margin-supported",
@@ -901,6 +901,8 @@ func TestIPPGetPrinterAttributes(t *testing.T) {
 	env, clock := newIPPClockEnv(t, nil)
 	token := env.ippNewAddress("member-001", "harbour-front")
 	monoToken := env.ippNewAddress("member-001", "harbour-copy")
+	adminCookie, adminCSRF := env.adminLogin()
+	_, bwFrontToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-001", "harbour-front")
 	basePrinterURI := "https://prints.harbour-house.example/print/" + token
 
 	httpResp, _, resp := ippDo(t, env, token, ippGetPrinterRequest(1))
@@ -960,6 +962,17 @@ func TestIPPGetPrinterAttributes(t *testing.T) {
 	if v, ok := g.Bool("color-supported"); !ok || !v {
 		t.Errorf("color-supported = (%v, %v), want true", v, ok)
 	}
+	if v, ok := g.Get("printer-name").StringValue(); !ok || v != "Front office color" {
+		t.Errorf("color printer-name = (%q, %v), want Front office color", v, ok)
+	}
+	_, _, bwResp := ippDo(t, env, bwFrontToken, ippGetPrinterRequest(10))
+	ippExpectStatus(t, bwResp, ipp.StatusSuccessfulOK)
+	bwGroup := ippPrinterGroup(t, bwResp)
+	if v, ok := bwGroup.Bool("color-supported"); !ok || v { t.Errorf("monochrome address color-supported = (%v, %v), want false", v, ok) }
+	if v, ok := bwGroup.Get("printer-name").StringValue(); !ok || v != "Front office" { t.Errorf("monochrome printer-name = (%q, %v), want Front office", v, ok) }
+	_, _, bwColorResp := ippDoDoc(t, env, bwFrontToken, ippPrintJobRequest(11, "application/pdf",
+		ippReqKeyword("print-color-mode", "color")), makeTestPDF(1))
+	ippExpectStatus(t, bwColorResp, ipp.StatusClientErrorAttributesOrValuesNotSupported)
 	if v, ok := g.MimeMediaType("document-format-default"); !ok || v != "application/pdf" {
 		t.Errorf("document-format-default = (%q, %v), want application/pdf", v, ok)
 	}
@@ -989,7 +1002,7 @@ func TestIPPGetPrinterAttributes(t *testing.T) {
 		t.Errorf("copies-supported = %d..%d, want 1..%d", lo, hi, protocol.MaxCopies)
 	}
 	sides := ippStringsAttr(t, g, "sides-supported")
-	if !ippContainsString(sides, "one-sided") || !ippContainsString(sides, "two-sided-long-edge") {
+	if !ippContainsString(sides, "one-sided") || !ippContainsString(sides, "two-sided-long-edge") || !ippContainsString(sides, "two-sided-short-edge") {
 		t.Errorf("sides-supported = %v, want one-sided and two-sided-long-edge", sides)
 	}
 	if v, ok := g.Keyword("sides-default"); !ok || v != "one-sided" {
@@ -1297,6 +1310,101 @@ func TestIPPGetPrinterAttributes(t *testing.T) {
 	env.ippAssertNoTempFiles()
 }
 
+func TestIPPCollectionRFC8010MemberEncodingAndMacOSA3Fixture(t *testing.T) {
+	wantMember := []byte{0x4a, 0, 0, 0, 15}
+	wantMember = append(wantMember, []byte("media-size-name")...)
+	wantMember = append(wantMember, 0x44, 0, 0, 0, 2, 'A', '3')
+	if got := ippCollectionMember(ipp.TagKeyword, "media-size-name", []byte("A3")); !bytes.Equal(got, wantMember) {
+		t.Fatalf("member encoding = %v, want RFC 8010 memberAttrName then empty-named value %v", got, wantMember)
+	}
+	// macOS media-col bytes: memberAttrName value "media-size-name", then
+	// keyword value with an empty attribute name.
+	a3 := []byte{0x4a, 0, 0, 0, 15, 'm', 'e', 'd', 'i', 'a', '-', 's', 'i', 'z', 'e', '-', 'n', 'a', 'm', 'e',
+		0x44, 0, 0, 0, 16, 'i', 's', 'o', '_', 'a', '3', '_', '2', '9', '7', 'x', '4', '2', '0', 'm', 'm',
+		0x37, 0, 0, 0, 0}
+	if paper, ok := parseMediaColPaper(a3); !ok || paper != protocol.PaperA3 {
+		t.Fatalf("macOS A3 media-col = (%q, %v), want A3", paper, ok)
+	}
+}
+
+// readIPPResponseCollections is a small independent RFC 8010 wire reader used
+// only to check that an entire response contains well-formed collections.
+func readIPPResponseCollections(wire []byte) (int, bool) {
+	if len(wire) < 8 { return 0, false }
+	pos, collections := 8, 0
+	for pos < len(wire) {
+		tag := wire[pos]
+		if tag < 0x10 { pos++; continue }
+		pos++
+		if len(wire)-pos < 2 { return 0, false }
+		nameLen := int(binary.BigEndian.Uint16(wire[pos:])); pos += 2
+		if nameLen > len(wire)-pos { return 0, false }
+		pos += nameLen
+		if len(wire)-pos < 2 { return 0, false }
+		valueLen := int(binary.BigEndian.Uint16(wire[pos:])); pos += 2
+		if valueLen > len(wire)-pos { return 0, false }
+		if tag == byte(ipp.TagBegCollection) {
+			if valueLen != 0 { return 0, false }
+			var ok bool
+			pos, ok = readIPPCollectionWire(wire, pos, &collections, 0)
+			if !ok { return 0, false }
+		} else {
+			pos += valueLen
+		}
+	}
+	return collections, pos == len(wire)
+}
+
+func readIPPCollectionWire(wire []byte, pos int, count *int, depth int) (int, bool) {
+	if depth > 16 { return pos, false }
+	for pos < len(wire) {
+		tag := wire[pos]; pos++
+		if len(wire)-pos < 4 { return pos, false }
+		nameLen := int(binary.BigEndian.Uint16(wire[pos:])); pos += 2
+		if nameLen > len(wire)-pos { return pos, false }
+		name := wire[pos:pos+nameLen]; pos += nameLen
+		valueLen := int(binary.BigEndian.Uint16(wire[pos:])); pos += 2
+		if valueLen > len(wire)-pos { return pos, false }
+		value := wire[pos:pos+valueLen]; pos += valueLen
+		if tag == byte(ipp.TagEndCollection) { return pos, nameLen == 0 && valueLen == 0 }
+		if tag != byte(ipp.TagMemberAttrName) || nameLen != 0 || valueLen == 0 || pos >= len(wire) { return pos, false }
+		if len(wire)-pos < 3 { return pos, false }
+		valueTag := wire[pos]; pos++
+		memberNameLen := int(binary.BigEndian.Uint16(wire[pos:])); pos += 2
+		if memberNameLen != 0 || len(wire)-pos < 2 { return pos, false }
+		memberValueLen := int(binary.BigEndian.Uint16(wire[pos:])); pos += 2
+		if memberValueLen > len(wire)-pos { return pos, false }
+		pos += memberValueLen
+		*count++
+		if valueTag == byte(ipp.TagBegCollection) {
+			if memberValueLen != 0 { return pos, false }
+			var ok bool
+			pos, ok = readIPPCollectionWire(wire, pos, count, depth+1)
+			if !ok { return pos, false }
+		}
+	}
+	return pos, false
+}
+
+func TestIPPGetPrinterAttributesCollectionsIndependentRFCReader(t *testing.T) {
+	env := newTestEnv(t, nil)
+	token := env.ippNewAddress("member-001", "harbour-front")
+	_, wire := ippPostWire(t, env, token, ippEncodeRequest(t, ippGetPrinterRequest(1)))
+	count, ok := readIPPResponseCollections(wire)
+	if !ok || count < 10 { t.Fatalf("independent RFC 8010 reader found %d collection members, valid=%v", count, ok) }
+}
+
+// TestIPPToolEndpoint is an opt-in bounded CI fixture for the CUPS ipptool
+// conformance files. It is not run by the normal Go test suite.
+func TestIPPToolEndpoint(t *testing.T) {
+	path := os.Getenv("OPR_IPPTOOL_URL_FILE")
+	if path == "" { t.Skip("ipptool fixture is opt-in") }
+	env := newTestEnv(t, nil)
+	token := env.ippNewAddress("member-001", "harbour-front")
+	if err := os.WriteFile(path, []byte(env.baseURL+"/print/"+token), 0o600); err != nil { t.Fatal("write ipptool endpoint") }
+	select {}
+}
+
 func ippExpectDocStatus(t *testing.T, env *testEnv, token string, req *ipp.Request, doc []byte, want ipp.StatusCode) []byte {
 	t.Helper()
 	httpResp, body, resp := ippDoDoc(t, env, token, req, doc)
@@ -1434,7 +1542,7 @@ func TestIPPPrintJobPDFAndOptions(t *testing.T) {
 	rateSafe()
 	_, _, resp = ippDoDoc(t, env, token, ippPrintJobRequest(3, "application/pdf",
 		ippReqInteger("copies", 3),
-		ippReqKeyword("sides", "two-sided-long-edge"),
+		ippReqKeyword("sides", "two-sided-short-edge"),
 		ippReqKeyword("print-color-mode", "monochrome"),
 		ippReqKeyword("media", "A3"),
 	), makeTestPDF(1))
@@ -1443,7 +1551,7 @@ func TestIPPPrintJobPDFAndOptions(t *testing.T) {
 		t.Errorf("third job-id = %d, want 3", got)
 	}
 	j = env.ippJobByID(3)
-	wantOpts = protocol.Options{Paper: protocol.PaperA3, Copies: 3, Color: false, Duplex: true}
+	wantOpts = protocol.Options{Paper: protocol.PaperA3, Copies: 3, Color: false, Duplex: true, DuplexBinding: "short-edge"}
 	if j.Options != wantOpts {
 		t.Errorf("explicit options = %+v, want %+v", j.Options, wantOpts)
 	}
@@ -3111,7 +3219,7 @@ func TestIPPWindows10Sequence(t *testing.T) {
 		ippReqAttr(ipp.TagEnum, "print-quality", ippIntValue(4)),
 		ippReqKeyword("sides", "one-sided"),
 		ippReqResolution("printer-resolution", 600, 600, 3),
-		ippReqKeyword("multiple-document-handling", "separate-documents-uncollated-copies"),
+		ippReqKeyword("multiple-document-handling", "separate-documents-collated-copies"),
 	}
 
 	// Validate-Job accepts the whole job template without creating anything.

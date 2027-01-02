@@ -356,6 +356,7 @@ func (p *JobPrinter) printAndReport(jobCtx, parentCtx context.Context, job proto
 		Copies: job.Copies,
 		Color:  job.Color,
 		Duplex: job.Duplex,
+		DuplexBinding: job.DuplexBinding,
 	}
 	if err := opts.Validate(); err != nil {
 		failed("The job options are not valid.", 0, "")

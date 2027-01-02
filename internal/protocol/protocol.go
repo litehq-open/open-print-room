@@ -68,10 +68,11 @@ func (s State) Valid() bool {
 // Options are the print options for one job. Each value comes from a fixed
 // list so that nothing from outside can reach a printer command.
 type Options struct {
-	Paper  string `json:"paper"`
-	Copies int    `json:"copies"`
-	Color  bool   `json:"color"`
-	Duplex bool   `json:"duplex"`
+	Paper         string `json:"paper"`
+	Copies        int    `json:"copies"`
+	Color         bool   `json:"color"`
+	Duplex        bool   `json:"duplex"`
+	DuplexBinding string `json:"duplex_binding,omitempty"`
 }
 
 // Validate checks the option values.
@@ -81,6 +82,12 @@ func (o Options) Validate() error {
 	}
 	if o.Copies < 1 || o.Copies > MaxCopies {
 		return fmt.Errorf("copies must be between 1 and %d", MaxCopies)
+	}
+	if o.DuplexBinding != "" && o.DuplexBinding != "long-edge" && o.DuplexBinding != "short-edge" {
+		return errors.New("duplex binding must be long-edge or short-edge")
+	}
+	if !o.Duplex && o.DuplexBinding == "short-edge" {
+		return errors.New("short-edge binding requires duplex")
 	}
 	return nil
 }
@@ -93,6 +100,7 @@ type Job struct {
 	Copies    int    `json:"copies"`
 	Color     bool   `json:"color"`
 	Duplex    bool   `json:"duplex"`
+	DuplexBinding string `json:"duplex_binding,omitempty"`
 	Paper     string `json:"paper"`
 	Size      int64  `json:"size"`
 	SHA256    string `json:"sha256"`

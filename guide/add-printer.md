@@ -36,7 +36,8 @@ Samples use Harbour House and the placeholder service address
   not share it. If a computer is lost, ask the admin to withdraw that address;
   the file then stops working. The service makes each file in memory, sends it
   with `Cache-Control: no-store` as an attachment, and never writes, caches or
-  logs it.
+  logs it. If the service's public address is not https, both downloads answer
+  a plain `500` and make nothing.
 
 Real device screenshots can be added later from a real-device test if wanted;
 none are shown here.

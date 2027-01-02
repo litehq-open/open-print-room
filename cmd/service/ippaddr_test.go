@@ -2022,7 +2022,7 @@ func TestAppleProfileHostilePrinterName(t *testing.T) {
 	}
 }
 
-func TestAppleProfileRequiresHTTPSPublicURL(t *testing.T) {
+func TestPrintDownloadsRequireHTTPSPublicURL(t *testing.T) {
 	for _, publicURL := range []string{"http://prints.harbour-house.example", "https://"} {
 		env := newTestEnv(t, func(cfg *Config) {
 			cfg.PublicURL = publicURL
@@ -2033,24 +2033,27 @@ func TestAppleProfileRequiresHTTPSPublicURL(t *testing.T) {
 			t.Fatalf("public URL %q: create status = %d, want 201 (body %s)", publicURL, resp.StatusCode, body)
 		}
 		token := extractAddressToken(t, body)
-		resp, body = env.do(http.MethodGet, "/print/"+token+appleProfileSuffix, "", nil, nil, "")
-		if resp.StatusCode != http.StatusInternalServerError {
-			t.Errorf("public URL %q: profile status = %d, want 500 (body %s)", publicURL, resp.StatusCode, body)
-		}
-		if got := resp.Header.Get("Content-Type"); !strings.HasPrefix(got, "text/plain") {
-			t.Errorf("public URL %q: profile 500 Content-Type = %q, want text/plain", publicURL, got)
-		}
-		if got := resp.Header.Get("Cache-Control"); got != "no-store" {
-			t.Errorf("public URL %q: profile 500 Cache-Control = %q, want no-store", publicURL, got)
-		}
-		if got := resp.Header.Get("Content-Disposition"); got != "" {
-			t.Errorf("public URL %q: profile 500 Content-Disposition = %q, want empty", publicURL, got)
-		}
-		if bytes.Contains(body, []byte("<plist")) || bytes.Contains(body, []byte("com.apple.airprint")) {
-			t.Errorf("public URL %q: profile 500 generated a profile", publicURL)
-		}
-		if strings.Contains(string(body), token) {
-			t.Errorf("public URL %q: profile 500 echoes the token", publicURL)
+		for _, suffix := range []string{windowsScriptSuffix, appleProfileSuffix} {
+			resp, body = env.do(http.MethodGet, "/print/"+token+suffix, "", nil, nil, "")
+			if resp.StatusCode != http.StatusInternalServerError {
+				t.Errorf("public URL %q %s: status = %d, want 500 (body %s)", publicURL, suffix, resp.StatusCode, body)
+			}
+			if got := resp.Header.Get("Content-Type"); !strings.HasPrefix(got, "text/plain") {
+				t.Errorf("public URL %q %s: 500 Content-Type = %q, want text/plain", publicURL, suffix, got)
+			}
+			if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+				t.Errorf("public URL %q %s: 500 Cache-Control = %q, want no-store", publicURL, suffix, got)
+			}
+			if got := resp.Header.Get("Content-Disposition"); got != "" {
+				t.Errorf("public URL %q %s: 500 Content-Disposition = %q, want empty", publicURL, suffix, got)
+			}
+			if bytes.Contains(body, []byte("<plist")) || bytes.Contains(body, []byte("com.apple.airprint")) ||
+				bytes.Contains(body, []byte("Add-Printer")) {
+				t.Errorf("public URL %q %s: 500 generated a file", publicURL, suffix)
+			}
+			if strings.Contains(string(body), token) {
+				t.Errorf("public URL %q %s: 500 echoes the token", publicURL, suffix)
+			}
 		}
 	}
 }

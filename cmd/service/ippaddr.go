@@ -205,8 +205,10 @@ func newUUIDv4() (string, error) {
 }
 
 // publicURLHost returns the host name of the service public URL for the
-// Apple profile. The profile needs an https URL with a host; only the host
-// name is used (no scheme and no port), and port 443 is set separately.
+// downloads. The Apple profile needs an https URL with a host and only the
+// host name is used (no scheme and no port; port 443 is set separately). A
+// public URL that is not https with a host gives a plain 500 and nothing is
+// generated for either download.
 func publicURLHost(publicURL string) (string, error) {
 	u, err := url.Parse(publicURL)
 	if err != nil {
@@ -306,7 +308,8 @@ func writeDownload(w http.ResponseWriter, contentType, filename string, body []b
 // personal address and are therefore credentials. They are never written to
 // disk, logged or cached, and an unknown, withdrawn, person-removed or
 // printer-removed token gets the same plain 404 answer as GET /print/<token>
-// with no attachment header and nothing generated.
+// with no attachment header and nothing generated. A public URL that is not
+// https with a host gets a plain 500 and nothing is generated.
 func (s *Service) handlePrintDownload(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/print/")
 	suffix := ""
@@ -325,6 +328,11 @@ func (s *Service) handlePrintDownload(w http.ResponseWriter, r *http.Request) {
 		writePlain(w, http.StatusNotFound, "That printer address was not found.")
 		return
 	}
+	host, err := publicURLHost(s.publicURL)
+	if err != nil {
+		writePlain(w, http.StatusInternalServerError, "Something went wrong.")
+		return
+	}
 	kind := addressKind(rec.Kind)
 	printerName := addressPrinterName(printer.Name, kind)
 	address := s.publicURL + "/print/" + token
@@ -333,11 +341,6 @@ func (s *Service) handlePrintDownload(w http.ResponseWriter, r *http.Request) {
 		body := windowsPrinterScript(address, printerName)
 		writeDownload(w, "text/plain; charset=utf-8", windowsScriptFilename, []byte(body))
 	case appleProfileSuffix:
-		host, err := publicURLHost(s.publicURL)
-		if err != nil {
-			writePlain(w, http.StatusInternalServerError, "Something went wrong.")
-			return
-		}
 		body, err := appleProfile(host, "/print/"+token, printerName)
 		if err != nil {
 			writePlain(w, http.StatusInternalServerError, "Something went wrong.")

@@ -115,10 +115,10 @@ PowerShell single-quoted strings (every `'` doubled). The profile has a
 `Configuration` payload and one `com.apple.airprint` payload whose `AirPrint`
 item has the public URL host name, `ResourcePath` `/print/<token>`, `Port` 443
 and `ForceTLS` true, per Apple's Device Management schema; if the public URL is
-not https with a host it answers `500` plain and makes nothing. Only `GET` is
-allowed on the two download paths; other methods get `405` plain and never an
-IPP reply. Unknown, withdrawn, person-removed and printer-removed tokens get
-the same plain `404` and `no-store` as `GET /print/<token>`, with no attachment
+not https with a host either download answers `500` plain and makes nothing.
+Only `GET` is allowed on the two download paths; other methods get `405` plain
+and never an IPP reply. Unknown, withdrawn, person-removed and printer-removed
+tokens get the same plain `404` and `no-store` as `GET /print/<token>`, with no attachment
 header and nothing made. Both files contain the personal address and stop
 working when that address is withdrawn. Unknown and withdrawn tokens also get
 the same IPP `0x0403` answer.

@@ -526,7 +526,7 @@ func TestPersonalAddressWithdrawKeepsJobsAndCounts(t *testing.T) {
 		t.Fatalf("report status = %d, want 200 (body %s)", resp.StatusCode, body)
 	}
 	date := base.Format("2006-01-02")
-	countsBefore, message := env.svc.pageCountsForPeriod(date, date, time.UTC)
+	countsBefore, _, message := env.svc.pageCountsForPeriod(date, date)
 	if message != "" || len(countsBefore) != 1 || countsBefore[0].Pages != 2 || countsBefore[0].Jobs != 1 {
 		t.Fatalf("page counts before withdraw = %+v, message %q, want 2 pages 1 job", countsBefore, message)
 	}
@@ -542,7 +542,7 @@ func TestPersonalAddressWithdrawKeepsJobsAndCounts(t *testing.T) {
 	_, _, deadResp := ippDo(t, env, token, ippGetPrinterRequest(2))
 	ippExpectStatus(t, deadResp, ipp.StatusClientErrorNotAuthorized)
 
-	countsAfter, message := env.svc.pageCountsForPeriod(date, date, time.UTC)
+	countsAfter, _, message := env.svc.pageCountsForPeriod(date, date)
 	if message != "" {
 		t.Fatalf("page counts after withdraw message = %q", message)
 	}

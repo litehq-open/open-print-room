@@ -13,29 +13,33 @@ import (
 
 // JobRecord is one stored job. It never holds the uploaded file name or the
 // file contents: the PDF lives in a separate blob under a random id.
+// PrintedLocalDate is the local calendar date (YYYY-MM-DD) of PrintedAt in
+// the building time zone that was set when the job was printed. It fixes the
+// job's day, week and month so a later zone change never moves it.
 type JobRecord struct {
-	ID           string           `json:"id"`
-	Person       string           `json:"person"`
-	Company      string           `json:"company,omitempty"`
-	Printer      string           `json:"printer"`
-	Options      protocol.Options `json:"options"`
-	Pages        int              `json:"pages"`
-	TotalPages   int              `json:"total_pages"`
-	State        protocol.State   `json:"state"`
-	CreatedAt    time.Time        `json:"created_at"`
-	ExpiresAt    time.Time        `json:"expires_at"`
-	OfferedTo    string           `json:"offered_to,omitempty"`
-	OfferedAt    *time.Time       `json:"offered_at,omitempty"`
-	FileID       string           `json:"file_id"`
-	Size         int64            `json:"size"`
-	SHA256       string           `json:"sha256"`
-	Reported     bool             `json:"reported,omitempty"`
-	Result       string           `json:"result,omitempty"`
-	PagesPrinted int              `json:"pages_printed,omitempty"`
-	EventPages   *int             `json:"event_pages"`
-	Mismatch     bool             `json:"mismatch,omitempty"`
-	Detail       string           `json:"detail,omitempty"`
-	PrintedAt    *time.Time       `json:"printed_at,omitempty"`
+	ID               string           `json:"id"`
+	Person           string           `json:"person"`
+	Company          string           `json:"company,omitempty"`
+	Printer          string           `json:"printer"`
+	Options          protocol.Options `json:"options"`
+	Pages            int              `json:"pages"`
+	TotalPages       int              `json:"total_pages"`
+	State            protocol.State   `json:"state"`
+	CreatedAt        time.Time        `json:"created_at"`
+	ExpiresAt        time.Time        `json:"expires_at"`
+	OfferedTo        string           `json:"offered_to,omitempty"`
+	OfferedAt        *time.Time       `json:"offered_at,omitempty"`
+	FileID           string           `json:"file_id"`
+	Size             int64            `json:"size"`
+	SHA256           string           `json:"sha256"`
+	Reported         bool             `json:"reported,omitempty"`
+	Result           string           `json:"result,omitempty"`
+	PagesPrinted     int              `json:"pages_printed,omitempty"`
+	EventPages       *int             `json:"event_pages"`
+	Mismatch         bool             `json:"mismatch,omitempty"`
+	Detail           string           `json:"detail,omitempty"`
+	PrintedAt        *time.Time       `json:"printed_at,omitempty"`
+	PrintedLocalDate string           `json:"printed_local_date,omitempty"`
 }
 
 // LinkRecord is one admin-made personal link. Only the SHA-256 hash of the

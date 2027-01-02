@@ -172,9 +172,10 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 		}
 		return id
 	}
-	if loc == nil {
-		loc = time.UTC
-	}
+	// Times on the admin page are shown in the building time zone when it is
+	// set, and in UTC for display only when it is not. Page counts never use
+	// this fallback.
+	displayLoc := displayLocation(loc)
 	sort.Slice(links, func(i, j int) bool {
 		if links[i].CreatedAt.Equal(links[j].CreatedAt) {
 			return links[i].ID < links[j].ID
@@ -193,19 +194,22 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	// Page counts for the period: both dates absent means the current month in
 	// the building time zone. The month arithmetic is done on plain calendar
 	// dates in UTC so a zone with a clock change at local midnight cannot
-	// shift the first or last day.
+	// shift the first or last day. With no zone set, pageCountsForPeriod
+	// returns the shared not-set message and the rest of the page still
+	// renders.
 	q := r.URL.Query()
 	fromStr := q.Get("from")
 	toStr := q.Get("to")
-	if fromStr == "" && toStr == "" {
+	if fromStr == "" && toStr == "" && loc != nil {
 		now := s.now().In(loc)
 		first := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
 		last := first.AddDate(0, 1, -1)
 		fromStr = first.Format("2006-01-02")
 		toStr = last.Format("2006-01-02")
 	}
-	counts, message := s.pageCountsForPeriod(fromStr, toStr, loc)
-	if message != "" {
+	counts, countsZone, message := s.pageCountsForPeriod(fromStr, toStr)
+	zoneNotSet := message == buildingTimeZoneNotSetMessage
+	if message != "" && !zoneNotSet {
 		writePlain(w, http.StatusBadRequest, message)
 		return
 	}
@@ -269,7 +273,7 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 		}
 		lastSeen := "never"
 		if !pc.LastSeen.IsZero() {
-			lastSeen = formatAdminTime(pc.LastSeen, loc)
+			lastSeen = formatAdminTime(pc.LastSeen, displayLoc)
 		}
 		b.WriteString("<li>" + html.EscapeString(pc.ID) + " for " + html.EscapeString(name))
 		if pc.Label != "" {
@@ -304,8 +308,13 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 		b.WriteString("<p>No connected system token is set.</p>\n")
 	}
 	b.WriteString(`<h2>Building time zone</h2>
-<p>Current time zone: ` + html.EscapeString(zoneName) + `</p>
-<form method="post" action="/admin/settings/timezone">
+`)
+	if zoneName == "" {
+		b.WriteString("<p>" + html.EscapeString(buildingTimeZoneNotSetMessage) + "</p>\n")
+	} else {
+		b.WriteString("<p>Current time zone: " + html.EscapeString(zoneName) + "</p>\n")
+	}
+	b.WriteString(`<form method="post" action="/admin/settings/timezone">
 <input type="hidden" name="csrf" value="` + csrf + `">
 <p><label>Time zone <input type="text" name="time_zone" value="` + html.EscapeString(zoneName) + `"></label></p>
 <p><button type="submit">Save time zone</button></p>
@@ -364,49 +373,54 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 		if j.Detail != "" {
 			b.WriteString("<p>Detail: " + html.EscapeString(j.Detail) + "</p>\n")
 		}
-		b.WriteString("<p>Created: " + html.EscapeString(formatAdminTime(j.CreatedAt, loc)) + "</p>\n")
+		b.WriteString("<p>Created: " + html.EscapeString(formatAdminTime(j.CreatedAt, displayLoc)) + "</p>\n")
 		if j.PrintedAt != nil {
-			b.WriteString("<p>Printed: " + html.EscapeString(formatAdminTime(*j.PrintedAt, loc)) + "</p>\n")
+			b.WriteString("<p>Printed: " + html.EscapeString(formatAdminTime(*j.PrintedAt, displayLoc)) + "</p>\n")
 		}
 		b.WriteString("</div>\n")
 	}
 	b.WriteString(`<h2>Page counts</h2>
-<form method="get" action="/admin">
+`)
+	if zoneNotSet {
+		b.WriteString("<p>" + html.EscapeString(message) + "</p>\n")
+	} else {
+		b.WriteString(`<form method="get" action="/admin">
 <p><label>From <input type="date" name="from" value="` + html.EscapeString(fromStr) + `"></label></p>
 <p><label>To <input type="date" name="to" value="` + html.EscapeString(toStr) + `"></label></p>
 <p><button type="submit">Show page counts</button></p>
 </form>
-<p>Local dates in ` + html.EscapeString(zoneName) + `, both inclusive. People with no printed jobs in the period are not shown.</p>
+<p>Local dates in ` + html.EscapeString(countsZone) + `, both inclusive. People with no printed jobs in the period are not shown.</p>
 `)
-	if len(counts) == 0 {
-		b.WriteString("<p>No printed jobs in this period.</p>\n")
-	}
-	for _, c := range counts {
-		b.WriteString("<h3>" + html.EscapeString(c.Person) + "</h3>\n")
-		b.WriteString("<p>Pages: " + strconv.Itoa(c.Pages) +
-			", jobs: " + strconv.Itoa(c.Jobs) +
-			", two-sided sheets: " + strconv.Itoa(c.TwoSidedSheets) +
-			", one-sided sheets: " + strconv.Itoa(c.OneSidedSheets) + "</p>\n")
-		b.WriteString("<ul>\n")
-		for _, sp := range c.Split {
-			b.WriteString("<li>company " + html.EscapeString(sp.Company) +
-				", printer " + html.EscapeString(sp.Printer) +
-				", color " + strconv.FormatBool(sp.Color) +
-				", paper " + html.EscapeString(sp.Paper) +
-				", sides " + html.EscapeString(sp.Sides) +
-				": " + strconv.Itoa(sp.Pages) + " pages" +
-				", " + strconv.Itoa(sp.Jobs) + " jobs" +
-				", " + strconv.Itoa(sp.TwoSidedSheets) + " two-sided sheets" +
-				", " + strconv.Itoa(sp.OneSidedSheets) + " one-sided sheets</li>\n")
+		if len(counts) == 0 {
+			b.WriteString("<p>No printed jobs in this period.</p>\n")
 		}
-		b.WriteString("</ul>\n")
-		for _, d := range c.Days {
-			b.WriteString("<h4>" + html.EscapeString(d.Date) + "</h4>\n")
-			writeAdminCountBucket(&b, d.countBucket)
-		}
-		for _, w := range c.Weeks {
-			b.WriteString("<h4>Week " + html.EscapeString(w.WeekStart) + " to " + html.EscapeString(w.WeekEnd) + "</h4>\n")
-			writeAdminCountBucket(&b, w.countBucket)
+		for _, c := range counts {
+			b.WriteString("<h3>" + html.EscapeString(c.Person) + "</h3>\n")
+			b.WriteString("<p>Pages: " + strconv.Itoa(c.Pages) +
+				", jobs: " + strconv.Itoa(c.Jobs) +
+				", two-sided sheets: " + strconv.Itoa(c.TwoSidedSheets) +
+				", one-sided sheets: " + strconv.Itoa(c.OneSidedSheets) + "</p>\n")
+			b.WriteString("<ul>\n")
+			for _, sp := range c.Split {
+				b.WriteString("<li>company " + html.EscapeString(sp.Company) +
+					", printer " + html.EscapeString(sp.Printer) +
+					", color " + strconv.FormatBool(sp.Color) +
+					", paper " + html.EscapeString(sp.Paper) +
+					", sides " + html.EscapeString(sp.Sides) +
+					": " + strconv.Itoa(sp.Pages) + " pages" +
+					", " + strconv.Itoa(sp.Jobs) + " jobs" +
+					", " + strconv.Itoa(sp.TwoSidedSheets) + " two-sided sheets" +
+					", " + strconv.Itoa(sp.OneSidedSheets) + " one-sided sheets</li>\n")
+			}
+			b.WriteString("</ul>\n")
+			for _, d := range c.Days {
+				b.WriteString("<h4>" + html.EscapeString(d.Date) + "</h4>\n")
+				writeAdminCountBucket(&b, d.countBucket)
+			}
+			for _, w := range c.Weeks {
+				b.WriteString("<h4>Week " + html.EscapeString(w.WeekStart) + " to " + html.EscapeString(w.WeekEnd) + "</h4>\n")
+				writeAdminCountBucket(&b, w.countBucket)
+			}
 		}
 	}
 	b.WriteString("<h2>Personal printer addresses</h2>\n")
@@ -423,9 +437,9 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 		if p, ok := printerByID[a.Printer]; ok {
 			b.WriteString(" (" + html.EscapeString(p.Name) + ")")
 		}
-		b.WriteString(", created " + html.EscapeString(a.CreatedAt.In(loc).Format("2006-01-02")))
+		b.WriteString(", created " + html.EscapeString(a.CreatedAt.In(displayLoc).Format("2006-01-02")))
 		if a.LastUsedAt != nil && !a.LastUsedAt.IsZero() {
-			b.WriteString(", last used " + html.EscapeString(formatAdminTime(*a.LastUsedAt, loc)))
+			b.WriteString(", last used " + html.EscapeString(formatAdminTime(*a.LastUsedAt, displayLoc)))
 		} else {
 			b.WriteString(", last used never")
 		}
@@ -489,6 +503,16 @@ func writeAdminCountBucket(b *strings.Builder, c countBucket) {
 	b.WriteString("</ul>\n")
 }
 
+// displayLocation returns the location for showing times on the admin page.
+// When no building time zone is set it returns UTC for display only; page
+// counts never use this fallback.
+func displayLocation(loc *time.Location) *time.Location {
+	if loc == nil {
+		return time.UTC
+	}
+	return loc
+}
+
 func formatAdminTime(t time.Time, loc *time.Location) string {
 	return t.In(loc).Format("2006-01-02 15:04:05 MST")
 }
@@ -527,6 +551,10 @@ func (s *Service) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.")
 		return
 	}
+	// Jobs printed before any zone was set get their local date fixed once,
+	// in this first zone, and never move after a later change. Jobs that
+	// already have a local date keep it.
+	s.fixPrintedLocalDatesLocked(location)
 	s.mu.Unlock()
 	w.Header().Set("Location", "/admin")
 	w.WriteHeader(http.StatusSeeOther)
@@ -563,12 +591,7 @@ func (s *Service) handleAdminPair(w http.ResponseWriter, r *http.Request) {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.")
 		return
 	}
-	s.mu.Lock()
-	loc := s.location
-	s.mu.Unlock()
-	if loc == nil {
-		loc = time.UTC
-	}
+	loc, _ := s.buildingLocation()
 	page := `<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>Pair print computer</title></head>
@@ -577,7 +600,7 @@ func (s *Service) handleAdminPair(w http.ResponseWriter, r *http.Request) {
 <p>Enter this code in print-pc within 15 minutes. It works once.</p>
 <p><strong>` + html.EscapeString(displayPairCode(code)) + `</strong></p>
 <p>Service: ` + html.EscapeString(s.publicURL) + `</p>
-<p>Expires: ` + html.EscapeString(formatAdminTime(expires, loc)) + `</p>
+<p>Expires: ` + html.EscapeString(formatAdminTime(expires, displayLocation(loc))) + `</p>
 <p>Return to the print computer and run its pairing command.</p>
 <a href="/admin">Back to admin</a>
 </body>

@@ -28,7 +28,7 @@ never written in the clear: the settings file holds their SHA-256 hex hashes.
 | `retention` | how long a job and its file live before expiry, such as `24h` |
 | `sweep_interval` | how often the sweeper runs, such as `1m` |
 | `stuck_after_minutes` | minutes a job may stay in `printing` without a report before it becomes `unknown`, default 30 |
-| `building_time_zone` | IANA time zone name for the building, for example `Pacific/Auckland`; default `UTC`. Page counts use it to decide which local date a printed job belongs to. An admin can change it on the settings page, which stores it in `data_dir/settings.json` and takes precedence over the config file |
+| `building_time_zone` | IANA time zone name for the building, for example `Pacific/Auckland`. There is no default: empty or absent means no zone is set yet, the service still starts and runs, and page counts answer with a plain message until an admin sets the zone. Page counts use it to decide which local date a printed job belongs to. An admin can set or change it on the settings page, which stores it in `data_dir/settings.json` and takes precedence over the config file |
 | `print_pcs` | print PC id, its one printer id and `token_sha256` |
 | `people` | person-number strings or objects with `person` and optional `company`; never names or emails |
 | `printers` | printer id, name, `paper` list, `color`, `duplex`, `pdf_direct` |
@@ -73,12 +73,38 @@ the job record. A job left in `printing` for `stuck_after_minutes` becomes
 `unknown`, and a late first report from the same print PC is still accepted
 from `unknown` and `expired`.
 
-The building time zone is an IANA name, default `UTC`. The zone data is
+The building time zone is an IANA name and has no default. The zone data is
 embedded in the program with the standard library's `time/tzdata`, so it works
-on Windows too. Page counts use the building time zone for local calendar
-dates and split printed pages and sheets by company, printer, paper, color and
-sides, with per-day and month-bounded per-week sums. An invalid
-or unknown time zone name is refused and the setting is not changed.
+on Windows too. With no zone in the config file and none in
+`data_dir/settings.json`, the service starts and runs: pairing, uploads, the
+admin page and print PC polling all work, but no page counts are produced.
+`GET /connected/v1/page-counts` answers `409` with code `conflict` and the
+plain message `The building time zone is not set yet. Set the building time
+zone first.` The admin page still renders, shows the same message, and shows
+the time zone form with an empty value so an admin can set the zone there.
+
+Page counts use the building time zone for local calendar dates and split
+printed pages and sheets by company, printer, paper, color and sides, with
+per-day and month-bounded per-week sums. Every `200` answer of
+`GET /connected/v1/page-counts` carries the zone used as top-level `time_zone`
+next to `people`, and the admin page shows the zone used.
+
+A printed job's local date is fixed when it is printed, in the zone set at
+that moment. Changing the building time zone afterwards applies to jobs
+printed from then on and to the default current-month view, never to jobs
+already printed: re-querying an earlier month after a zone change returns the
+same dates and totals. Jobs printed before any zone was set get their local
+date fixed once, in the first zone that is set, and never move after a later
+change. An invalid or unknown time zone name is refused and the setting is not
+changed; `Local` is refused too. Only an absent or empty value is allowed as
+"not set yet".
+
+The setup page asks for the building time zone first, before pairing, with
+the browser's zone suggested and confirmed or changed by the person. That page
+arrives with the print PC setup page (55b); until then an admin sets the zone
+on the admin settings page. The setup page will call the same
+`POST /admin/settings/timezone` route with the form field `time_zone`; the
+route stays an admin-session form until the setup page's own caller is added.
 
 Member sessions remember the personal link they came from. Every member
 request checks that the person still exists, that the link is not withdrawn

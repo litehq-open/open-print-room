@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestServiceBinaryPathUsesAbsoluteConfigPath(t *testing.T) {
@@ -214,11 +215,12 @@ func TestPrintLogEnabled(t *testing.T) {
 func setupInstallTest(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
-	dataDir := filepath.Join(root, "data")
+	programData := filepath.Join(root, "programdata")
+	t.Setenv("ProgramData", programData)
+	dataDir := filepath.Join(programData, "Open Print Room")
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("ProgramData", filepath.Join(root, "programdata"))
 	oldRunner := runWindowsCommand
 	t.Cleanup(func() { runWindowsCommand = oldRunner })
 	oldInstallDir := installDir
@@ -242,6 +244,25 @@ func setupInstallTest(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return configPath
+}
+
+func writeInstallConfig(t *testing.T, path string, overrides map[string]any) {
+	t.Helper()
+	m := validConfigMap()
+	m["temp_dir"] = filepath.Join(filepath.Dir(path), "tmp")
+	for key, value := range overrides {
+		m[key] = value
+	}
+	data, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func installTestRunner(calls *[]string, existing, running, failLog, failStart bool, priorBin string) commandRunner {
@@ -745,5 +766,359 @@ func TestUninstallPlatformRestoresLogState(t *testing.T) {
 				t.Errorf("state file remains after uninstall")
 			}
 		})
+	}
+}
+
+func TestInstallRefusesPathsOutsideProtectedFolders(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		configIn  string
+		overrides func(sibling string) map[string]any
+	}{
+		{
+			name:     "config in sibling folder",
+			configIn: "sibling",
+		},
+		{
+			name:      "temp_dir in sibling folder",
+			overrides: func(sibling string) map[string]any {
+				return map[string]any{"temp_dir": filepath.Join(sibling, "tmp")}
+			},
+		},
+		{
+			name:      "journal_path in sibling folder",
+			overrides: func(sibling string) map[string]any {
+				return map[string]any{"journal_path": filepath.Join(sibling, "journal.json")}
+			},
+		},
+		{
+			name:      "temp_dir in Windows Temp",
+			overrides: func(_ string) map[string]any {
+				return map[string]any{"temp_dir": `C:\Windows\Temp`}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configPath := setupInstallTest(t)
+			dataDir := filepath.Dir(configPath)
+			sibling := filepath.Join(filepath.Dir(dataDir), "Open Print Room2")
+			installPath := configPath
+			var overrides map[string]any
+			if tc.configIn == "sibling" {
+				installPath = filepath.Join(sibling, "print-pc.json")
+			} else {
+				overrides = tc.overrides(sibling)
+			}
+			writeInstallConfig(t, installPath, overrides)
+			var calls []string
+			runWindowsCommand = func(_ context.Context, name string, args ...string) ([]byte, error) {
+				calls = append(calls, name+" "+strings.Join(args, " "))
+				return nil, errors.New("unexpected command")
+			}
+			err := installPlatform(installPath)
+			if err == nil {
+				t.Fatal("installPlatform() = nil, want refusal")
+			}
+			if !strings.Contains(err.Error(), "must be inside") {
+				t.Errorf("installPlatform() error = %v, want the folder rule sentence", err)
+			}
+			if len(calls) != 0 {
+				t.Errorf("install ran commands before refusing: %v", calls)
+			}
+			if _, statErr := os.Stat(installDir); !os.IsNotExist(statErr) {
+				t.Errorf("install folder was created before refusing: %v", statErr)
+			}
+			if _, statErr := os.Stat(installStatePath()); !os.IsNotExist(statErr) {
+				t.Errorf("state file was created before refusing: %v", statErr)
+			}
+			if _, statErr := os.Stat(filepath.Join(dataDir, "tmp")); !os.IsNotExist(statErr) {
+				t.Errorf("tmp folder was created before refusing: %v", statErr)
+			}
+			if _, statErr := os.Stat(filepath.Join(dataDir, "logs")); !os.IsNotExist(statErr) {
+				t.Errorf("logs folder was created before refusing: %v", statErr)
+			}
+			if _, statErr := os.Stat(filepath.Join(sibling, "tmp")); !os.IsNotExist(statErr) {
+				t.Errorf("sibling tmp folder was created before refusing: %v", statErr)
+			}
+		})
+	}
+}
+
+func TestInstallAcceptsPathsInsideProtectedFoldersIgnoringCase(t *testing.T) {
+	configPath := setupInstallTest(t)
+	dataDir := filepath.Dir(configPath)
+	upperConfigPath := strings.ToUpper(configPath)
+	writeInstallConfig(t, configPath, map[string]any{
+		"temp_dir":     strings.ToUpper(filepath.Join(dataDir, "tmp")),
+		"journal_path": strings.ToUpper(filepath.Join(dataDir, "journal.json")),
+	})
+	var calls []string
+	runWindowsCommand = installTestRunner(&calls, false, false, false, false, "")
+	if err := installPlatform(upperConfigPath); err != nil {
+		t.Fatalf("installPlatform() = %v, want nil", err)
+	}
+	if _, err := os.Stat(filepath.Join(installDir, "print-pc.exe")); err != nil {
+		t.Fatalf("installed executable missing: %v", err)
+	}
+}
+
+func TestInstallWaitsForRunningAfterStartPending(t *testing.T) {
+	configPath := setupInstallTest(t)
+	var calls []string
+	fake := installTestRunner(&calls, false, false, false, false, "")
+	pendingLeft := 2
+	pendingQueries := 0
+	started := false
+	sawRunning := false
+	runWindowsCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "sc.exe" && len(args) > 0 {
+			switch args[0] {
+			case "start":
+				started = true
+			case "query":
+				if started && pendingLeft > 0 {
+					pendingLeft--
+					pendingQueries++
+					calls = append(calls, name+" "+strings.Join(args, " "))
+					return []byte("STATE              : 2  START_PENDING"), nil
+				}
+				if started {
+					out, err := fake(ctx, name, args...)
+					if err == nil && strings.Contains(string(out), "RUNNING") {
+						sawRunning = true
+					}
+					return out, err
+				}
+			}
+		}
+		return fake(ctx, name, args...)
+	}
+	if err := installPlatform(configPath); err != nil {
+		t.Fatalf("installPlatform() = %v, want nil", err)
+	}
+	if pendingQueries != 2 {
+		t.Errorf("pending queries = %d, want 2", pendingQueries)
+	}
+	if !sawRunning {
+		t.Errorf("install did not observe RUNNING; calls %q", calls)
+	}
+	joined := strings.Join(calls, "\n")
+	if strings.Contains(joined, "sc.exe stop "+serviceName) || strings.Contains(joined, "sc.exe delete "+serviceName) {
+		t.Errorf("install rolled back a pending start that became running: %q", calls)
+	}
+}
+
+func TestInstallRollsBackAtOnceWhenServiceStopsAfterStart(t *testing.T) {
+	configPath := setupInstallTest(t)
+	var calls []string
+	fake := installTestRunner(&calls, false, false, false, false, "")
+	started := false
+	rollbackSeen := false
+	queriesBeforeRollback := 0
+	runWindowsCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "sc.exe" && len(args) > 0 {
+			switch args[0] {
+			case "start":
+				started = true
+			case "stop":
+				rollbackSeen = true
+			case "query":
+				if started && !rollbackSeen {
+					queriesBeforeRollback++
+					calls = append(calls, name+" "+strings.Join(args, " "))
+					return []byte("STATE              : 1  STOPPED"), nil
+				}
+			}
+		}
+		return fake(ctx, name, args...)
+	}
+	startedAt := time.Now()
+	err := installPlatform(configPath)
+	elapsed := time.Since(startedAt)
+	if err == nil {
+		t.Fatal("installPlatform() = nil, want error")
+	}
+	if !strings.Contains(err.Error(), "stopped after start") {
+		t.Errorf("installPlatform() error = %v, want stopped after start", err)
+	}
+	if elapsed > 5*time.Second {
+		t.Errorf("install waited %s after the service stopped", elapsed)
+	}
+	if queriesBeforeRollback != 1 {
+		t.Errorf("queries after start before rollback = %d, want 1", queriesBeforeRollback)
+	}
+	joined := strings.Join(calls, "\n")
+	for _, want := range []string{"sc.exe stop " + serviceName, "sc.exe delete " + serviceName} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("rollback calls %q do not contain %q", joined, want)
+		}
+	}
+	if _, statErr := os.Stat(installStatePath()); !os.IsNotExist(statErr) {
+		t.Errorf("state file remains after rollback: %v", statErr)
+	}
+}
+
+func TestInstallUpdateFailedStartRestoresOldExecutableAndService(t *testing.T) {
+	configPath := setupInstallTest(t)
+	target := filepath.Join(installDir, "print-pc.exe")
+	oldPath := filepath.Join(installDir, "print-pc.old.exe")
+	newPath := filepath.Join(installDir, "print-pc.new.exe")
+	if err := os.MkdirAll(installDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("old-binary"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	prior := `"C:\old\print-pc.exe" -config "C:\old\print-pc.json"`
+	var calls []string
+	fake := installTestRunner(&calls, true, true, false, false, prior)
+	startCalls := 0
+	contentAtRollbackStart := ""
+	runWindowsCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "sc.exe" && len(args) > 0 && args[0] == "start" {
+			startCalls++
+			if startCalls == 1 {
+				calls = append(calls, name+" "+strings.Join(args, " "))
+				return nil, errors.New("start failed")
+			}
+			data, err := os.ReadFile(target)
+			if err == nil {
+				contentAtRollbackStart = string(data)
+			}
+		}
+		return fake(ctx, name, args...)
+	}
+	err := installPlatform(configPath)
+	if err == nil {
+		t.Fatal("installPlatform() = nil, want error")
+	}
+	if startCalls != 2 {
+		t.Fatalf("service starts = %d, want failed start then rollback start", startCalls)
+	}
+	if contentAtRollbackStart != "old-binary" {
+		t.Errorf("old executable at rollback start = %q, want old-binary", contentAtRollbackStart)
+	}
+	data, readErr := os.ReadFile(target)
+	if readErr != nil {
+		t.Fatalf("read restored executable: %v", readErr)
+	}
+	if string(data) != "old-binary" {
+		t.Errorf("executable after rollback = %q, want old-binary", data)
+	}
+	if _, statErr := os.Stat(oldPath); !os.IsNotExist(statErr) {
+		t.Errorf("backup executable remains after rollback: %v", statErr)
+	}
+	if _, statErr := os.Stat(newPath); !os.IsNotExist(statErr) {
+		t.Errorf("new executable remains after rollback: %v", statErr)
+	}
+	joined := strings.Join(calls, "\n")
+	wantRestore := "sc.exe config " + serviceName + " binPath= " + prior + " start= demand"
+	if !strings.Contains(joined, wantRestore) {
+		t.Errorf("rollback calls %q do not restore prior service configuration %q", joined, wantRestore)
+	}
+	out, queryErr := fake(context.Background(), "sc.exe", "query", serviceName)
+	if queryErr != nil {
+		t.Fatalf("query service after rollback: %v", queryErr)
+	}
+	if !strings.Contains(string(out), "RUNNING") {
+		t.Errorf("service after rollback = %q, want RUNNING", out)
+	}
+}
+
+func TestInstallUpdateRemovesOldExecutableOnlyAfterRunning(t *testing.T) {
+	configPath := setupInstallTest(t)
+	target := filepath.Join(installDir, "print-pc.exe")
+	oldPath := filepath.Join(installDir, "print-pc.old.exe")
+	newPath := filepath.Join(installDir, "print-pc.new.exe")
+	if err := os.MkdirAll(installDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("old-binary"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	prior := `"C:\old\print-pc.exe" -config "C:\old\print-pc.json"`
+	var calls []string
+	fake := installTestRunner(&calls, true, true, false, false, prior)
+	started := false
+	oldAtStart := false
+	oldAtRunning := false
+	oldAtConfig := false
+	runWindowsCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "sc.exe" && len(args) > 0 {
+			switch args[0] {
+			case "start":
+				started = true
+				if _, statErr := os.Stat(oldPath); statErr == nil {
+					oldAtStart = true
+				}
+			case "query":
+				out, err := fake(ctx, name, args...)
+				if started && err == nil && strings.Contains(string(out), "RUNNING") {
+					if _, statErr := os.Stat(oldPath); statErr == nil {
+						oldAtRunning = true
+					}
+				}
+				return out, err
+			case "qc":
+				out, err := fake(ctx, name, args...)
+				if started && err == nil {
+					if _, statErr := os.Stat(oldPath); statErr == nil {
+						oldAtConfig = true
+					}
+				}
+				return out, err
+			}
+		}
+		return fake(ctx, name, args...)
+	}
+	if err := installPlatform(configPath); err != nil {
+		t.Fatalf("installPlatform() = %v, want nil", err)
+	}
+	if !oldAtStart {
+		t.Error("old executable was removed before the service start")
+	}
+	if !oldAtRunning {
+		t.Error("old executable was removed before the service reported RUNNING")
+	}
+	if !oldAtConfig {
+		t.Error("old executable was removed before the running service configuration was checked")
+	}
+	if _, statErr := os.Stat(oldPath); !os.IsNotExist(statErr) {
+		t.Errorf("old executable remains after a successful update: %v", statErr)
+	}
+	if _, statErr := os.Stat(newPath); !os.IsNotExist(statErr) {
+		t.Errorf("new executable remains after a successful update: %v", statErr)
+	}
+	data, readErr := os.ReadFile(target)
+	if readErr != nil {
+		t.Fatalf("read updated executable: %v", readErr)
+	}
+	if string(data) != "stub" {
+		t.Errorf("updated executable = %q, want stub", data)
+	}
+}
+
+func TestInstallFreshWithoutOldExecutable(t *testing.T) {
+	configPath := setupInstallTest(t)
+	target := filepath.Join(installDir, "print-pc.exe")
+	oldPath := filepath.Join(installDir, "print-pc.old.exe")
+	newPath := filepath.Join(installDir, "print-pc.new.exe")
+	var calls []string
+	runWindowsCommand = installTestRunner(&calls, false, false, false, false, "")
+	if err := installPlatform(configPath); err != nil {
+		t.Fatalf("installPlatform() = %v, want nil", err)
+	}
+	data, readErr := os.ReadFile(target)
+	if readErr != nil {
+		t.Fatalf("read installed executable: %v", readErr)
+	}
+	if string(data) != "stub" {
+		t.Errorf("installed executable = %q, want stub", data)
+	}
+	if _, statErr := os.Stat(oldPath); !os.IsNotExist(statErr) {
+		t.Errorf("old executable exists after fresh install: %v", statErr)
+	}
+	if _, statErr := os.Stat(newPath); !os.IsNotExist(statErr) {
+		t.Errorf("new executable remains after fresh install: %v", statErr)
 	}
 }

@@ -21,9 +21,10 @@ var (
 )
 
 const (
-	installTimeout   = 30 * time.Second
-	rollbackTimeout  = 30 * time.Second
-	stopPollInterval = 250 * time.Millisecond
+	installTimeout      = 30 * time.Second
+	rollbackTimeout     = 30 * time.Second
+	startWaitTimeout    = 20 * time.Second
+	servicePollInterval = 250 * time.Millisecond
 )
 
 type commandRunner func(context.Context, string, ...string) ([]byte, error)
@@ -52,6 +53,17 @@ func installWithContext(ctx context.Context, configPath string) error {
 	if err != nil {
 		return errors.New("cannot resolve config filesystem paths")
 	}
+	installRoot, dataRoot, err := installRoots()
+	if err != nil {
+		return err
+	}
+	journalPath := strings.TrimSpace(cfg.JournalPath)
+	if journalPath == "" {
+		journalPath = filepath.Join(dataDir, "journal.json")
+	}
+	if err := checkInstallPaths(dataDir, cfg.TempDir, filepath.Dir(journalPath), installRoot, dataRoot); err != nil {
+		return err
+	}
 	if err := secureFolder(dataDir); err != nil {
 		return err
 	}
@@ -63,11 +75,20 @@ func installWithContext(ctx context.Context, configPath string) error {
 		return errors.New("cannot locate print-pc executable")
 	}
 	target := filepath.Join(installDir, "print-pc.exe")
-	if filepath.Clean(source) != filepath.Clean(target) {
-		if err := copyExecutable(source, target); err != nil {
+	newExecutable := filepath.Join(installDir, "print-pc.new.exe")
+	oldExecutable := filepath.Join(installDir, "print-pc.old.exe")
+	needExecutable := !samePath(source, target)
+	if needExecutable {
+		if err := copyExecutable(source, newExecutable); err != nil {
 			return err
 		}
 	}
+	replaced := false
+	defer func() {
+		if !replaced {
+			_ = os.Remove(newExecutable)
+		}
+	}()
 	if err := secureFolder(filepath.Join(dataDir, "tmp")); err != nil {
 		return err
 	}
@@ -77,14 +98,14 @@ func installWithContext(ctx context.Context, configPath string) error {
 	if err := secureFolder(cfg.TempDir); err != nil {
 		return err
 	}
-	journalPath := strings.TrimSpace(cfg.JournalPath)
-	if journalPath == "" {
-		journalPath = filepath.Join(dataDir, "journal.json")
-	}
 	if err := secureFolder(filepath.Dir(journalPath)); err != nil {
 		return err
 	}
-	if err := applyACL(ctx, target, false); err != nil {
+	executableToSecure := target
+	if needExecutable {
+		executableToSecure = newExecutable
+	}
+	if err := applyACL(ctx, executableToSecure, false); err != nil {
 		return err
 	}
 	if err := applyACL(ctx, configPath, false); err != nil {
@@ -124,6 +145,7 @@ func installWithContext(ctx context.Context, configPath string) error {
 	serviceStarted := false
 	serviceWasRunning := false
 	logChanged := false
+	backupReady := false
 	var priorService *serviceConfig
 	rollback := func(cause error) error {
 		rollbackInstall(runWindowsCommand, installRollback{
@@ -135,6 +157,9 @@ func installWithContext(ctx context.Context, configPath string) error {
 			wasEnabled:        wasEnabled,
 			stateExisted:      stateExisted,
 			statePath:         statePath,
+			targetPath:        target,
+			oldPath:           oldExecutable,
+			backupReady:       backupReady,
 		})
 		return installFailure(cause.Error(), statePath)
 	}
@@ -163,6 +188,21 @@ func installWithContext(ctx context.Context, configPath string) error {
 	} else {
 		serviceCreated = true
 	}
+	if needExecutable {
+		_ = os.Remove(oldExecutable)
+		if _, statErr := os.Stat(target); statErr == nil {
+			if err := os.Rename(target, oldExecutable); err != nil {
+				return rollback(errors.New("cannot move the previous print-pc executable"))
+			}
+			backupReady = true
+		} else if !os.IsNotExist(statErr) {
+			return rollback(errors.New("cannot inspect the previous print-pc executable"))
+		}
+		if err := os.Rename(newExecutable, target); err != nil {
+			return rollback(errors.New("cannot replace the print-pc executable"))
+		}
+		replaced = true
+	}
 	if _, err := runWindowsCommand(ctx, wevtutilPath(), "sl", printServiceLog, "/e:true"); err != nil {
 		return rollback(errors.New("cannot enable print service operational log"))
 	}
@@ -176,6 +216,11 @@ func installWithContext(ctx context.Context, configPath string) error {
 	serviceStarted = true
 	if err := verifyServiceRunning(ctx, runWindowsCommand, bin); err != nil {
 		return rollback(err)
+	}
+	if backupReady {
+		if err := os.Remove(oldExecutable); err != nil {
+			return rollback(errors.New("cannot remove the previous print-pc executable"))
+		}
 	}
 	return nil
 }
@@ -291,28 +336,41 @@ func stopService(ctx context.Context, runner commandRunner) error {
 		default:
 			return errors.New("service state is not readable")
 		}
-		if !sleepContext(ctx, stopPollInterval) {
+		if !sleepContext(ctx, servicePollInterval) {
 			return ctx.Err()
 		}
 	}
 }
 
 func verifyServiceRunning(ctx context.Context, runner commandRunner, wantBin string) error {
-	config, err := queryServiceConfig(ctx, runner)
-	if err != nil {
-		return errors.New("cannot read print-pc service configuration")
+	waitCtx, cancel := context.WithTimeout(ctx, startWaitTimeout)
+	defer cancel()
+	for {
+		state, err := queryServiceState(waitCtx, runner)
+		if err != nil {
+			return errors.New("cannot read print-pc service state")
+		}
+		switch state {
+		case "running":
+			config, err := queryServiceConfig(waitCtx, runner)
+			if err != nil {
+				return errors.New("cannot read print-pc service configuration")
+			}
+			if config.binPath != wantBin {
+				return errors.New("print-pc service is not running the new configuration")
+			}
+			return nil
+		case "start_pending":
+			// The service is still starting.
+		case "stopped":
+			return errors.New("print-pc service stopped after start")
+		default:
+			return errors.New("print-pc service is not running")
+		}
+		if !sleepContext(waitCtx, servicePollInterval) {
+			return errors.New("print-pc service did not reach running")
+		}
 	}
-	if config.binPath != wantBin {
-		return errors.New("print-pc service is not running the new configuration")
-	}
-	state, err := queryServiceState(ctx, runner)
-	if err != nil {
-		return errors.New("cannot read print-pc service state")
-	}
-	if state != "running" {
-		return errors.New("print-pc service is not running")
-	}
-	return nil
 }
 
 type installRollback struct {
@@ -324,23 +382,28 @@ type installRollback struct {
 	wasEnabled        bool
 	stateExisted      bool
 	statePath         string
+	targetPath        string
+	oldPath           string
+	backupReady       bool
 }
 
 func rollbackInstall(runner commandRunner, state installRollback) {
 	ctx, cancel := context.WithTimeout(context.Background(), rollbackTimeout)
 	defer cancel()
 	if state.serviceCreated {
-		_, _ = runner(ctx, "sc.exe", "stop", serviceName)
+		_ = stopService(ctx, runner)
 		_, _ = runner(ctx, "sc.exe", "delete", serviceName)
-	} else {
-		if state.serviceStarted {
-			_, _ = runner(ctx, "sc.exe", "stop", serviceName)
-		}
-		if state.priorService != nil {
-			_, _ = runner(ctx, "sc.exe", "config", serviceName, "binPath=", state.priorService.binPath, "start=", state.priorService.start)
-			if state.serviceWasRunning {
-				_, _ = runner(ctx, "sc.exe", "start", serviceName)
-			}
+	} else if state.serviceStarted {
+		_ = stopService(ctx, runner)
+	}
+	if state.backupReady {
+		_ = os.Remove(state.targetPath)
+		_ = os.Rename(state.oldPath, state.targetPath)
+	}
+	if !state.serviceCreated && state.priorService != nil {
+		_, _ = runner(ctx, "sc.exe", "config", serviceName, "binPath=", state.priorService.binPath, "start=", state.priorService.start)
+		if state.serviceWasRunning {
+			_, _ = runner(ctx, "sc.exe", "start", serviceName)
 		}
 	}
 	if state.logChanged && !state.wasEnabled {
@@ -411,6 +474,73 @@ func installStatePath() string {
 		root = `C:\ProgramData`
 	}
 	return filepath.Join(root, "Open Print Room", "print-pc-install-state")
+}
+
+func installRoots() (string, string, error) {
+	installRoot, err := filepath.Abs(installDir)
+	if err != nil {
+		return "", "", errors.New("cannot resolve print-pc install folder")
+	}
+	programData := os.Getenv("ProgramData")
+	if programData == "" {
+		programData = `C:\ProgramData`
+	}
+	programData, err = filepath.Abs(programData)
+	if err != nil {
+		return "", "", errors.New("cannot resolve print-pc data folder")
+	}
+	dataRoot := filepath.Join(programData, "Open Print Room")
+	return filepath.Clean(installRoot), filepath.Clean(dataRoot), nil
+}
+
+func checkInstallPaths(configDir, tempDir, journalDir, installRoot, dataRoot string) error {
+	roots := []string{installRoot, dataRoot}
+	if !pathInsideAny(configDir, roots...) {
+		return installPathError("the config file", installRoot, dataRoot)
+	}
+	if !pathInsideAny(tempDir, roots...) {
+		return installPathError("temp_dir", installRoot, dataRoot)
+	}
+	if !pathInsideAny(journalDir, roots...) {
+		return installPathError("journal_path", installRoot, dataRoot)
+	}
+	return nil
+}
+
+func installPathError(what, installRoot, dataRoot string) error {
+	return fmt.Errorf("print-pc install only changes files inside %s and %s, so %s must be inside one of those folders", installRoot, dataRoot, what)
+}
+
+func pathInsideAny(path string, roots ...string) bool {
+	for _, root := range roots {
+		if pathInside(root, path) {
+			return true
+		}
+	}
+	return false
+}
+
+func pathInside(root, path string) bool {
+	root = cleanAbsolutePath(root)
+	path = cleanAbsolutePath(path)
+	if path == root {
+		return true
+	}
+	if !strings.HasSuffix(root, string(filepath.Separator)) {
+		root += string(filepath.Separator)
+	}
+	return strings.HasPrefix(path, root)
+}
+
+func cleanAbsolutePath(path string) string {
+	if absolute, err := filepath.Abs(path); err == nil {
+		path = absolute
+	}
+	return strings.ToLower(filepath.Clean(path))
+}
+
+func samePath(a, b string) bool {
+	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
 }
 
 func secureFolder(path string) error {

@@ -1730,7 +1730,7 @@ func TestReadRequestWithHeader(t *testing.T) {
 	}
 
 	unsupported := wireRequest(OpGetPrinterAttributes, 55, byte(DelimiterOperation))
-	unsupported[0], unsupported[1] = 3, 0
+	unsupported[0], unsupported[1] = 128, 0
 	req, doc, hdr, err = ReadRequestWithHeader(bytes.NewReader(unsupported))
 	if !errors.Is(err, ErrUnsupportedVersion) {
 		t.Fatalf("unsupported version error = %v, want ErrUnsupportedVersion", err)
@@ -1738,8 +1738,8 @@ func TestReadRequestWithHeader(t *testing.T) {
 	if req != nil || doc != nil {
 		t.Errorf("unsupported version returned request %v and reader %v, want nil", req, doc != nil)
 	}
-	if !hdr.Valid || hdr.Version != (Version{3, 0}) || hdr.Code != uint16(OpGetPrinterAttributes) || hdr.RequestID != 55 {
-		t.Errorf("unsupported version header = %+v, want valid 3.0 code 0x000B id 55", hdr)
+	if !hdr.Valid || hdr.Version != (Version{128, 0}) || hdr.Code != uint16(OpGetPrinterAttributes) || hdr.RequestID != 55 {
+		t.Errorf("unsupported version header = %+v, want valid 128.0 code 0x000B id 55", hdr)
 	}
 
 	zeroID := wireRequest(OpPrintJob, 0, byte(DelimiterOperation), byte(DelimiterEndOfAttributes))

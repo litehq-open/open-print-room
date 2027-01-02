@@ -37,15 +37,22 @@ func newIPPEnvInDir(t *testing.T, dir string, modify func(*Config)) *testEnv {
 		t.Fatalf("NewService() error = %v", err)
 	}
 	ts := httptest.NewServer(svc.Handler())
+	client := ts.Client()
+	// Redirects are answers to check (admin sign-in and form posts answer
+	// 303), not something to follow.
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	t.Cleanup(func() {
 		svc.Close()
 		ts.Close()
+		client.CloseIdleConnections()
 	})
 	return &testEnv{
 		t:       t,
 		svc:     svc,
 		baseURL: ts.URL,
-		client:  ts.Client(),
+		client:  client,
 		logs:    logs,
 		cfg:     cfg,
 		dir:     dir,

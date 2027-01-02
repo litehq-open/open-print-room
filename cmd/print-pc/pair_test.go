@@ -575,7 +575,7 @@ func TestPairIgnoresUntrustedExistingConfig(t *testing.T) {
 }
 
 func TestPairRefusesConfigFolderOutsideInstallRoots(t *testing.T) {
-	const refusal = "print-pc install only changes files inside C:\\Program Files\\Open Print Room and C:\\ProgramData\\Open Print Room, so the config file must be inside one of those folders"
+	const refusal = "print-pc only uses files inside C:\\Program Files\\Open Print Room and C:\\ProgramData\\Open Print Room, so the config file must be inside one of those folders"
 	for _, tc := range []struct {
 		name     string
 		existing bool

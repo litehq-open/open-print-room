@@ -131,6 +131,79 @@ func realPathOwnerAllowed(path string) (bool, error) {
 	return isAllowedReadSID(sidBytes(owner)), nil
 }
 
+// lockConfigFolderPlatform creates the config folder if it is missing and
+// locks it to SYSTEM and Administrators with the same icacls rule as install.
+func lockConfigFolderPlatform(dir string) error {
+	if err := secureFolder(dir); err != nil {
+		return fmt.Errorf("config folder could not be secured: %w", err)
+	}
+	return nil
+}
+
+// checkConfigFolderRulePlatform refuses a config folder that is a link or is
+// owned by an account other than SYSTEM or Administrators.
+func checkConfigFolderRulePlatform(dir string) error {
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("cannot inspect the config folder %s", dir)
+	}
+	isLink, err := pathIsReparsePoint(dir)
+	if err != nil {
+		return fmt.Errorf("cannot inspect the config folder %s", dir)
+	}
+	if isLink {
+		return fmt.Errorf("the config folder %s is a link (junction, symlink or mount point); Open Print Room refuses links and stops", dir)
+	}
+	allowed, err := pathOwnerAllowed(dir)
+	if err != nil {
+		return fmt.Errorf("cannot read the owner of the config folder %s", dir)
+	}
+	if !allowed {
+		return aclOwnerRefusal(dir)
+	}
+	if !info.IsDir() {
+		return errors.New("config folder is not a directory")
+	}
+	return nil
+}
+
+// checkConfigFileRulePlatform refuses a config file that is not a regular file
+// inside the config folder, is a link, or is owned by an account other than
+// SYSTEM or Administrators.
+func checkConfigFileRulePlatform(path, dir string) error {
+	if !pathInside(dir, path) || samePath(dir, path) {
+		return errors.New("config file is not inside the config folder")
+	}
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return errors.New("cannot inspect the config file")
+	}
+	isLink, err := pathIsReparsePoint(path)
+	if err != nil {
+		return errors.New("cannot inspect the config file")
+	}
+	if isLink {
+		return errors.New("config file is a link")
+	}
+	allowed, err := pathOwnerAllowed(path)
+	if err != nil {
+		return errors.New("cannot read the owner of the config file")
+	}
+	if !allowed {
+		return errors.New("config file is owned by an account other than SYSTEM or Administrators")
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("config file is not a regular file")
+	}
+	return nil
+}
+
 // CheckTokenFileACL refuses a config file that any account other than SYSTEM
 // and Administrators can read, or that is owned by any other account. The
 // owner can always rewrite the DACL, so the owner is checked too. The config

@@ -671,6 +671,129 @@ func TestUninstallAllRenamesLockedRunningExe(t *testing.T) {
 	}
 }
 
+func TestUninstallAllPlatformStartsClockAfterConfirmation(t *testing.T) {
+	env := newUninstallAllEnv(t)
+	oldTimeout := uninstallTimeout
+	t.Cleanup(func() { uninstallTimeout = oldTimeout })
+	oldNewContext := newUninstallContext
+	t.Cleanup(func() { newUninstallContext = oldNewContext })
+	oldSteps := uninstallStepsFunc
+	t.Cleanup(func() { uninstallStepsFunc = oldSteps })
+	uninstallTimeout = 500 * time.Millisecond
+
+	var afterConfirm time.Time
+	confirmUninstallFunc = func() bool {
+		env.steps = append(env.steps, "confirm")
+		time.Sleep(750 * time.Millisecond)
+		afterConfirm = time.Now()
+		return true
+	}
+	var stepsCtx context.Context
+	uninstallStepsFunc = func(ctx context.Context) error {
+		stepsCtx = ctx
+		return oldSteps(ctx)
+	}
+	runWindowsCommand = recordingRunner(env, nil)
+
+	removed, err := uninstallAllPlatform()
+	if err != nil || !removed {
+		t.Fatalf("uninstallAllPlatform() = %v, %v, want true, nil", removed, err)
+	}
+	if stepsCtx == nil {
+		t.Fatal("uninstall steps did not receive a context")
+	}
+	if err := stepsCtx.Err(); err != nil {
+		t.Fatalf("steps context was already expired after a slow confirmation: %v", err)
+	}
+	deadline, ok := stepsCtx.Deadline()
+	if !ok {
+		t.Fatal("steps context has no deadline")
+	}
+	if deadline.Before(afterConfirm.Add(uninstallTimeout)) {
+		t.Fatalf("steps deadline %v is before confirmation + %v (%v)", deadline, uninstallTimeout, afterConfirm.Add(uninstallTimeout))
+	}
+	if deadline.After(afterConfirm.Add(uninstallTimeout + time.Second)) {
+		t.Fatalf("steps deadline %v is too far after confirmation (%v)", deadline, afterConfirm)
+	}
+	if len(env.dialogs) != 0 {
+		t.Errorf("error windows = %v, want none", env.dialogs)
+	}
+	if len(env.plans) != 1 {
+		t.Fatalf("MoveFileExW calls = %d, want 1", len(env.plans))
+	}
+}
+
+func TestUninstallAllPlatformNoCreatesNoContextOrStep(t *testing.T) {
+	env := newUninstallAllEnv(t)
+	oldNewContext := newUninstallContext
+	t.Cleanup(func() { newUninstallContext = oldNewContext })
+	oldSteps := uninstallStepsFunc
+	t.Cleanup(func() { uninstallStepsFunc = oldSteps })
+	confirmUninstallFunc = func() bool {
+		env.steps = append(env.steps, "confirm")
+		return false
+	}
+	contexts := 0
+	newUninstallContext = func() (context.Context, context.CancelFunc) {
+		contexts++
+		return context.WithTimeout(context.Background(), uninstallTimeout)
+	}
+	steps := 0
+	uninstallStepsFunc = func(context.Context) error {
+		steps++
+		return nil
+	}
+	removed, err := uninstallAllPlatform()
+	if err != nil || removed {
+		t.Fatalf("uninstallAllPlatform() = %v, %v, want false, nil", removed, err)
+	}
+	if contexts != 0 {
+		t.Errorf("contexts created after No = %d, want 0", contexts)
+	}
+	if steps != 0 {
+		t.Errorf("uninstall steps run after No = %d, want 0", steps)
+	}
+	if got := strings.Join(env.steps, ","); got != "confirm" {
+		t.Errorf("steps = %q, want only confirm", got)
+	}
+}
+
+func TestUninstallAllPlatformDefaultLimitIs120Seconds(t *testing.T) {
+	if uninstallTimeout != 120*time.Second {
+		t.Fatalf("uninstallTimeout = %v, want 120s", uninstallTimeout)
+	}
+	env := newUninstallAllEnv(t)
+	oldSteps := uninstallStepsFunc
+	t.Cleanup(func() { uninstallStepsFunc = oldSteps })
+	runWindowsCommand = recordingRunner(env, nil)
+	var afterConfirm time.Time
+	confirmUninstallFunc = func() bool {
+		env.steps = append(env.steps, "confirm")
+		afterConfirm = time.Now()
+		return true
+	}
+	var stepsCtx context.Context
+	uninstallStepsFunc = func(ctx context.Context) error {
+		stepsCtx = ctx
+		return oldSteps(ctx)
+	}
+	removed, err := uninstallAllPlatform()
+	if err != nil || !removed {
+		t.Fatalf("uninstallAllPlatform() = %v, %v, want true, nil", removed, err)
+	}
+	if stepsCtx == nil {
+		t.Fatal("uninstall steps did not receive a context")
+	}
+	deadline, ok := stepsCtx.Deadline()
+	if !ok {
+		t.Fatal("steps context has no deadline")
+	}
+	remaining := deadline.Sub(afterConfirm)
+	if remaining < 119*time.Second || remaining > 121*time.Second {
+		t.Fatalf("steps deadline is %v after confirmation, want about 120s", remaining)
+	}
+}
+
 func TestNoUninstallHelperRemains(t *testing.T) {
 	forbidden := []string{
 		"finish-uninstall",

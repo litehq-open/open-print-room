@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -39,6 +40,16 @@ var (
 
 	confirmUninstallFunc   = confirmUninstallDialog
 	showUninstallErrorFunc = showUninstallErrorDialog
+
+	// uninstallTimeout is the limit for the uninstall steps after the
+	// confirmation. Tests shorten it.
+	uninstallTimeout = 120 * time.Second
+
+	newUninstallContext = func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.Background(), uninstallTimeout)
+	}
+
+	uninstallStepsFunc = uninstallAllSteps
 )
 
 // newOldExeName returns old-<16 lowercase hex characters>.exe from crypto/rand.
@@ -167,11 +178,16 @@ func removeAppRegistration(ctx context.Context, runner commandRunner) error {
 	return nil
 }
 
-// uninstallAllPlatform asks for confirmation and reports whether it removed anything.
+// uninstallAllPlatform asks for confirmation and reports whether it removed
+// anything. The clock starts after the person answers Yes, so a slow answer
+// never expires the steps.
 func uninstallAllPlatform() (bool, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), installTimeout)
+	if !confirmUninstallFunc() {
+		return false, nil
+	}
+	ctx, cancel := newUninstallContext()
 	defer cancel()
-	return uninstallAllWith(ctx, false)
+	return uninstallAllStepsWith(ctx)
 }
 
 // uninstallAllWith removes the service and its event log change, the data
@@ -183,7 +199,11 @@ func uninstallAllWith(ctx context.Context, confirmed bool) (bool, error) {
 	if !confirmed && !confirmUninstallFunc() {
 		return false, nil
 	}
-	if err := uninstallAllSteps(ctx); err != nil {
+	return uninstallAllStepsWith(ctx)
+}
+
+func uninstallAllStepsWith(ctx context.Context) (bool, error) {
+	if err := uninstallStepsFunc(ctx); err != nil {
 		showUninstallErrorFunc(err.Error())
 		return false, err
 	}

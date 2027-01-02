@@ -576,6 +576,53 @@ func TestInstallPlatformLocksProtectedPathsAgainstExplicitNonAdminGrants(t *test
 	}
 }
 
+func TestInstallRechecksProtectedPathsAfterLocking(t *testing.T) {
+	configPath := setupInstallTest(t)
+	var calls []string
+	fake := installTestRunner(&calls, false, false, false, false, "")
+	swapped := false
+	oldRunner := runWindowsCommand
+	t.Cleanup(func() { runWindowsCommand = oldRunner })
+	runWindowsCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "icacls.exe" && !swapped {
+			swapped = true
+		}
+		return fake(ctx, name, args...)
+	}
+	oldOwnerAllowed := pathOwnerAllowed
+	t.Cleanup(func() { pathOwnerAllowed = oldOwnerAllowed })
+	pathOwnerAllowed = func(path string) (bool, error) {
+		if swapped && samePath(path, configPath) {
+			return false, nil
+		}
+		return true, nil
+	}
+	err := installPlatform(configPath)
+	if err == nil {
+		t.Fatal("installPlatform() = nil, want re-check refusal")
+	}
+	if !strings.Contains(err.Error(), "owned by an account other than SYSTEM") {
+		t.Fatalf("installPlatform() error = %v, want protected path owner refusal", err)
+	}
+	if !swapped {
+		t.Fatal("install never locked a folder before the re-check")
+	}
+	joined := strings.ToLower(strings.Join(calls, "\n"))
+	for _, want := range []string{"sc.exe", "wevtutil.exe"} {
+		if strings.Contains(joined, want) {
+			t.Errorf("install ran %s before the re-check passed: %q", want, calls)
+		}
+	}
+	for _, name := range []string{"print-pc.exe", "print-pc.new.exe"} {
+		if _, statErr := os.Stat(filepath.Join(installDir, name)); !os.IsNotExist(statErr) {
+			t.Errorf("%s was copied before the re-check passed: %v", name, statErr)
+		}
+	}
+	if _, statErr := os.Stat(installStatePath()); !os.IsNotExist(statErr) {
+		t.Errorf("install state was created before the re-check passed: %v", statErr)
+	}
+}
+
 func TestInstallPlatformRestoresExistingServiceOnLaterFailure(t *testing.T) {
 	prior := `"C:\old\print-pc.exe" -config "C:\old\print-pc.json"`
 	for _, tc := range []struct {

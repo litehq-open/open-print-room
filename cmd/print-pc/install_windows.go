@@ -75,6 +75,26 @@ func installWithContext(ctx context.Context, configPath string) error {
 	if err := secureFolder(installDir); err != nil {
 		return err
 	}
+	if err := secureFolder(filepath.Join(dataDir, "tmp")); err != nil {
+		return err
+	}
+	if err := secureFolder(filepath.Join(dataDir, "logs")); err != nil {
+		return err
+	}
+	if err := secureFolder(cfg.TempDir); err != nil {
+		return err
+	}
+	if err := secureFolder(filepath.Dir(journalPath)); err != nil {
+		return err
+	}
+	if err := applyACL(ctx, configPath, false); err != nil {
+		return err
+	}
+	// Re-check after locking so a swap during the lock is caught before
+	// anything else is changed or copied.
+	if err := checkProtectedPaths(installRoot, dataRoot, dataDir, configPath); err != nil {
+		return err
+	}
 	source, err := executablePath()
 	if err != nil {
 		return errors.New("cannot locate print-pc executable")
@@ -94,26 +114,11 @@ func installWithContext(ctx context.Context, configPath string) error {
 			return err
 		}
 	}
-	if err := secureFolder(filepath.Join(dataDir, "tmp")); err != nil {
-		return err
-	}
-	if err := secureFolder(filepath.Join(dataDir, "logs")); err != nil {
-		return err
-	}
-	if err := secureFolder(cfg.TempDir); err != nil {
-		return err
-	}
-	if err := secureFolder(filepath.Dir(journalPath)); err != nil {
-		return err
-	}
 	executableToSecure := target
 	if needExecutable {
 		executableToSecure = newExecutable
 	}
 	if err := applyACL(ctx, executableToSecure, false); err != nil {
-		return err
-	}
-	if err := applyACL(ctx, configPath, false); err != nil {
 		return err
 	}
 	wasEnabled, err := printLogEnabled(ctx)

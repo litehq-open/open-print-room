@@ -31,25 +31,47 @@ type pairExchangeResponse struct {
 	Token       string `json:"token"`
 }
 
+// Injectable so tests on every platform can simulate a refused folder, watch
+// the lock and rule checks before the pairing request, and simulate an
+// existing config file that fails the rule.
+var (
+	lockConfigFolder  = lockConfigFolderPlatform
+	checkConfigFolder = checkConfigFolderRulePlatform
+	checkConfigFile   = checkConfigFileRulePlatform
+)
+
+// pairTransport builds the HTTP transport for the pairing request. Tests
+// replace it to trust a local test server without a config ca_file.
+var pairTransport = func(tlsConfig *tls.Config) *http.Transport {
+	return &http.Transport{TLSClientConfig: tlsConfig}
+}
+
 func pairPrintPC(ctx context.Context, service, code, configPath, queue, name string, color bool) error {
 	u, err := url.Parse(service)
 	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return errors.New("service must be an https URL")
 	}
 	u.Path = strings.TrimRight(u.Path, "/")
+	configDir := filepath.Dir(configPath)
 
-	if err := checkConfigFolder(configPath); err != nil {
+	if err := checkConfigFolder(configDir); err != nil {
+		return err
+	}
+	if err := lockConfigFolder(configDir); err != nil {
+		return err
+	}
+	// Re-check after locking so a swap between the first check and the lock is
+	// caught before the pairing code is sent.
+	if err := checkConfigFolder(configDir); err != nil {
+		return err
+	}
+	if err := probeConfigFolder(configDir); err != nil {
 		return err
 	}
 
-	var cfg Config
-	data, err := os.ReadFile(configPath)
-	if err == nil {
-		if json.Unmarshal(data, &cfg) != nil {
-			return errors.New("config is not valid")
-		}
-	} else if !os.IsNotExist(err) {
-		return errors.New("config could not be read")
+	cfg, err := loadTrustedConfig(configPath, configDir)
+	if err != nil {
+		return err
 	}
 
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
@@ -70,7 +92,7 @@ func pairPrintPC(ctx context.Context, service, code, configPath, queue, name str
 	if name == "" {
 		name = "Printer"
 	}
-	transport := &http.Transport{TLSClientConfig: tlsConfig}
+	transport := pairTransport(tlsConfig)
 	defer transport.CloseIdleConnections()
 	client := &http.Client{
 		Transport:     transport,
@@ -106,7 +128,7 @@ func pairPrintPC(ctx context.Context, service, code, configPath, queue, name str
 	cfg.PrinterID = result.PrinterID
 	cfg.Token = result.Token
 	if cfg.TempDir == "" {
-		cfg.TempDir = filepath.Join(filepath.Dir(configPath), "tmp")
+		cfg.TempDir = filepath.Join(configDir, "tmp")
 	}
 	if cfg.TimeoutMinutes == 0 {
 		cfg.TimeoutMinutes = 30
@@ -114,14 +136,11 @@ func pairPrintPC(ctx context.Context, service, code, configPath, queue, name str
 	if cfg.PollSeconds == 0 {
 		cfg.PollSeconds = 25
 	}
-	data, err = json.MarshalIndent(cfg, "", "  ")
+	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return errors.New("config could not be written")
 	}
-	if err = os.MkdirAll(filepath.Dir(configPath), 0700); err != nil {
-		return errors.New("config could not be written")
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(configPath), ".print-pc-config-*")
+	tmp, err := os.CreateTemp(configDir, ".print-pc-config-*")
 	if err != nil {
 		return errors.New("config could not be written")
 	}
@@ -145,14 +164,46 @@ func pairPrintPC(ctx context.Context, service, code, configPath, queue, name str
 	return nil
 }
 
-// checkConfigFolder makes sure the config folder can be written before the
-// pairing code is sent. A code works only once, so a config that cannot be
-// saved must be refused first.
-func checkConfigFolder(configPath string) error {
-	dir := filepath.Dir(configPath)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return errors.New("config folder could not be created")
+// loadTrustedConfig reads an existing config only when the file itself passes
+// the protected-file rule. A config file that fails the rule is ignored and
+// treated as no config, so a planted config cannot point ca_file at a foreign
+// CA. A config that is a directory cannot be replaced and is refused before
+// the pairing code is sent.
+func loadTrustedConfig(configPath, configDir string) (Config, error) {
+	info, err := os.Lstat(configPath)
+	if os.IsNotExist(err) {
+		return Config{}, nil
 	}
+	if err != nil {
+		return Config{}, errors.New("config could not be read")
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return Config{}, nil
+	}
+	if err := checkConfigFile(configPath, configDir); err != nil {
+		if info.IsDir() {
+			return Config{}, errors.New("config could not be read")
+		}
+		return Config{}, nil
+	}
+	if info.IsDir() {
+		return Config{}, errors.New("config could not be read")
+	}
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		return Config{}, errors.New("config could not be read")
+	}
+	var cfg Config
+	if json.Unmarshal(data, &cfg) != nil {
+		return Config{}, errors.New("config is not valid")
+	}
+	return cfg, nil
+}
+
+// probeConfigFolder makes sure the locked config folder can be written before
+// the pairing code is sent. A code works only once, so a config that cannot be
+// saved must be refused first.
+func probeConfigFolder(dir string) error {
 	probe, err := os.CreateTemp(dir, ".print-pc-config-*")
 	if err != nil {
 		return errors.New("config folder is not writable")

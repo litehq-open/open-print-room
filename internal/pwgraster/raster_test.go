@@ -294,10 +294,10 @@ func TestConvertSinglePageCMYKFixture(t *testing.T) {
 		t.Fatalf("protocol.CountPages = %d, %v; want 1, nil", n, err)
 	}
 	if !bytes.HasPrefix(pdf, []byte("%PDF-1.4")) {
-		t.Fatal("PDF does not start with %PDF-1.4")
+		t.Fatal("PDF does not start with the PDF 1.4 header")
 	}
 	if !bytes.HasSuffix(pdf, []byte("%%EOF")) {
-		t.Fatal("PDF does not end with %%EOF")
+		t.Fatal("PDF does not end with the EOF marker")
 	}
 	for _, want := range []string{
 		"/ColorSpace /DeviceCMYK",
@@ -372,7 +372,7 @@ func TestConvertTwoPageCMYKFixture(t *testing.T) {
 		t.Fatalf("protocol.CountPages = %d, %v; want 2, nil", n, err)
 	}
 	if !bytes.HasPrefix(pdf, []byte("%PDF-1.4")) || !bytes.HasSuffix(pdf, []byte("%%EOF")) {
-		t.Fatal("PDF does not start with %PDF-1.4 or end with %%EOF")
+		t.Fatal("PDF header or EOF marker is wrong")
 	}
 	if got := bytes.Count(pdf, []byte("/Type /Page ")); got != 2 {
 		t.Fatalf("page objects = %d, want 2", got)

@@ -336,6 +336,15 @@ func (s *Service) handleReport(w http.ResponseWriter, r *http.Request, pc PrintP
 		updated.State = protocol.StatePrinted
 		t := s.now().UTC()
 		updated.PrintedAt = &t
+		// Fix the local date now, in the building time zone set at this
+		// moment, so a later zone change never moves this job to another day,
+		// week or month. When no zone is set yet it stays empty until the
+		// first zone is set.
+		if s.location != nil {
+			updated.PrintedLocalDate = t.In(s.location).Format("2006-01-02")
+		} else {
+			updated.PrintedLocalDate = ""
+		}
 		deleteFileID = updated.FileID
 		updated.FileID = ""
 	case protocol.ResultFailed:

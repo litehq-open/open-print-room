@@ -312,12 +312,18 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 	if storedSettings.BuildingTimeZone != "" {
 		zoneName = storedSettings.BuildingTimeZone
 	}
-	if strings.TrimSpace(zoneName) == "" {
-		zoneName = defaultBuildingTimeZone
-	}
-	location, zoneName, err := validateTimeZoneName(zoneName)
-	if err != nil {
-		return nil, errors.New("building_time_zone is not a known time zone")
+	// The building time zone has no default. An empty value means it has not
+	// been set yet: the service starts and runs as usual, but produces no page
+	// counts until an admin sets the zone. A value that is present must be a
+	// known IANA name.
+	var location *time.Location
+	if strings.TrimSpace(zoneName) != "" {
+		location, zoneName, err = validateTimeZoneName(zoneName)
+		if err != nil {
+			return nil, errors.New("building_time_zone is not a known time zone")
+		}
+	} else {
+		zoneName = ""
 	}
 
 	s := &Service{
@@ -365,6 +371,9 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 	}
 	if err := s.loadJobs(); err != nil {
 		return nil, errors.New("stored jobs could not be read")
+	}
+	if location != nil {
+		s.fixPrintedLocalDatesLocked(location)
 	}
 	if err := s.loadLinks(); err != nil {
 		return nil, errors.New("stored links could not be read")
@@ -585,6 +594,23 @@ func (s *Service) saveJobLocked(j *JobRecord) error {
 		return err
 	}
 	return atomicWriteFile(s.jobPath(j.ID), data)
+}
+
+// fixPrintedLocalDatesLocked gives every printed job that has no local date
+// the local date of its PrintedAt in loc and saves the record. It runs when
+// the first building time zone is set and on start when a zone is already
+// set, so jobs printed before any zone was set are fixed once and never move
+// after a later zone change.
+func (s *Service) fixPrintedLocalDatesLocked(loc *time.Location) {
+	for _, j := range s.jobs {
+		if j.State != protocol.StatePrinted || j.PrintedAt == nil || j.PrintedLocalDate != "" {
+			continue
+		}
+		j.PrintedLocalDate = j.PrintedAt.In(loc).Format("2006-01-02")
+		if err := s.saveJobLocked(j); err != nil {
+			s.logger.Printf("a job record could not be saved")
+		}
+	}
 }
 
 func (s *Service) saveLinksLocked() error {

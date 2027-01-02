@@ -310,6 +310,10 @@ func TestJobPrintedBeforeZoneSetFixedInFirstZone(t *testing.T) {
 	if len(jan.People) != 0 {
 		t.Fatalf("January after first zone = %+v, want none", jan.People)
 	}
+	jobs := env.jobsFor("member-001")
+	if len(jobs) != 1 || jobs[0].PrintedLocalDate != "2027-02-01" {
+		t.Fatalf("job after first zone = %+v, want printed local date 2027-02-01", jobs)
+	}
 
 	setBuildingTimeZone(t, env, adminCookie, csrf, "UTC")
 

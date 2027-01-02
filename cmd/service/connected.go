@@ -174,63 +174,73 @@ func localDayStart(dateStr string, loc *time.Location) (time.Time, error) {
 	return t, nil
 }
 
-func (s *Service) buildingLocation() *time.Location {
+// buildingLocation returns the building time zone location and its IANA
+// name. Both are nil and empty when no building time zone is set; callers
+// must not treat that as UTC for page counts.
+func (s *Service) buildingLocation() (*time.Location, string) {
 	s.mu.Lock()
-	loc := s.location
-	s.mu.Unlock()
-	if loc == nil {
-		return time.UTC
-	}
-	return loc
+	defer s.mu.Unlock()
+	return s.location, s.timeZoneName
 }
 
 // pageCountsForPeriod returns the per-person page counts for the inclusive
-// local date range fromStr..toStr in the building time zone loc. It returns a
-// plain message when the dates are missing or invalid. Both the connected
-// endpoint (guide 5.3) and the admin page (guide 6.3) call this one helper so
-// their numbers can never disagree.
-func (s *Service) pageCountsForPeriod(fromStr, toStr string, loc *time.Location) ([]pageCountEntry, string) {
-	if fromStr == "" || toStr == "" {
-		return nil, "Both from and to dates are required."
+// local date range fromStr..toStr in the building time zone, together with
+// the IANA building time zone name used. When no building time zone is set it
+// returns buildingTimeZoneNotSetMessage; otherwise it returns a plain message
+// when the dates are missing or invalid. Both the connected endpoint (guide
+// 5.3) and the admin page (guide 6.3) call this one helper so their answers
+// can never disagree.
+func (s *Service) pageCountsForPeriod(fromStr, toStr string) ([]pageCountEntry, string, string) {
+	s.mu.Lock()
+	zoneName := s.timeZoneName
+	loc := s.location
+	if loc == nil || zoneName == "" {
+		s.mu.Unlock()
+		return nil, "", buildingTimeZoneNotSetMessage
 	}
-	if loc == nil {
-		loc = time.UTC
+	if fromStr == "" || toStr == "" {
+		s.mu.Unlock()
+		return nil, zoneName, "Both from and to dates are required."
 	}
 	// from and to are local calendar dates in the building's time zone, both
-	// inclusive. The end of the period is the first instant of the next local
-	// date, exclusive.
+	// inclusive. localDayStart checks each date exists in the zone, including
+	// zones whose clock change falls at local midnight.
 	from, err := localDayStart(fromStr, loc)
 	if err != nil {
-		return nil, "The from date is not a valid date."
+		s.mu.Unlock()
+		return nil, zoneName, "The from date is not a valid date."
 	}
 	to, err := localDayStart(toStr, loc)
 	if err != nil {
-		return nil, "The to date is not a valid date."
+		s.mu.Unlock()
+		return nil, zoneName, "The to date is not a valid date."
 	}
 	if from.After(to) {
-		return nil, "The from date must not be after the to date."
+		s.mu.Unlock()
+		return nil, zoneName, "The from date must not be after the to date."
 	}
-	// toExclusive is the first instant of the local date after to. The next
-	// date is computed from the date string itself, not from to, because a
-	// nonexistent next local midnight can normalize back to the same date.
-	toDate, err := time.Parse("2006-01-02", toStr)
+	fromDate, err := time.Parse("2006-01-02", fromStr)
 	if err != nil {
-		return nil, "The to date is not a valid date."
-	}
-	nextDate := toDate.AddDate(0, 0, 1).Format("2006-01-02")
-	toExclusive, err := localDayStart(nextDate, loc)
-	if err != nil {
-		return nil, "The to date is not a valid date."
+		s.mu.Unlock()
+		return nil, zoneName, "The from date is not a valid date."
 	}
 
 	counts := make(map[string]*pageCountEntry)
-	s.mu.Lock()
 	for _, j := range s.jobs {
 		if j.State != protocol.StatePrinted || j.PrintedAt == nil {
 			continue
 		}
-		local := j.PrintedAt.In(loc)
-		if local.Before(from) || !local.Before(toExclusive) {
+		// The local date is fixed when the job is printed (or, for a job
+		// printed before any zone was set, in the first zone that is set).
+		// A later zone change never moves a printed job, so use the
+		// snapshotted date and only fall back to PrintedAt when it is missing.
+		date := j.PrintedLocalDate
+		localDay, parseErr := time.Parse("2006-01-02", date)
+		if date == "" || parseErr != nil {
+			date = j.PrintedAt.In(loc).Format("2006-01-02")
+			localDay, _ = time.Parse("2006-01-02", date)
+		}
+		if date < fromStr || date > toStr {
 			continue
 		}
 		c := counts[j.Person]
@@ -276,7 +286,6 @@ func (s *Service) pageCountsForPeriod(fromStr, toStr string, loc *time.Location)
 		entry.TwoSidedSheets += two
 		entry.OneSidedSheets += one
 
-		date := local.Format("2006-01-02")
 		d := c.dayMap[date]
 		if d == nil {
 			d = newBucket()
@@ -284,22 +293,18 @@ func (s *Service) pageCountsForPeriod(fromStr, toStr string, loc *time.Location)
 		}
 		addToBucket(d, key, pages, 1, two, one)
 
-		monthStart := time.Date(local.Year(), local.Month(), 1, 0, 0, 0, 0, loc)
-		monthEnd := monthStart.AddDate(0, 1, -1)
-		monday := local.AddDate(0, 0, -((int(local.Weekday()) + 6) % 7))
+		// Group by the job's fixed calendar date, not by the query's zone, so
+		// its day, week and month never move after a zone change. Calendar
+		// arithmetic uses UTC midnights so a zone with a clock change at local
+		// midnight cannot shift a boundary.
+		monthStart := time.Date(localDay.Year(), localDay.Month(), 1, 0, 0, 0, 0, time.UTC)
+		monday := localDay.AddDate(0, 0, -((int(localDay.Weekday()) + 6) % 7))
 		ws := monday
 		if ws.Before(monthStart) {
 			ws = monthStart
 		}
-		if ws.Before(from) {
-			ws = from
-		}
-		we := monday.AddDate(0, 0, 6)
-		if we.After(monthEnd) {
-			we = monthEnd
-		}
-		if we.After(to) {
-			we = to
+		if ws.Before(fromDate) {
+			ws = fromDate
 		}
 		wk := c.weekMap[ws.Format("2006-01-02")]
 		if wk == nil {
@@ -344,7 +349,7 @@ func (s *Service) pageCountsForPeriod(fromStr, toStr string, loc *time.Location)
 		out = append(out, *c)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Person < out[j].Person })
-	return out, ""
+	return out, zoneName, ""
 }
 
 func sortedDates[V any](m map[string]*V) []string {
@@ -390,12 +395,28 @@ func paperOrder(paper string) int {
 	return 2
 }
 
+// pageCountsResponse is the 200 body of GET /connected/v1/page-counts: the
+// IANA building time zone name used for the counts next to the people list.
+type pageCountsResponse struct {
+	TimeZone string           `json:"time_zone"`
+	People   []pageCountEntry `json:"people"`
+}
+
 func (s *Service) handlePageCounts(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	out, message := s.pageCountsForPeriod(q.Get("from"), q.Get("to"), s.buildingLocation())
+	out, zoneName, message := s.pageCountsForPeriod(q.Get("from"), q.Get("to"))
 	if message != "" {
-		writeError(w, http.StatusBadRequest, protocol.CodeBadRequest, message)
+		status := http.StatusBadRequest
+		code := protocol.CodeBadRequest
+		if message == buildingTimeZoneNotSetMessage {
+			status = http.StatusConflict
+			code = protocol.CodeConflict
+		}
+		writeError(w, status, code, message)
 		return
 	}
-	writeJSON(w, http.StatusOK, out)
+	if out == nil {
+		out = []pageCountEntry{}
+	}
+	writeJSON(w, http.StatusOK, pageCountsResponse{TimeZone: zoneName, People: out})
 }

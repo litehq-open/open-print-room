@@ -59,7 +59,7 @@ func TestPageCountsWeekCutsAndRangeClip(t *testing.T) {
 		}
 	}
 	env.svc.mu.Unlock()
-	counts, message := env.svc.pageCountsForPeriod("2027-01-02", "2027-01-08", time.UTC)
+	counts, _, message := env.svc.pageCountsForPeriod("2027-01-02", "2027-01-08")
 	if message != "" || len(counts) != 1 {
 		t.Fatalf("counts = %+v, message = %q", counts, message)
 	}
@@ -175,7 +175,7 @@ func TestClearedCompanyOverrideSurvivesRestart(t *testing.T) {
 		t.Errorf("job company after restart = %q, want empty snapshot", got)
 	}
 	date := printed.UTC().Format("2006-01-02")
-	counts, message := restarted.pageCountsForPeriod(date, date, time.UTC)
+	counts, _, message := restarted.pageCountsForPeriod(date, date)
 	if message != "" || len(counts) != 1 || len(counts[0].Split) != 1 || counts[0].Split[0].Company != "" {
 		t.Errorf("counts after restart = %+v, message %q", counts, message)
 	}
@@ -406,7 +406,7 @@ func TestRemovedPersonCompanyOverrideDoesNotBlockRestart(t *testing.T) {
 		t.Errorf("member-002 company after restart = %q, want Harbour House C", got)
 	}
 	date := printed.UTC().Format("2006-01-02")
-	counts, message := restarted.pageCountsForPeriod(date, date, time.UTC)
+	counts, _, message := restarted.pageCountsForPeriod(date, date)
 	if message != "" || len(counts) != 1 || counts[0].Person != "member-003" ||
 		len(counts[0].Split) != 1 || counts[0].Split[0].Company != "Harbour House B" {
 		t.Errorf("removed person's historical count = %+v, message %q", counts, message)
@@ -479,7 +479,7 @@ func TestLegacyStoredJobCountsUnderEmptyCompany(t *testing.T) {
 	if job == nil || job.Company != "" {
 		t.Fatalf("legacy job after reload = %+v, want empty company snapshot", job)
 	}
-	counts, message := restarted.pageCountsForPeriod(printed.Format("2006-01-02"), printed.Format("2006-01-02"), time.UTC)
+	counts, _, message := restarted.pageCountsForPeriod(printed.Format("2006-01-02"), printed.Format("2006-01-02"))
 	if message != "" || len(counts) != 1 || counts[0].Person != "member-001" ||
 		counts[0].Pages != 3 || counts[0].Jobs != 1 ||
 		len(counts[0].Split) != 1 || counts[0].Split[0].Company != "" {

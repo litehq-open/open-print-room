@@ -9,9 +9,10 @@ PDFs in files named by random ids. Standard library only, no database.
 Copy `config.example.json` and replace every `REPLACE-WITH-...` placeholder.
 The service refuses to start with a placeholder, with a sample value that was
 once published in this repository, with a `pass_secret` shorter than 32
-characters, or with the same token hash used twice (connected system and a
-print PC, or two print PCs). Tokens are never written in the clear: the
-settings file holds their SHA-256 hex hashes.
+characters, with the same token hash used twice (connected system and a
+print PC, or two print PCs), or with two people having the same person number
+(the error names the duplicate number). Tokens are never written in the clear:
+the settings file holds their SHA-256 hex hashes.
 
 | Field | Meaning |
 |---|---|
@@ -30,6 +31,16 @@ settings file holds their SHA-256 hex hashes.
 | `print_pcs` | print PC id, its one printer id and `token_sha256` |
 | `people` | person-number strings or objects with `person` and optional `company`; never names or emails |
 | `printers` | printer id, name, `paper` list, `color`, `duplex`, `pdf_direct` |
+
+A person's `company` is read from the config file. Changing a company on the
+admin page stores only that person's company in `data_dir/settings.json` as an
+override; saving the time zone alone stores no companies, so later changes to
+the config file still take effect. An override wins over the config file,
+including an explicit empty override saved by submitting an empty company on
+the admin page. There is no admin control to remove an override; to follow the
+config file again, remove the person's entry from `companies` in
+`settings.json` and restart the service. A settings file from an older version
+that listed every company is read as overrides.
 
 Make fresh values and hashes with the same program:
 

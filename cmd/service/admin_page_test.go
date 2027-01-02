@@ -256,7 +256,10 @@ func TestAdminPageCountsMatchConnected(t *testing.T) {
 		if !strings.Contains(section, wantPerson) {
 			t.Errorf("admin page counts missing person heading %q: %s", wantPerson, section)
 		}
-		wantTotals := "<p>Pages: " + strconv.Itoa(entry.Pages) + ", jobs: " + strconv.Itoa(entry.Jobs) + ", two-sided sheets: " + strconv.Itoa(entry.TwoSidedSheets) + ", one-sided sheets: " + strconv.Itoa(entry.OneSidedSheets) + "</p>"
+		wantTotals := "<p>Pages: " + strconv.Itoa(entry.Pages) +
+			", jobs: " + strconv.Itoa(entry.Jobs) +
+			", two-sided sheets: " + strconv.Itoa(entry.TwoSidedSheets) +
+			", one-sided sheets: " + strconv.Itoa(entry.OneSidedSheets) + "</p>"
 		if !strings.Contains(section, wantTotals) {
 			t.Errorf("admin page counts missing %q: %s", wantTotals, section)
 		}
@@ -264,8 +267,13 @@ func TestAdminPageCountsMatchConnected(t *testing.T) {
 		for _, sp := range entry.Split {
 			splitPages += sp.Pages
 			splitJobs += sp.Jobs
-			wantSplit := "<li>company " + sp.Company + ", printer " + sp.Printer + ", color " + strconv.FormatBool(sp.Color) + ", paper " + sp.Paper + ", sides " + sp.Sides +
-				": " + strconv.Itoa(sp.Pages) + " pages, " + strconv.Itoa(sp.Jobs) + " jobs, " + strconv.Itoa(sp.TwoSidedSheets) + " two-sided sheets, " + strconv.Itoa(sp.OneSidedSheets) + " one-sided sheets</li>"
+			wantSplit := "<li>company " + sp.Company + ", printer " + sp.Printer +
+				", color " + strconv.FormatBool(sp.Color) + ", paper " + sp.Paper +
+				", sides " + sp.Sides +
+				": " + strconv.Itoa(sp.Pages) + " pages" +
+				", " + strconv.Itoa(sp.Jobs) + " jobs" +
+				", " + strconv.Itoa(sp.TwoSidedSheets) + " two-sided sheets" +
+				", " + strconv.Itoa(sp.OneSidedSheets) + " one-sided sheets</li>"
 			if !strings.Contains(section, wantSplit) {
 				t.Errorf("admin page counts missing split %q: %s", wantSplit, section)
 			}
@@ -336,10 +344,12 @@ func TestAdminPageCountsPeriodBoundaries(t *testing.T) {
 			if !strings.Contains(jan, "<p>Pages: 6, jobs: 2, two-sided sheets: 0, one-sided sheets: 6</p>") {
 				t.Errorf("January 2027 in %s does not show 6 pages 2 jobs: %s", tc.zone, jan)
 			}
-			if dec := pageCounts("2026-12-31", "2026-12-31"); !strings.Contains(dec, "<p>Pages: 1, jobs: 1, two-sided sheets: 0, one-sided sheets: 1</p>") {
+			dec := pageCounts("2026-12-31", "2026-12-31")
+			if !strings.Contains(dec, "<p>Pages: 1, jobs: 1, two-sided sheets: 0, one-sided sheets: 1</p>") {
 				t.Errorf("2026-12-31 in %s does not show 1 page 1 job: %s", tc.zone, dec)
 			}
-			if feb := pageCounts("2027-02-01", "2027-02-01"); !strings.Contains(feb, "<p>Pages: 8, jobs: 1, two-sided sheets: 0, one-sided sheets: 8</p>") {
+			feb := pageCounts("2027-02-01", "2027-02-01")
+			if !strings.Contains(feb, "<p>Pages: 8, jobs: 1, two-sided sheets: 0, one-sided sheets: 8</p>") {
 				t.Errorf("2027-02-01 in %s does not show 8 pages 1 job: %s", tc.zone, feb)
 			}
 		})

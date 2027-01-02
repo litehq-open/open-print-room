@@ -440,7 +440,11 @@ func TestPageCountsSplitByColorAndPaper(t *testing.T) {
 		if two.Person != "member-002" || two.Pages != 1 || two.Jobs != 1 {
 			t.Errorf("%s: member-002 = %+v, want 1 page 1 job", label, two)
 		}
-		if len(two.Split) != 1 || two.Split[0] != (pageSplitEntry{Printer: "harbour-front", Paper: "A4", Color: false, Sides: "one-sided", Pages: 1, Jobs: 1, OneSidedSheets: 1}) {
+		wantTwoSplit := pageSplitEntry{
+			Printer: "harbour-front", Paper: "A4", Color: false, Sides: "one-sided",
+			Pages: 1, Jobs: 1, OneSidedSheets: 1,
+		}
+		if len(two.Split) != 1 || two.Split[0] != wantTwoSplit {
 			t.Errorf("%s: member-002 split = %+v, want false/A4 1 page 1 job", label, two.Split)
 		}
 	}

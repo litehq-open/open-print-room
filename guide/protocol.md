@@ -380,6 +380,7 @@ Returns `200`:
 ```
 
 - `person` is a person number, never a name or email. `company` is plain text and may be empty.
+- Person numbers are unique. A config file with the same person number twice is refused at start, and the error names the duplicate number.
 - An empty list is `[]`.
 
 ### 5.2 GET /connected/v1/printers
@@ -442,7 +443,7 @@ The admin runs the settings page. The admin session cookie is `opr_admin`, separ
 
 - Auth: `opr_admin` session cookie. Without a valid session: `401`, a plain message, no settings data. A member session (`opr_member`) never gets the admin page.
 - Returns the HTML settings page: people and their companies, printers, print PCs, connected system, personal links, the building time zone, the job queue and page counts per person.
-- Each person has a company form at `POST /admin/people/{person}/company`. It requires the admin session and `csrf`; the company is plain text, may be empty, and is saved with settings. Invalid control characters or text over 200 bytes is refused.
+- Each person has a company form at `POST /admin/people/{person}/company`. It requires the admin session and `csrf`; the company is plain text, may be empty, and is saved as an override in `data_dir/settings.json`. Saving the time zone alone stores no companies. An override wins over the company in the config file, including an explicit empty override saved by submitting an empty company. There is no admin control to remove an override; to follow the config file again, remove the person's entry from `companies` in `settings.json` and restart. Invalid control characters or text over 200 bytes is refused.
 - The building time zone is an admin setting: an IANA time zone name, for example `Pacific/Auckland`. The default is `UTC`. Page counts use it to decide which local date a job belongs to and which local dates `from` and `to` cover (section 5.3).
 - The settings page has a form `POST /admin/settings/timezone` with hidden field `csrf` and field `time_zone`. Success: `303 See Other` to `/admin`. An invalid or unknown time zone name is refused in the settings with `400` and a plain message, and the setting is not changed. An unknown zone is refused, never guessed.
 - The job queue lists all jobs, newest first, with ties broken by job id so the order is always the same. Each job shows its job id, person, printer, options (`color`, `paper`, copies), `pages`, total pages = pages x copies, state (an `offered` job is shown as `printing`), created time and, when printed, printed time. Times are shown in the building time zone. The queue never shows a file name or file content.

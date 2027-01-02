@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -79,14 +80,18 @@ type Service struct {
 	timeZoneName string
 	location     *time.Location
 
-	printersByID  map[string]protocol.Printer
-	printers      []protocol.Printer
-	peopleSet     map[string]bool
-	peopleOrder   []string
-	companies     map[string]string
-	printPCs      []PrintPCConfig
-	connectedHash string
-	adminHash     string
+	printersByID map[string]protocol.Printer
+	printers     []protocol.Printer
+	peopleSet    map[string]bool
+	peopleOrder  []string
+	// configCompanies holds the companies from the config file.
+	// companyOverrides holds the companies changed on the admin page; an
+	// empty value is an explicit override that clears the config company.
+	configCompanies  map[string]string
+	companyOverrides map[string]string
+	printPCs         []PrintPCConfig
+	connectedHash    string
+	adminHash        string
 	// verifyAdminPassword is verifyPassword in production; tests replace it
 	// to observe or pace password checks.
 	verifyAdminPassword func(hash, password string) bool
@@ -207,7 +212,7 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 			return nil, errors.New("person numbers must not be empty or contain spaces or slashes")
 		}
 		if peopleSet[person] {
-			return nil, errors.New("person numbers must be unique")
+			return nil, fmt.Errorf("person number %q is listed more than once", person)
 		}
 		peopleSet[person] = true
 		peopleOrder = append(peopleOrder, person)
@@ -260,18 +265,27 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	companies := make(map[string]string)
-	for person, company := range cfg.Companies { companies[person] = company }
-	for person, company := range storedSettings.Companies {
-		// A removed person may still have an override in settings.json. Ignore
-		// it on load so historical job snapshots remain available and the
-		// current people list can continue to serve normally.
-		if peopleSet[person] {
-			companies[person] = company
+	configCompanies := make(map[string]string)
+	for person, company := range cfg.Companies {
+		if !peopleSet[person] || !validCompany(company) {
+			return nil, errors.New("company settings are not valid")
 		}
+		configCompanies[person] = company
 	}
-	for person, company := range companies {
-		if !peopleSet[person] || !validCompany(company) { return nil, errors.New("company settings are not valid") }
+	// Admin changes live in settings.json. Entries written by older versions
+	// copied every config company into the file; they are read as overrides
+	// as before. A removed person may still have an entry there: ignore it on
+	// load so historical job snapshots remain available and the current
+	// people list can still be served.
+	companyOverrides := make(map[string]string)
+	for person, company := range storedSettings.Companies {
+		if !peopleSet[person] {
+			continue
+		}
+		if !validCompany(company) {
+			return nil, errors.New("company settings are not valid")
+		}
+		companyOverrides[person] = company
 	}
 	zoneName := cfg.BuildingTimeZone
 	if storedSettings.BuildingTimeZone != "" {
@@ -303,7 +317,8 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 		printers:            printers,
 		peopleSet:           peopleSet,
 		peopleOrder:         peopleOrder,
-		companies:           companies,
+		configCompanies:     configCompanies,
+		companyOverrides:    companyOverrides,
 		printPCs:            printPCs,
 		connectedHash:       connectedHash,
 		adminHash:           cfg.AdminPasswordHash,
@@ -347,6 +362,16 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 	s.sweepLocked(s.now())
 	s.mu.Unlock()
 	return s, nil
+}
+
+// companyFor returns the effective company for person: an admin override
+// wins over the company from the config file, including an explicit empty
+// override. The caller must hold s.mu.
+func (s *Service) companyFor(person string) string {
+	if company, ok := s.companyOverrides[person]; ok {
+		return company
+	}
+	return s.configCompanies[person]
 }
 
 // StartSweeper starts the timer that expires old jobs and deletes their files.

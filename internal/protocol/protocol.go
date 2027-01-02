@@ -141,7 +141,7 @@ type Heartbeat struct {
 
 // Person is a person number. Never a name or an email.
 type Person struct {
-	Person string `json:"person"`
+	Person  string `json:"person"`
 	Company string `json:"company"`
 }
 

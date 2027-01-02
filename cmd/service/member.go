@@ -385,7 +385,7 @@ func (s *Service) createJob(person, sessionID, uploadNumber, printerID string, o
 	j := &JobRecord{
 		ID:         jobID,
 		Person:     person,
-		Company:    s.companies[person],
+		Company:    s.companyFor(person),
 		Printer:    printerID,
 		Options:    opts,
 		Pages:      pages,
@@ -500,7 +500,7 @@ func (s *Service) handleJobPath(w http.ResponseWriter, r *http.Request) {
 	nj := &JobRecord{
 		ID:         newJobID,
 		Person:     old.Person,
-		Company:    s.companies[old.Person],
+		Company:    s.companyFor(old.Person),
 		Printer:    old.Printer,
 		Options:    old.Options,
 		Pages:      old.Pages,

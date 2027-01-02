@@ -108,7 +108,9 @@ func TestIPPStateSaveFailuresDoNotAcknowledgeJobs(t *testing.T) {
 }
 
 func TestIPPJobsSnapshotCurrentCompany(t *testing.T) {
-	env := newIPPEnv(t, func(cfg *Config) { cfg.Companies = map[string]string{"member-001": "Harbour House A"} })
+	env := newIPPEnv(t, func(cfg *Config) {
+		cfg.Companies = map[string]string{"member-001": "Harbour House A"}
+	})
 	token := env.ippNewAddress("member-001", "harbour-front")
 	pdf := makeTestPDF(1)
 	_, _, resp := ippDo(t, env, token, ippCreateJobRequest(1, "application/pdf"))
@@ -117,7 +119,7 @@ func TestIPPJobsSnapshotCurrentCompany(t *testing.T) {
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 
 	env.svc.mu.Lock()
-	env.svc.companies["member-001"] = "Harbour House B"
+	env.svc.companyOverrides["member-001"] = "Harbour House B"
 	env.svc.mu.Unlock()
 	ippPrintJob(t, env, token, 3, pdf)
 
@@ -133,7 +135,8 @@ func TestIPPJobsSnapshotCurrentCompany(t *testing.T) {
 	}
 	env.svc.mu.Unlock()
 	counts, message := env.svc.pageCountsForPeriod(printed.Format("2006-01-02"), printed.Format("2006-01-02"), time.UTC)
-	if message != "" || len(counts) != 1 || len(counts[0].Split) != 2 || counts[0].Split[0].Company != "Harbour House A" || counts[0].Split[1].Company != "Harbour House B" {
+	if message != "" || len(counts) != 1 || len(counts[0].Split) != 2 ||
+		counts[0].Split[0].Company != "Harbour House A" || counts[0].Split[1].Company != "Harbour House B" {
 		t.Fatalf("company page counts = %+v, message %q", counts, message)
 	}
 }

@@ -843,7 +843,7 @@ func (s *Service) createIPPQueuedJobLocked(person, printerID string, opts protoc
 		Size: int64(len(pdf)), SHA256: hex.EncodeToString(sum[:]),
 	}
 	s.mu.Lock()
-	j.Company = s.companies[person]
+	j.Company = s.companyFor(person)
 	if err := atomicWriteFile(s.blobPath(recordID), pdf); err != nil {
 		s.mu.Unlock()
 		s.rollbackIPPQueuedJobLocked(replay, pending, oldNext, oldReplay)

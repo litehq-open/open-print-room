@@ -117,6 +117,10 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleAdminLogout(w, r)
 	case path == "/admin/settings/timezone":
 		s.handleAdminSettings(w, r)
+	case path == "/admin/print-pcs/pair":
+		s.handleAdminPair(w, r)
+	case strings.HasPrefix(path, "/admin/print-pcs/"):
+		s.handleAdminWithdrawPC(w, r)
 	case strings.HasPrefix(path, "/admin/people/"):
 		if isAdminAddressShowPath(path, r.Method) {
 			s.serveAdminAddressPage(w, r)
@@ -126,6 +130,7 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "/print/"):
 		s.handleIPP(w, r)
 	case strings.HasPrefix(path, "/print-pc/"):
+		if path == "/print-pc/v1/pair" { s.handlePair(w, r); return }
 		s.handlePrintPC(w, r)
 	case strings.HasPrefix(path, "/connected/"):
 		s.handleConnected(w, r)

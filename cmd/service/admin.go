@@ -230,9 +230,19 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 <ul>
 `)
 	for _, pc := range s.printPCs {
-		b.WriteString("<li>" + html.EscapeString(pc.ID) + " for printer " + html.EscapeString(pc.Printer) + "</li>\n")
+		status := "never seen"
+		if !pc.LastSeen.IsZero() { status = "up to date"; if numericVersionLess(pc.Version, latestPrintPCVersion) { status = "behind" } }
+		name := pc.Label; if name == "" { name = pc.PrinterName }; if name == "" { name = s.printerLabel(pc.Printer) }
+		b.WriteString("<li>" + html.EscapeString(pc.ID) + " for " + html.EscapeString(name) + ", version " + html.EscapeString(pc.Version) + ", last seen " + html.EscapeString(func() string { if pc.LastSeen.IsZero() { return "never" }; return formatAdminTime(pc.LastSeen, loc) }()) + ", " + status)
+		if pc.Paired { b.WriteString("<form method=\"post\" action=\"/admin/print-pcs/"+html.EscapeString(pc.ID)+"/withdraw\"><input type=\"hidden\" name=\"csrf\" value=\""+csrf+"\"><button type=\"submit\">Withdraw</button></form>") } else { b.WriteString(" (set in the config file)") }; b.WriteString("</li>\n")
 	}
 	b.WriteString(`</ul>
+<h2>Add a print computer</h2>
+<form method="post" action="/admin/print-pcs/pair">
+<input type="hidden" name="csrf" value="` + csrf + `">
+<p><label>Printer <select name="printer"><option value="">A new printer from the computer</option>`)
+	for _, p := range s.printers { b.WriteString("<option value=\""+html.EscapeString(p.ID)+"\">"+html.EscapeString(p.Name)+"</option>") }
+	b.WriteString(`</select></label></p><p><label>Computer label <input name="label" maxlength="120"></label></p><button type="submit">Make pairing code</button></form>
 <h2>Connected system</h2>
 `)
 	if s.connectedHash != "" {
@@ -423,6 +433,22 @@ func (s *Service) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	w.Header().Set("Location", "/admin")
 	w.WriteHeader(http.StatusSeeOther)
+}
+
+func (s *Service) handleAdminPair(w http.ResponseWriter, r *http.Request) {
+	as, ok := s.readAdminFormSession(w, r); if !ok { return }; if r.Method != http.MethodPost { writePlain(w,405,"That method is not allowed here."); return }
+	printer, label := r.PostForm.Get("printer"), strings.TrimSpace(r.PostForm.Get("label")); if len(label)>120 { writePlain(w,400,"The label is too long."); return }; if printer!="" { if _,ok:=s.printersByID[printer]; !ok {writePlain(w,400,"Choose a known printer.");return} }
+	code, expires, err:=s.issuePairing(printer,label); if err!=nil {writePlain(w,500,"Something went wrong.");return}
+	page := `<!doctype html><html lang="en"><meta charset="utf-8"><title>Pair print computer</title><body><h1>Pair print computer</h1><p>Enter this code in print-pc within 15 minutes. It works once.</p><p><strong>`+html.EscapeString(code)+`</strong></p><p>Service: `+html.EscapeString(s.publicURL)+`</p><p>Expires: `+html.EscapeString(formatAdminTime(expires,s.location))+`</p><p>Return to the print computer and run its pairing command.</p><a href="/admin">Back to admin</a></body></html>`
+	_ = as; writeHTML(w,http.StatusCreated,page)
+}
+
+func (s *Service) readAdminFormSession(w http.ResponseWriter,r *http.Request) (adminSession,bool) {
+	var zero adminSession; as,ok:=s.readAdminSession(r);if !ok {writePlain(w,401,"Please sign in as admin.");return zero,false};r.Body=http.MaxBytesReader(w,r.Body,maxJSONBody);if r.ParseForm()!=nil||!constantTimeEqual(r.PostForm.Get("csrf"),s.csrfForSession(as.Sid)){writePlain(w,403,"That form could not be accepted.");return zero,false};return as,true
+}
+
+func (s *Service) handleAdminWithdrawPC(w http.ResponseWriter,r *http.Request) {
+	if r.Method!=http.MethodPost {writePlain(w,405,"That method is not allowed here.");return};_,ok:=s.readAdminFormSession(w,r);if !ok{return};id:=strings.TrimSuffix(strings.TrimPrefix(r.URL.Path,"/admin/print-pcs/"),"/withdraw");s.mu.Lock();defer s.mu.Unlock();for i,pc:=range s.printPCs {if pc.ID==id&&pc.Paired {s.printPCs=append(s.printPCs[:i],s.printPCs[i+1:]...);if err:=s.savePrintPCsLocked();err!=nil {s.printPCs=append(s.printPCs,pc);writePlain(w,500,"Something went wrong.");return}; used:=false;for _,other:=range s.printPCs {if other.Printer==pc.Printer {used=true}};if !used && pc.CreatedPrinter {delete(s.printersByID,pc.Printer);for j,p:=range s.printers {if p.ID==pc.Printer {s.printers=append(s.printers[:j],s.printers[j+1:]...);break}}};w.Header().Set("Location","/admin");w.WriteHeader(http.StatusSeeOther);return}};writePlain(w,404,"Print computer not found.")
 }
 
 func (s *Service) handleAdminLogout(w http.ResponseWriter, r *http.Request) {

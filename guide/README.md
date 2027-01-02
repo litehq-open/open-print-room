@@ -60,6 +60,6 @@ An IPP client sends jobs directly to its personal printer address. The supported
 ## Files in this folder
 
 - `README.md` (this file): who talks to whom, the rules in short, and the sample names.
-- `protocol.md`: every message, its exact shape, the states, and the summary table.
+- `protocol.md`: every message, its exact shape, the pairing flow, states, admin actions and summary table.
 
 `protocol.md` is the contract for the code. If the code and the guide disagree, the guide is fixed first.

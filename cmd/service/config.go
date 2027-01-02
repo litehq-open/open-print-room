@@ -89,6 +89,13 @@ type PrintPCConfig struct {
 	ID          string `json:"id"`
 	Printer     string `json:"printer"`
 	TokenSHA256 string `json:"token_sha256"`
+	Paired      bool      `json:"paired,omitempty"`
+	CreatedPrinter bool   `json:"created_printer,omitempty"`
+	PrinterName string    `json:"printer_name,omitempty"`
+	Label       string    `json:"label,omitempty"`
+	PrinterColor bool     `json:"printer_color,omitempty"`
+	Version     string    `json:"version,omitempty"`
+	LastSeen    time.Time `json:"last_seen,omitempty"`
 }
 
 func loadConfig(path string) (Config, error) {

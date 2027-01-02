@@ -84,6 +84,8 @@ type Service struct {
 	peopleSet     map[string]bool
 	peopleOrder   []string
 	printPCs      []PrintPCConfig
+	pairings      []pairingRecord
+	pairFailures  map[string][]time.Time
 	connectedHash string
 	adminHash     string
 	// verifyAdminPassword is verifyPassword in production; tests replace it
@@ -290,6 +292,7 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 		peopleSet:           peopleSet,
 		peopleOrder:         peopleOrder,
 		printPCs:            printPCs,
+		pairFailures:        make(map[string][]time.Time),
 		connectedHash:       connectedHash,
 		adminHash:           cfg.AdminPasswordHash,
 		verifyAdminPassword: verifyPassword,
@@ -318,6 +321,7 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 	if err := s.loadPrintAddresses(); err != nil {
 		return nil, errors.New("stored printer addresses could not be read")
 	}
+	if err := s.loadPairings(); err != nil { return nil, errors.New("stored pairing records could not be read") }
 	if err := s.loadUsedJTI(); err != nil {
 		return nil, errors.New("stored used passes could not be read")
 	}

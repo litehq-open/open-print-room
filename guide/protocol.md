@@ -441,6 +441,7 @@ The admin runs the settings page. The admin session cookie is `opr_admin`, separ
 - Auth: `opr_admin` session cookie. Without a valid session: `401`, a plain message, no settings data. A member session (`opr_member`) never gets the admin page.
 - Returns the HTML settings page: people, printers, print PCs, connected system, personal links, the building time zone, the job queue and page counts per person.
 - The building time zone is an admin setting: an IANA time zone name, for example `Pacific/Auckland`. The default is `UTC`. Page counts use it to decide which local date a job belongs to and which local dates `from` and `to` cover (section 5.3).
+- The **Print computers** list shows id, printer name, version, last-seen time in the building time zone and status (`never seen`, `up to date` or `behind`). Paired computers have a CSRF-protected withdraw button; config-file computers are read-only. The **Add a print computer** form makes a one-time pairing code.
 - The settings page has a form `POST /admin/settings/timezone` with hidden field `csrf` and field `time_zone`. Success: `303 See Other` to `/admin`. An invalid or unknown time zone name is refused in the settings with `400` and a plain message, and the setting is not changed. An unknown zone is refused, never guessed.
 - The job queue lists all jobs, newest first, with ties broken by job id so the order is always the same. Each job shows its job id, person, printer, options (`color`, `paper`, copies), `pages`, total pages = pages x copies, state (an `offered` job is shown as `printing`), created time and, when printed, printed time. Times are shown in the building time zone. The queue never shows a file name or file content.
 - The page counts section has a form `GET /admin` with query fields `from` and `to`, ISO dates `YYYY-MM-DD`, local calendar dates in the building time zone, both inclusive. With neither field the period is the current month in the building time zone. The numbers follow the same rules as `GET /connected/v1/page-counts` (section 5.3): per person `pages` = pages x copies of printed jobs in the period, `jobs` = number of printed jobs in the period, and the split by `color`/`paper` with the same sums and fixed order. People with no printed jobs in the period are omitted.
@@ -488,6 +489,9 @@ Paths are relative to the service address. Every API path has the `v1` prefix.
 | POST | `/admin/people/{person}/addresses` | Admin's browser | `opr_admin` session cookie and CSRF token | `201` one-time printer address |
 | POST | `/admin/people/{person}/addresses/{address_id}/replace` | Admin's browser | `opr_admin` session cookie and CSRF token | `201` replacement address shown once; old address withdrawn |
 | POST | `/admin/people/{person}/addresses/{address_id}/withdraw` | Admin's browser | `opr_admin` session cookie and CSRF token | `303` to `/admin`, address withdrawn |
+| POST | `/admin/print-pcs/pair` | Admin browser | Admin session and CSRF | `201` one-time pairing code, expiry and service URL |
+| POST | `/admin/print-pcs/{id}/withdraw` | Admin browser | Admin session and CSRF | `303` to `/admin`, paired computer revoked |
+| POST | `/print-pc/v1/pair` | Print PC | One-time pairing code in JSON | `200` print PC id, printer id/name and token once |
 | POST | `/print-pc/v1/claim` | Print PC | Bearer print PC token | `200` job offer (`job_id`, `printer_id`, `pages`, `copies`, `color`, `duplex`, `paper`, `size`, `sha256`) or `204` when none |
 | GET | `/print-pc/v1/jobs/{job_id}/file` | Print PC the job was offered to | Bearer print PC token | `200` `application/pdf` bytes |
 | GET | `/print-pc/v1/jobs/{job_id}/state` | Print PC the job was offered to | Bearer print PC token | `200` job state (`queued`, `offered`, `printing`, `printed`, `failed`, `unknown`, `expired`) |
@@ -496,3 +500,33 @@ Paths are relative to the service address. Every API path has the `v1` prefix.
 | GET | `/connected/v1/people` | Connected system | Bearer connected-system token | `200` list of person numbers only |
 | GET | `/connected/v1/printers` | Connected system | Bearer connected-system token | `200` list of printers with `paper`, `color`, `duplex` and `pdf_direct` |
 | GET | `/connected/v1/page-counts` | Connected system | Bearer connected-system token | `200` list of `person`, `pages` (pages x copies of printed jobs in the period), `jobs`, and `split` per `color`/`paper` combination; dates are local to the building time zone |
+
+### 4.7 Pairing a print computer
+
+An admin can make a one-time pairing code in the **Add a print computer**
+section. Codes contain 128 random bits, are valid for 15 minutes, and are
+stored only as SHA-256 hashes in `pairing.json`. The admin page shows the code
+once, its expiry and the service URL. The print computer exchanges the code
+for a 128-bit bearer token; only the token hash is stored in `print_pcs.json`.
+The new entry is saved before the response. Unknown, expired and used codes
+all return the same `404 not_found` response. Failed attempts are limited to
+10 per client IP per minute.
+
+`POST /print-pc/v1/pair` has no bearer authentication. A new printer request
+uses this shape:
+
+```json
+{"code":"<one-time code>","version":"1.0.0","queue":"Front office","printer_name":"Front office","color":false}
+```
+
+The service creates a printer and binds the print computer to it. When the
+admin selected an existing printer, the printer fields in the request are
+ignored. A successful response contains `print_pc_id`, `printer_id`,
+`printer_name` and the raw `token` once. The command `print-pc -pair -service
+<url> -code <code> -config <path>` stores the result in the local config.
+Paired computers can be withdrawn in the admin page; config-file computers
+are listed as read-only.
+
+Heartbeats carry the program `version`. The admin page shows each computer's
+version and last-seen time in the building time zone. A computer is `behind`
+when its numeric version is less than the service's `latestPrintPCVersion`.

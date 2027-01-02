@@ -15,12 +15,22 @@ const programVersion = "1.0.0"
 
 func main() {
 	configPath := flag.String("config", defaultConfigPath(), "path to the print-pc config file")
+	pairMode := flag.Bool("pair", false, "pair this print computer")
+	serviceURL := flag.String("service", "", "service https URL")
+	pairCode := flag.String("code", "", "one-time pairing code")
+	queue := flag.String("queue", "", "printer queue")
+	name := flag.String("name", "", "printer display name")
+	color := flag.Bool("color", false, "printer supports color")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	if err := runPlatform(ctx, *configPath); err != nil {
+	var err error
+	if *pairMode {
+		if *serviceURL == "" || *pairCode == "" { err = fmt.Errorf("-pair requires -service and -code") } else { err = pairPrintPC(ctx,*serviceURL,*pairCode,*configPath,*queue,*name,*color) }
+	} else { err = runPlatform(ctx, *configPath) }
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "print-pc:", err)
 		os.Exit(1)
 	}

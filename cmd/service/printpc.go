@@ -330,5 +330,8 @@ func (s *Service) handleHeartbeat(w http.ResponseWriter, r *http.Request, pc Pri
 		writeError(w, http.StatusForbidden, protocol.CodeForbidden, "That print PC is not allowed.")
 		return
 	}
+	s.mu.Lock()
+	for i := range s.printPCs { current:=&s.printPCs[i]; if current.ID==pc.ID { now:=s.now(); current.Version=req.Version; if current.LastSeen.IsZero() || now.Sub(current.LastSeen)>=time.Minute { current.LastSeen=now; _=s.savePrintPCsLocked() }; break } }
+	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, protocol.Heartbeat{PrintPC: pc.ID, OK: true})
 }

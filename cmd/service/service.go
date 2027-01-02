@@ -90,8 +90,7 @@ type Service struct {
 	// to observe or pace password checks.
 	verifyAdminPassword func(hash, password string) bool
 
-	// startedAt is when the service started; printer-up-time is measured
-	// from it.
+	// startedAt is when the service started.
 	startedAt time.Time
 
 	// IPP endpoint state, protected by ippMu. Lock order: ippMu before mu.

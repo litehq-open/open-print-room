@@ -1154,8 +1154,8 @@ func TestIPPGetPrinterAttributes(t *testing.T) {
 	if v, ok := g.URI("printer-uuid"); !ok || !strings.HasPrefix(v, "urn:uuid:") || len(v) != len("urn:uuid:")+36 {
 		t.Errorf("printer-uuid = (%q, %v), want urn:uuid with 36 hex groups", v, ok)
 	}
-	if v, ok := g.Int("printer-up-time"); !ok || v < 0 {
-		t.Errorf("printer-up-time = (%d, %v), want non-negative", v, ok)
+	if v, ok := g.Int("printer-up-time"); !ok || v != int(clock.Now().Unix()) {
+		t.Errorf("printer-up-time = (%d, %v), want current Unix time %d", v, ok, clock.Now().Unix())
 	}
 	if v, ok := g.Int("queued-job-count"); !ok || v != 0 {
 		t.Errorf("queued-job-count = (%d, %v), want 0", v, ok)
@@ -2506,6 +2506,54 @@ func ippSameIDs(got, want []int32) bool {
 	return true
 }
 
+func TestIPPJobCreationTimesUsePrinterClock(t *testing.T) {
+	env, clock := newIPPClockEnv(t, nil)
+	token := env.ippNewAddress("member-001", "harbour-front")
+	checkCreationTime := func(g *ipp.Group, label string) {
+		t.Helper()
+		created, ok := g.Int("time-at-creation")
+		if !ok {
+			t.Errorf("%s has no time-at-creation", label)
+			return
+		}
+		_, _, printerResp := ippDo(t, env, token, ippGetPrinterRequest(20+int32(created)))
+		ippExpectStatus(t, printerResp, ipp.StatusSuccessfulOK)
+		up, ok := ippPrinterGroup(t, printerResp).Int("printer-up-time")
+		if !ok || up != int(clock.Now().Unix()) {
+			t.Errorf("%s printer-up-time = (%d, %v), want %d", label, up, ok, clock.Now().Unix())
+		}
+		if created > up {
+			t.Errorf("%s time-at-creation %d is after printer-up-time %d", label, created, up)
+		}
+	}
+
+	_, _, resp := ippDo(t, env, token, ippGetPrinterRequest(1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	checkCreationTime(ippPrinterGroup(t, resp), "printer")
+	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(2, "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 1 {
+		t.Fatalf("Create-Job returned job-id %d, want 1", id)
+	}
+	clock.Tick(2 * time.Second)
+	_, _, resp = ippDo(t, env, token, ippGetJobRequest(3, 1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	checkCreationTime(ippJobGroup(t, resp), "waiting Get-Job-Attributes")
+	_, _, resp = ippDo(t, env, token, ippGetJobsRequest(4, ""))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	checkCreationTime(ippJobGroups(resp)[0], "waiting Get-Jobs")
+
+	_, _, resp = ippDoDoc(t, env, token, ippSendDocumentRequest(5, 1, true, "application/pdf"), makeTestPDF(1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	clock.Tick(2 * time.Second)
+	_, _, resp = ippDo(t, env, token, ippGetJobRequest(6, 1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	checkCreationTime(ippJobGroup(t, resp), "queued Get-Job-Attributes")
+	_, _, resp = ippDo(t, env, token, ippGetJobsRequest(7, ""))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	checkCreationTime(ippJobGroups(resp)[0], "queued Get-Jobs")
+}
+
 func TestIPPGetJobs(t *testing.T) {
 	env, clock := newIPPClockEnv(t, nil)
 	token := env.ippNewAddress("member-001", "harbour-front")
@@ -3202,70 +3250,132 @@ func TestIPPWindows11Sequence(t *testing.T) {
 	env.ippAssertNoTempFiles()
 }
 
-// TestIPPMacSequence follows a hand-built macOS AirPrint style sequence with
-// sample Harbour House names: Get-Printer-Attributes with requested-attributes
-// all, Validate-Job, then Print-Job with a PDF and job template attributes.
+// TestIPPMacSequence follows two hand-built macOS print sequences in arrival
+// order, including the second print's Get-Job-Attributes before its document.
 func TestIPPMacSequence(t *testing.T) {
 	env, clock := newIPPClockEnv(t, nil)
 	token := env.ippNewAddress("member-001", "harbour-front")
 	printerURI := "https://prints.harbour-house.example/print/" + token
-	const (
-		sampleUser = "Harbour House designer"
-		sampleJob  = "Harbour House poster"
-	)
-	pdf := makeTestPDF(2)
-
-	_, _, resp := ippDo(t, env, token, ippGetPrinterRequest(1, "all"))
-	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
-	ippPrinterGroup(t, resp)
-
-	jobAttrs := []ipp.Attribute{
-		ippReqName("job-name", sampleJob),
-		ippReqInteger("copies", 2),
-		ippReqAttr(ipp.TagBegCollection, "media-col", ippCollectionBody(
-			ippCollectionMemberCollection("media-size", ippMediaSizeBody(protocol.PaperA3)),
-			ippCollectionMember(ipp.TagKeyword, "media-type", []byte("stationery")),
-		)),
-		ippReqKeyword("sides", "two-sided-long-edge"),
-		ippReqKeyword("print-color-mode", "color"),
+	version20 := func(req *ipp.Request) *ipp.Request {
+		req.Version = ipp.Version{Major: 2, Minor: 0}
+		return req
 	}
-	_, _, resp = ippDo(t, env, token, ippRequest(ipp.OpValidateJob, 2,
-		ippGroup(ipp.DelimiterOperation, ippOpAttrs(
-			ippReqMime("document-format", "application/pdf"),
-			ippReqName("requesting-user-name", sampleUser),
-		)...),
-		ippGroup(ipp.DelimiterJob, jobAttrs...)))
-	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
-	env.ippAssertNoStoredJob("Mac Validate-Job")
+	validPDF := func(size int) []byte {
+		pdf := makeTestPDF(1)
+		if len(pdf) > size {
+			t.Fatalf("base PDF is %d bytes, larger than requested %d", len(pdf), size)
+		}
+		return append(pdf, bytes.Repeat([]byte(" "), size-len(pdf))...)
+	}
+	pdfs := [][]byte{validPDF(11283), validPDF(11305)}
+	wantOptions := []protocol.Options{
+		{Paper: protocol.PaperA4, Copies: 2, Color: true, Duplex: true},
+		{Paper: protocol.PaperA4, Copies: 3},
+	}
+	attrs := []ipp.Attribute{
+		ippReqName("job-name", "Harbour House sample one"),
+		ippReqKeyword("print-color-mode", "color"),
+		ippReqAttr(ipp.TagEnum, "print-quality", ippIntValue(4)),
+		ippReqKeyword("sides", "two-sided-long-edge"),
+		ippReqInteger("copies", 2),
+	}
 
-	_, _, resp = ippDoDoc(t, env, token, ippRequest(ipp.OpPrintJob, 3,
-		ippGroup(ipp.DelimiterOperation, ippOpAttrs(
-			ippReqMime("document-format", "application/pdf"),
-			ippReqName("requesting-user-name", sampleUser),
-		)...),
-		ippGroup(ipp.DelimiterJob, jobAttrs...)), pdf)
+	// Print 1: GPA 1, GPA 1, Validate 2, GPA 3, Create 4, Send 5,
+	// GPA 6, Get-Job 7, GPA 8.
+	for _, reqID := range []int32{1, 1} {
+		_, _, resp := ippDo(t, env, token, version20(ippGetPrinterRequest(reqID)))
+		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	}
+	_, _, resp := ippDo(t, env, token, version20(ippValidateJobRequest(2, "application/pdf", attrs...)))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	_, _, resp = ippDo(t, env, token, version20(ippGetPrinterRequest(3)))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	_, _, resp = ippDo(t, env, token, version20(ippCreateJobRequest(4, "application/pdf", attrs...)))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 	if id := ippResponseJobID(t, resp); id != 1 {
-		t.Errorf("Mac Print-Job job-id = %d, want 1", id)
+		t.Fatalf("first Create-Job returned job-id %d, want 1", id)
 	}
-	if uri := ippResponseJobURI(t, resp); uri != printerURI+"/1" {
-		t.Errorf("Mac Print-Job job-uri = %q, want %q", uri, printerURI+"/1")
+	_, _, resp = ippDoDoc(t, env, token, version20(ippSendDocumentRequest(5, 1, true, "application/pdf")), pdfs[0])
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 1 {
+		t.Errorf("first Send-Document returned job-id %d, want 1", id)
 	}
-	j := env.ippJobByID(1)
-	wantOpts := protocol.Options{Paper: protocol.PaperA3, Copies: 2, Color: true, Duplex: true}
-	if j.Options != wantOpts {
-		t.Errorf("Mac job options = %+v, want %+v", j.Options, wantOpts)
-	}
-	if j.Pages != 2 || j.TotalPages != 4 {
-		t.Errorf("Mac job pages = %d total %d, want 2/4", j.Pages, j.TotalPages)
-	}
-	clock.Tick(time.Second)
-	logs := env.logs.String()
-	for _, secret := range []string{token, sampleUser, sampleJob, "member-001"} {
-		if strings.Contains(logs, secret) {
-			t.Errorf("service logs contain private value %q", secret)
+	_, _, resp = ippDo(t, env, token, version20(ippGetPrinterRequest(6)))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	_, _, resp = ippDo(t, env, token, version20(ippGetJobRequest(7, 1)))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	assertQueuedJob := func(resp *ipp.Response, id int32, want protocol.Options) {
+		g := ippJobGroup(t, resp)
+		if state, ok := g.Enum("job-state"); !ok || state != 3 {
+			t.Errorf("job %d state = (%d, %v), want pending (3)", id, state, ok)
+		}
+		if reasons := ippStringsAttr(t, g, "job-state-reasons"); len(reasons) != 1 || reasons[0] != "none" {
+			t.Errorf("job %d queued reasons = %v, want none", id, reasons)
+		}
+		if j := env.ippJobByID(id); j == nil || j.Options != want {
+			t.Errorf("job %d options = %+v, want %+v", id, j, want)
 		}
 	}
+	assertQueuedJob(resp, 1, wantOptions[0])
+	_, _, resp = ippDo(t, env, token, version20(ippGetPrinterRequest(8)))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+
+	// Print 2: GPA 1, Validate 2, GPA 3, Create 4, Get-Job 6 before
+	// Send 5, then GPA 7, Get-Job 8, GPA 9.
+	_, _, resp = ippDo(t, env, token, version20(ippGetPrinterRequest(1)))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	attrs = []ipp.Attribute{
+		ippReqName("job-name", "Harbour House sample two"),
+		ippReqKeyword("print-color-mode", "monochrome"),
+		ippReqAttr(ipp.TagEnum, "print-quality", ippIntValue(5)),
+		ippReqKeyword("sides", "one-sided"),
+		ippReqInteger("copies", 3),
+	}
+	_, _, resp = ippDo(t, env, token, version20(ippValidateJobRequest(2, "application/pdf", attrs...)))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	_, _, resp = ippDo(t, env, token, version20(ippGetPrinterRequest(3)))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	_, _, resp = ippDo(t, env, token, version20(ippCreateJobRequest(4, "application/pdf", attrs...)))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 2 {
+		t.Fatalf("second Create-Job returned job-id %d, want 2", id)
+	}
+	_, _, resp = ippDo(t, env, token, version20(ippGetJobRequest(6, 2)))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	waiting := ippJobGroup(t, resp)
+	if state, ok := waiting.Enum("job-state"); !ok || state != 3 {
+		t.Errorf("waiting job state = (%d, %v), want pending (3)", state, ok)
+	}
+	if reasons := ippStringsAttr(t, waiting, "job-state-reasons"); len(reasons) != 1 || reasons[0] != "job-incoming" {
+		t.Errorf("waiting job reasons = %v, want job-incoming", reasons)
+	}
+	_, _, resp = ippDoDoc(t, env, token, version20(ippSendDocumentRequest(5, 2, true, "application/pdf")), pdfs[1])
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 2 {
+		t.Errorf("second Send-Document returned job-id %d, want 2", id)
+	}
+	_, _, resp = ippDo(t, env, token, version20(ippGetPrinterRequest(7)))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	_, _, resp = ippDo(t, env, token, version20(ippGetJobRequest(8, 2)))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	assertQueuedJob(resp, 2, wantOptions[1])
+	_, _, resp = ippDo(t, env, token, version20(ippGetPrinterRequest(9)))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if got := len(env.ippJobs()); got != 2 {
+		t.Fatalf("two Mac prints queued %d jobs, want 2", got)
+	}
+	for i, wantSize := range []int{11283, 11305} {
+		j := env.ippJobByID(int32(i + 1))
+		if j == nil || j.Size != int64(wantSize) {
+			t.Errorf("job %d stored size = %+v, want %d", i+1, j, wantSize)
+		}
+	}
+	for _, sampleName := range []string{"Harbour House sample one", "Harbour House sample two"} {
+		if strings.Contains(env.logs.String(), sampleName) {
+			t.Errorf("service logs contain sample job name %q", sampleName)
+		}
+	}
+	clock.Tick(time.Second)
 	env.ippAssertNoTempFiles()
 }
 

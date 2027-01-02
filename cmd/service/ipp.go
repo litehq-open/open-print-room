@@ -918,14 +918,14 @@ func (s *Service) ippGetJobAttributes(req *ipp.Request, ctx *ippRequestContext) 
 		job = &JobRecord{CreatedAt: p.CreatedAt, State: protocol.StateQueued}
 	}
 	if job == nil {
-	if recID, ok := s.ippIDToRec[id]; ok {
-		s.mu.Lock()
-		if j := s.jobs[recID]; j != nil && j.Person == ctx.person && j.Printer == ctx.printer.ID {
-			cp := *j
-			job = &cp
+		if recID, ok := s.ippIDToRec[id]; ok {
+			s.mu.Lock()
+			if j := s.jobs[recID]; j != nil && j.Person == ctx.person && j.Printer == ctx.printer.ID {
+				cp := *j
+				job = &cp
+			}
+			s.mu.Unlock()
 		}
-		s.mu.Unlock()
-	}
 	}
 	s.ippMu.Unlock()
 	if job == nil {
@@ -1725,13 +1725,7 @@ func selectIPPPrinterAttributes(all []ipp.Attribute, hasRequested bool, requeste
 //	uri-authentication-supported, which-jobs-supported.
 func (s *Service) ippPrinterAttributes(person string, printer protocol.Printer, printerURI string) []ipp.Attribute {
 	now := s.now()
-	up := int64(now.Sub(s.startedAt) / time.Second)
-	if up < 0 {
-		up = 0
-	}
-	if up > int64(maxIPPJobID) {
-		up = int64(maxIPPJobID)
-	}
+	up := now.Unix()
 	defPaper := defaultPaperFor(printer)
 	colorSupported := []string{"monochrome"}
 	colorPPM := int32(0)

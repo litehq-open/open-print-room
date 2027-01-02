@@ -100,11 +100,28 @@ Replacing keeps the name and kind and withdraws the old address. Old state
 files without names or kinds load; those addresses are treated as monochrome
 and shown as `Printer address`. Jobs already accepted from a withdrawn or
 replaced address and their page counts stay. `GET /print/<token>` serves the
-Add the printer page with the address, a Copy address button and steps for
-Windows, Mac and iPhone/iPad; the page is `no-store`, the copy script reads the
-address from the page text, and the token is never in a script, a referrer or a
-log. Unknown and withdrawn tokens get the same plain `404` and the same IPP
-`0x0403` answer.
+Add the printer page with the address, a Copy address button, two download
+links and steps for Windows, Mac and iPhone/iPad; the page is `no-store`, the
+copy script reads the address from the page text, and the token is never in a
+script, a referrer or a log. `GET /print/<token>/windows-script.ps1` makes the
+Windows PowerShell script on request and
+`GET /print/<token>/apple-profile.mobileconfig` makes the unsigned Apple
+configuration profile on request. Both are generated in memory, sent with
+`Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and a fixed
+`Content-Disposition: attachment` filename with no token or printer name, and
+are never written to disk, cached or logged. The script has comment lines and
+one `Add-Printer -IppURL` line with the address and printer display name as
+PowerShell single-quoted strings (every `'` doubled). The profile has a
+`Configuration` payload and one `com.apple.airprint` payload whose `AirPrint`
+item has the public URL host name, `ResourcePath` `/print/<token>`, `Port` 443
+and `ForceTLS` true, per Apple's Device Management schema; if the public URL is
+not https with a host it answers `500` plain and makes nothing. Only `GET` is
+allowed on the two download paths; other methods get `405` plain and never an
+IPP reply. Unknown, withdrawn, person-removed and printer-removed tokens get
+the same plain `404` and `no-store` as `GET /print/<token>`, with no attachment
+header and nothing made. Both files contain the personal address and stop
+working when that address is withdrawn. Unknown and withdrawn tokens also get
+the same IPP `0x0403` answer.
 
 ## Tests
 

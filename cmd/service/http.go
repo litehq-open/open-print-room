@@ -128,6 +128,14 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			s.handleAdminPeoplePath(w, r)
 		}
 	case strings.HasPrefix(path, "/print/"):
+		if strings.HasSuffix(path, windowsScriptSuffix) || strings.HasSuffix(path, appleProfileSuffix) {
+			if r.Method != http.MethodGet {
+				writePlain(w, http.StatusMethodNotAllowed, "That method is not allowed here.")
+				return
+			}
+			s.handlePrintDownload(w, r)
+			return
+		}
 		if r.Method == http.MethodGet {
 			s.handlePrintAddressPage(w, r)
 		} else {

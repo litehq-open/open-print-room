@@ -86,13 +86,18 @@ type probeTestEnv struct {
 
 func newProbeTestEnv(t *testing.T) *probeTestEnv {
 	t.Helper()
+	return newProbeTestEnvWithLimit(t, maxProbeDocumentBytes)
+}
+
+func newProbeTestEnvWithLimit(t *testing.T, maxDocumentBytes int64) *probeTestEnv {
+	t.Helper()
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "probe.log")
 	f, err := openProbeLog(logPath)
 	if err != nil {
 		t.Fatalf("openProbeLog() error = %v", err)
 	}
-	p := newIPPProbe(f)
+	p := newIPPProbe(f, maxDocumentBytes)
 	srv := httptest.NewServer(p)
 	t.Cleanup(func() {
 		srv.Close()
@@ -367,13 +372,18 @@ func TestIPPProbeGetPrinterAttributes(t *testing.T) {
 			t.Errorf("printer group is missing required attribute %q", name)
 		}
 	}
+	if a := printer.Get("job-resolvers-supported"); a == nil {
+		t.Error("job-resolvers-supported is missing")
+	} else if a.Tag != ipp.TagNoValue {
+		t.Errorf("job-resolvers-supported tag = 0x%02x, want no-value (0x%02x)", a.Tag, ipp.TagNoValue)
+	}
 
 	lines := env.logLines()
 	if len(lines) != 1 {
 		t.Fatalf("log lines = %d, want 1: %q", len(lines), env.logText())
 	}
 	line := lines[0]
-	wantPrefix := "ipp probe: op=Get-Printer-Attributes ipp=2.0 request-id=7 format=application/pdf size=0 attrs="
+	wantPrefix := "ipp probe: op=Get-Printer-Attributes ipp=2.0 request-id=7 format=none size=0 attrs="
 	if !strings.HasPrefix(line, wantPrefix) {
 		t.Errorf("log line = %q, want prefix %q", line, wantPrefix)
 	}
@@ -439,6 +449,38 @@ func TestIPPProbeGetPrinterAttributes(t *testing.T) {
 	}
 	if printer.Has("printer-name") {
 		t.Errorf("job-template response includes a non-job-template attribute")
+	}
+
+	// Group keyword "printer-description" returns printer description
+	// attributes only, not job-template attributes.
+	descriptionReq := &ipp.Request{
+		Message: ipp.Message{
+			Version:   ipp.Version{Major: 1, Minor: 1},
+			RequestID: 10,
+			Groups: []*ipp.Group{tpBaseOperation(
+				tpKeyword("requested-attributes", "printer-description"),
+			)},
+		},
+		Operation: ipp.OpGetPrinterAttributes,
+	}
+	resp = env.do(descriptionReq, nil, "", nil)
+	if resp.Status != ipp.StatusSuccessfulOK {
+		t.Fatalf("printer-description status = 0x%04x, want success", resp.Status)
+	}
+	printer = resp.Group(ipp.DelimiterPrinter)
+	if printer == nil {
+		t.Fatal("printer-description response has no printer group")
+	}
+	if !printer.Has("printer-name") || !printer.Has("document-format-supported") {
+		t.Errorf("printer-description response is missing printer description attributes")
+	}
+	for _, name := range []string{
+		"copies-default", "copies-supported", "sides-default", "sides-supported",
+		"media-default", "media-supported", "finishings-default",
+	} {
+		if printer.Has(name) {
+			t.Errorf("printer-description response includes job-template attribute %q", name)
+		}
 	}
 }
 
@@ -656,7 +698,7 @@ func TestIPPProbeCreateJobSendDocumentAndJobOperations(t *testing.T) {
 	if len(lines) != 5 {
 		t.Fatalf("log lines = %d, want 5: %q", len(lines), env.logText())
 	}
-	if !strings.HasPrefix(lines[0], "ipp probe: op=Create-Job ipp=2.0 request-id=20 format=application/pdf size=0 attrs=") {
+	if !strings.HasPrefix(lines[0], "ipp probe: op=Create-Job ipp=2.0 request-id=20 format=none size=0 attrs=") {
 		t.Errorf("Create-Job log line = %q", lines[0])
 	}
 	if !strings.HasPrefix(lines[1], "ipp probe: op=Send-Document ipp=2.0 request-id=21 format=image/pwg-raster size="+strconv.Itoa(len(doc))+" attrs=") {
@@ -667,13 +709,13 @@ func TestIPPProbeCreateJobSendDocumentAndJobOperations(t *testing.T) {
 			t.Errorf("Send-Document log line is missing attribute name %q: %q", name, lines[1])
 		}
 	}
-	if !strings.HasPrefix(lines[2], "ipp probe: op=Get-Job-Attributes ipp=2.0 request-id=22 format=application/pdf size=0 attrs=") {
+	if !strings.HasPrefix(lines[2], "ipp probe: op=Get-Job-Attributes ipp=2.0 request-id=22 format=none size=0 attrs=") {
 		t.Errorf("Get-Job-Attributes log line = %q", lines[2])
 	}
-	if !strings.HasPrefix(lines[3], "ipp probe: op=Get-Jobs ipp=2.0 request-id=23 format=application/pdf size=0 attrs=") {
+	if !strings.HasPrefix(lines[3], "ipp probe: op=Get-Jobs ipp=2.0 request-id=23 format=none size=0 attrs=") {
 		t.Errorf("Get-Jobs log line = %q", lines[3])
 	}
-	if !strings.HasPrefix(lines[4], "ipp probe: op=Cancel-Job ipp=2.0 request-id=24 format=application/pdf size=0 attrs=") {
+	if !strings.HasPrefix(lines[4], "ipp probe: op=Cancel-Job ipp=2.0 request-id=24 format=none size=0 attrs=") {
 		t.Errorf("Cancel-Job log line = %q", lines[4])
 	}
 	logText := env.logText()
@@ -777,13 +819,11 @@ func TestIPPProbeMalformedAndUnsupportedVersion(t *testing.T) {
 }
 
 func TestIPPProbeOversizedDocumentRefused(t *testing.T) {
-	env := newProbeTestEnv(t)
+	env := newProbeTestEnvWithLimit(t, 1024)
 	dataDir := t.TempDir()
 	t.Setenv("TMPDIR", dataDir)
 	t.Setenv("TMP", dataDir)
 	t.Setenv("TEMP", dataDir)
-
-	env.probe.maxDocumentBytes = 1024
 
 	doc := append([]byte("OVERSIZED-DOCUMENT-MARKER"), bytes.Repeat([]byte("A"), 4096)...)
 	req := &ipp.Request{
@@ -843,7 +883,7 @@ func TestIPPProbeLogFileIsAppendedAndPrivate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openProbeLog() error = %v", err)
 	}
-	p := newIPPProbe(f)
+	p := newIPPProbe(f, maxProbeDocumentBytes)
 	srv := httptest.NewServer(p)
 	t.Cleanup(func() {
 		srv.Close()
@@ -918,5 +958,153 @@ func TestIPPProbeFlagRefusals(t *testing.T) {
 	}
 	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
 		t.Errorf("probe log file was created despite cert/key refusal")
+	}
+}
+
+func TestIPPProbeMissingDocumentFormatLoggedAsNone(t *testing.T) {
+	env := newProbeTestEnv(t)
+
+	cases := []struct {
+		name       string
+		op         ipp.OperationID
+		reqID      int32
+		format     string
+		doc        []byte
+		wantFormat string
+	}{
+		{name: "print-job without format", op: ipp.OpPrintJob, reqID: 70, doc: []byte("abc"), wantFormat: "none"},
+		{name: "print-job with format", op: ipp.OpPrintJob, reqID: 71, format: "application/pdf", doc: []byte("xyz"), wantFormat: "application/pdf"},
+		{name: "validate-job without format", op: ipp.OpValidateJob, reqID: 72, wantFormat: "none"},
+		{name: "create-job without format", op: ipp.OpCreateJob, reqID: 73, wantFormat: "none"},
+		{name: "get-printer-attributes without format", op: ipp.OpGetPrinterAttributes, reqID: 74, wantFormat: "none"},
+	}
+	for i, tc := range cases {
+		extra := []ipp.Attribute{}
+		if tc.format != "" {
+			extra = append(extra, tpStr(ipp.TagMimeMediaType, "document-format", tc.format))
+		}
+		req := &ipp.Request{
+			Message: ipp.Message{
+				Version:   ipp.Version{Major: 2, Minor: 0},
+				RequestID: tc.reqID,
+				Groups:    []*ipp.Group{tpBaseOperation(extra...)},
+			},
+			Operation: tc.op,
+		}
+		resp := env.do(req, tc.doc, "", nil)
+		if resp.Status != ipp.StatusSuccessfulOK {
+			t.Fatalf("%s: status = 0x%04x, want success", tc.name, resp.Status)
+		}
+		lines := env.logLines()
+		if len(lines) != i+1 {
+			t.Fatalf("%s: log lines = %d, want %d", tc.name, len(lines), i+1)
+		}
+		wantPrefix := "ipp probe: op=" + probeOperationName(tc.op) +
+			" ipp=2.0 request-id=" + strconv.Itoa(int(tc.reqID)) +
+			" format=" + tc.wantFormat +
+			" size=" + strconv.Itoa(len(tc.doc)) + " attrs="
+		if !strings.HasPrefix(lines[i], wantPrefix) {
+			t.Errorf("%s: log line = %q, want prefix %q", tc.name, lines[i], wantPrefix)
+		}
+	}
+}
+
+func TestIPPProbeLogsGroupAttributeNamesNotValues(t *testing.T) {
+	env := newProbeTestEnv(t)
+	req := &ipp.Request{
+		Message: ipp.Message{
+			Version:   ipp.Version{Major: 2, Minor: 0},
+			RequestID: 80,
+			Groups: []*ipp.Group{
+				tpBaseOperation(),
+				{Tag: ipp.DelimiterJob, Attributes: []ipp.Attribute{
+					tpStr(ipp.TagNameWithoutLanguage, "job-name", "job-group-secret-value"),
+					tpKeyword("job-state-reasons", "job-group-reason-secret"),
+				}},
+				{Tag: ipp.DelimiterPrinter, Attributes: []ipp.Attribute{
+					tpStr(ipp.TagTextWithoutLanguage, "printer-location", "printer-group-secret-value"),
+					tpStr(ipp.TagTextWithoutLanguage, "printer-info", "printer-info-secret-value"),
+				}},
+				{Tag: ipp.DelimiterUnsupported, Attributes: []ipp.Attribute{
+					tpKeyword("unsupported-secret-attribute", "unsupported-secret-value"),
+				}},
+			},
+		},
+		Operation: ipp.OpGetPrinterAttributes,
+	}
+	resp := env.do(req, nil, "", nil)
+	if resp.Status != ipp.StatusSuccessfulOK {
+		t.Fatalf("status = 0x%04x, want success", resp.Status)
+	}
+	lines := env.logLines()
+	if len(lines) != 1 {
+		t.Fatalf("log lines = %d, want 1: %q", len(lines), env.logText())
+	}
+	line := lines[0]
+	for _, name := range []string{
+		"job-name", "job-state-reasons", "printer-location", "printer-info",
+	} {
+		if !strings.Contains(line, name) {
+			t.Errorf("log line does not list attribute name %q: %q", name, line)
+		}
+	}
+	if strings.Contains(line, "unsupported-secret-attribute") {
+		t.Errorf("log line lists the unsupported group attribute: %q", line)
+	}
+	for _, value := range []string{
+		"job-group-secret-value", "job-group-reason-secret",
+		"printer-group-secret-value", "printer-info-secret-value",
+		"unsupported-secret-value", "probe-secret-token", "/print/", "probe.example",
+	} {
+		if strings.Contains(line, value) {
+			t.Errorf("log line contains attribute value %q: %q", value, line)
+		}
+	}
+}
+
+func TestIPPProbePlainHTTPListenRefusals(t *testing.T) {
+	for _, listen := range []string{"127.0.0.1:631", "127.0.0.1:0", "[::1]:631", "localhost:631"} {
+		if err := validateProbeListen(listen, "", ""); err != nil {
+			t.Errorf("validateProbeListen(%q, plain HTTP) = %v, want nil", listen, err)
+		}
+	}
+	for _, listen := range []string{"0.0.0.0:631", ":631", "probe.example:631"} {
+		if err := validateProbeListen(listen, "", ""); err == nil {
+			t.Errorf("validateProbeListen(%q, plain HTTP) = nil, want refusal", listen)
+		}
+	}
+	if err := validateProbeListen("0.0.0.0:631", "cert.pem", "key.pem"); err != nil {
+		t.Errorf("validateProbeListen(non-loopback with TLS) = %v, want nil", err)
+	}
+	if err := validateProbeListen("127.0.0.1:631", "cert.pem", ""); err == nil {
+		t.Error("validateProbeListen(cert only) = nil, want refusal")
+	}
+	if err := validateProbeListen("127.0.0.1:631", "", "key.pem"); err == nil {
+		t.Error("validateProbeListen(key only) = nil, want refusal")
+	}
+
+	var out, errOut bytes.Buffer
+	logPath := filepath.Join(t.TempDir(), "probe.log")
+	code := run([]string{"-ipp-probe", logPath, "-listen", "0.0.0.0:0"}, strings.NewReader(""), &out, &errOut)
+	if code == 0 {
+		t.Fatal("run(-ipp-probe plain HTTP on 0.0.0.0) = 0, want refusal")
+	}
+	if !strings.Contains(errOut.String(), "plain HTTP") {
+		t.Errorf("stderr = %q, want plain HTTP refusal", errOut.String())
+	}
+	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+		t.Errorf("probe log file was created despite plain HTTP refusal")
+	}
+
+	errOut.Reset()
+	code = run([]string{"-ipp-probe", logPath, "-listen", "127.0.0.1:0", "-key", "key.pem"}, strings.NewReader(""), &out, &errOut)
+	if code == 0 {
+		t.Fatal("run(-ipp-probe with key but no cert) = 0, want refusal")
+	}
+	if !strings.Contains(errOut.String(), "both -cert and -key") {
+		t.Errorf("stderr = %q, want cert/key error", errOut.String())
+	}
+	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+		t.Errorf("probe log file was created despite key-only refusal")
 	}
 }

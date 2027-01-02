@@ -7,6 +7,7 @@ import (
 	"io"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -168,6 +169,9 @@ func checkMessageEqual(t *testing.T, want, got *Message) {
 				t.Fatalf("group %d attribute %d values = %d, want %d", i, j, len(ga.Values), len(wa.Values))
 			}
 			for k := range wa.Values {
+				if wa.tagAt(k) != ga.tagAt(k) {
+					t.Errorf("group %d attribute %d value %d tag = 0x%02X, want 0x%02X", i, j, k, uint8(ga.tagAt(k)), uint8(wa.tagAt(k)))
+				}
 				if !bytes.Equal(wa.Values[k], ga.Values[k]) {
 					t.Errorf("group %d attribute %d value %d differs", i, j, k)
 				}
@@ -822,6 +826,299 @@ func TestCollectionsOpaque(t *testing.T) {
 	}
 }
 
+func TestMultiValuedCollections(t *testing.T) {
+	body1 := collectionBody("media-type", TagKeyword, []byte("stationery"))
+	body2 := collectionBody("media-type", TagKeyword, []byte("envelope"))
+	wire := wireRequest(OpPrintJob, 1,
+		byte(DelimiterJob),
+		byte(TagBegCollection), 0x00, 18,
+		'm', 'e', 'd', 'i', 'a', '-', 'c', 'o', 'l', '-', 'd', 'a', 't', 'a', 'b', 'a', 's', 'e',
+		0x00, 0x00,
+	)
+	wire = append(wire, body1...)
+	// Additional collection value: begCollection, name-length 0, value-length 0.
+	wire = append(wire, byte(TagBegCollection), 0x00, 0x00, 0x00, 0x00)
+	wire = append(wire, body2...)
+	wire = append(wire, byte(DelimiterEndOfAttributes))
+
+	req, _, err := ReadRequest(bytes.NewReader(wire))
+	if err != nil {
+		t.Fatalf("ReadRequest() error = %v", err)
+	}
+	job := req.Group(DelimiterJob)
+	if job == nil || len(job.Attributes) != 1 {
+		t.Fatalf("job attributes = %v, want 1 attribute", job)
+	}
+	col := &job.Attributes[0]
+	if col.Tag != TagBegCollection || col.Name != "media-col-database" {
+		t.Errorf("collection = tag 0x%02X name %q, want begCollection media-col-database", uint8(col.Tag), col.Name)
+	}
+	if len(col.Values) != 2 {
+		t.Fatalf("collection values = %d, want 2", len(col.Values))
+	}
+	if !bytes.Equal(col.Values[0], body1) || !bytes.Equal(col.Values[1], body2) {
+		t.Error("collection bodies differ from wire")
+	}
+	for i := range col.Values {
+		if col.tagAt(i) != TagBegCollection {
+			t.Errorf("value %d tag = 0x%02X, want begCollection", i, uint8(col.tagAt(i)))
+		}
+	}
+	var buf bytes.Buffer
+	if err := WriteRequest(&buf, req); err != nil {
+		t.Fatalf("WriteRequest() error = %v", err)
+	}
+	if !bytes.Equal(buf.Bytes(), wire) {
+		t.Errorf("re-encoded multi-valued collection differs from original wire")
+	}
+
+	// The encoder accepts a hand-built multi-valued collection attribute.
+	built := &Request{
+		Message: Message{
+			Version:   Version{1, 1},
+			RequestID: 1,
+			Groups: []*Group{{
+				Tag: DelimiterJob,
+				Attributes: []Attribute{
+					attr(TagBegCollection, "media-col-database", body1, body2),
+				},
+			}},
+		},
+		Operation: OpPrintJob,
+	}
+	buf.Reset()
+	if err := WriteRequest(&buf, built); err != nil {
+		t.Fatalf("WriteRequest(built) error = %v", err)
+	}
+	if !bytes.Equal(buf.Bytes(), wire) {
+		t.Errorf("encoded multi-valued collection = %x, want %x", buf.Bytes(), wire)
+	}
+}
+
+func TestMixedValueTagsRoundTrip(t *testing.T) {
+	wire := wireRequest(OpPrintJob, 1,
+		byte(DelimiterJob),
+		byte(TagKeyword), 0x00, 15,
+		'm', 'e', 'd', 'i', 'a', '-', 's', 'u', 'p', 'p', 'o', 'r', 't', 'e', 'd',
+		0x00, 0x09, 'o', 'n', 'e', '-', 's', 'i', 'd', 'e', 'd',
+		byte(TagNameWithoutLanguage), 0x00, 0x00, 0x00, 0x0d,
+		'H', 'a', 'r', 'b', 'o', 'u', 'r', ' ', 'H', 'o', 'u', 's', 'e',
+		byte(TagInteger), 0x00, 19,
+		'n', 'u', 'm', 'b', 'e', 'r', '-', 'u', 'p', '-', 's', 'u', 'p', 'p', 'o', 'r', 't', 'e', 'd',
+		0x00, 0x04, 0x00, 0x00, 0x00, 0x02,
+		byte(TagRangeOfInteger), 0x00, 0x00, 0x00, 0x08,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04,
+		byte(DelimiterEndOfAttributes),
+	)
+
+	req, _, err := ReadRequest(bytes.NewReader(wire))
+	if err != nil {
+		t.Fatalf("ReadRequest() error = %v", err)
+	}
+	job := req.Group(DelimiterJob)
+	if job == nil || len(job.Attributes) != 2 {
+		t.Fatalf("job attributes = %v, want 2 attributes", job)
+	}
+
+	media := job.Get("media-supported")
+	if media == nil {
+		t.Fatal("media-supported attribute is nil")
+	}
+	if media.Tag != TagKeyword || len(media.Values) != 2 {
+		t.Fatalf("media-supported = tag 0x%02X values %d, want keyword with 2 values", uint8(media.Tag), len(media.Values))
+	}
+	if media.tagAt(0) != TagKeyword || media.tagAt(1) != TagNameWithoutLanguage {
+		t.Errorf("media-supported value tags = [0x%02X 0x%02X], want [keyword nameWithoutLanguage]",
+			uint8(media.tagAt(0)), uint8(media.tagAt(1)))
+	}
+	if got, ok := media.Strings(); !ok || !reflect.DeepEqual(got, []string{"one-sided", "Harbour House"}) {
+		t.Errorf("Strings(media-supported) = (%v, %v), want ([one-sided Harbour House], true)", got, ok)
+	}
+	if got, ok := media.Keyword(); !ok || got != "one-sided" {
+		t.Errorf("Keyword(media-supported) = (%q, %v), want (one-sided, true)", got, ok)
+	}
+	// Text skips the keyword value and returns the name value.
+	if got, ok := media.Text(); !ok || got != "Harbour House" {
+		t.Errorf("Text(media-supported) = (%q, %v), want (Harbour House, true)", got, ok)
+	}
+
+	numberUp := job.Get("number-up-supported")
+	if numberUp == nil {
+		t.Fatal("number-up-supported attribute is nil")
+	}
+	if numberUp.Tag != TagInteger || len(numberUp.Values) != 2 {
+		t.Fatalf("number-up-supported = tag 0x%02X values %d, want integer with 2 values", uint8(numberUp.Tag), len(numberUp.Values))
+	}
+	if numberUp.tagAt(0) != TagInteger || numberUp.tagAt(1) != TagRangeOfInteger {
+		t.Errorf("number-up-supported value tags = [0x%02X 0x%02X], want [integer rangeOfInteger]",
+			uint8(numberUp.tagAt(0)), uint8(numberUp.tagAt(1)))
+	}
+	// Ints skips the rangeOfInteger value.
+	if got, ok := numberUp.Ints(); !ok || !reflect.DeepEqual(got, []int{2}) {
+		t.Errorf("Ints(number-up-supported) = (%v, %v), want ([2], true)", got, ok)
+	}
+	if got, ok := numberUp.Int(); !ok || got != 2 {
+		t.Errorf("Int(number-up-supported) = (%d, %v), want (2, true)", got, ok)
+	}
+	if _, ok := numberUp.Enums(); ok {
+		t.Error("Enums(number-up-supported) = true, want false")
+	}
+	if _, ok := numberUp.Strings(); ok {
+		t.Error("Strings(number-up-supported) = true, want false")
+	}
+
+	var buf bytes.Buffer
+	if err := WriteRequest(&buf, req); err != nil {
+		t.Fatalf("WriteRequest(decoded) error = %v", err)
+	}
+	if !bytes.Equal(buf.Bytes(), wire) {
+		t.Errorf("re-encoded mixed-tag request differs from original wire")
+	}
+
+	// Hand-built attributes with per-value tags encode the same wire.
+	built := &Request{
+		Message: Message{
+			Version:   Version{1, 1},
+			RequestID: 1,
+			Groups: []*Group{{
+				Tag: DelimiterJob,
+				Attributes: []Attribute{
+					{
+						Tag:       TagKeyword,
+						Name:      "media-supported",
+						Values:    [][]byte{[]byte("one-sided"), []byte("Harbour House")},
+						ValueTags: []ValueTag{TagKeyword, TagNameWithoutLanguage},
+					},
+					{
+						Tag:       TagInteger,
+						Name:      "number-up-supported",
+						Values:    [][]byte{be32(2), append(be32(1), be32(4)...)},
+						ValueTags: []ValueTag{TagInteger, TagRangeOfInteger},
+					},
+				},
+			}},
+		},
+		Operation: OpPrintJob,
+	}
+	buf.Reset()
+	if err := WriteRequest(&buf, built); err != nil {
+		t.Fatalf("WriteRequest(built) error = %v", err)
+	}
+	if !bytes.Equal(buf.Bytes(), wire) {
+		t.Errorf("encoded mixed-tag request differs from expected wire")
+	}
+}
+
+func TestAdditionalValuesCountLimit(t *testing.T) {
+	wire := wireRequest(OpPrintJob, 1,
+		byte(DelimiterOperation),
+		byte(TagNoValue), 0x00, 0x01, 'a', 0x00, 0x00,
+	)
+	additional := []byte{byte(TagNoValue), 0x00, 0x00, 0x00, 0x00}
+	for i := 0; i < MaxAttributes; i++ {
+		wire = append(wire, additional...)
+	}
+	wire = append(wire, byte(DelimiterEndOfAttributes))
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, _, err := ReadRequest(bytes.NewReader(wire))
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, ErrTooManyAttributes) {
+		t.Fatalf("ReadRequest() error = %v, want ErrTooManyAttributes", err)
+	}
+	const maxAlloc = 4 << 20
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > maxAlloc {
+		t.Errorf("ReadRequest() allocated %d bytes for %d additional values, want at most %d", allocated, MaxAttributes, maxAlloc)
+	}
+
+	values := make([][]byte, MaxAttributes+1)
+	for i := range values {
+		values[i] = []byte{}
+	}
+	req := &Request{Message: Message{
+		Version: Version{1, 1}, RequestID: 1,
+		Groups: []*Group{{
+			Tag:        DelimiterOperation,
+			Attributes: []Attribute{{Tag: TagNoValue, Name: "a", Values: values}},
+		}},
+	}}
+	var buf bytes.Buffer
+	if err := WriteRequest(&buf, req); !errors.Is(err, ErrTooManyAttributes) {
+		t.Errorf("WriteRequest() error = %v, want ErrTooManyAttributes", err)
+	}
+}
+
+func TestWriteHeaderValidation(t *testing.T) {
+	req := func(v Version, id int32) *Request {
+		return &Request{
+			Message: Message{
+				Version: v, RequestID: id,
+				Groups: []*Group{{
+					Tag:        DelimiterOperation,
+					Attributes: []Attribute{attr(TagKeyword, "a", []byte("x"))},
+				}},
+			},
+			Operation: OpPrintJob,
+		}
+	}
+	for _, v := range []Version{{0, 0}, {0, 1}, {1, 128}, {128, 0}} {
+		var buf bytes.Buffer
+		err := WriteRequest(&buf, req(v, 1))
+		if !errors.Is(err, ErrUnsupportedVersion) {
+			t.Errorf("WriteRequest(%d.%d) error = %v, want ErrUnsupportedVersion", v.Major, v.Minor, err)
+		}
+		if buf.Len() != 0 {
+			t.Errorf("WriteRequest(%d.%d) wrote %d bytes on error, want 0", v.Major, v.Minor, buf.Len())
+		}
+		buf.Reset()
+		err = WriteResponse(&buf, &Response{
+			Message: Message{Version: v, RequestID: 1, Groups: req(v, 1).Groups},
+			Status:  StatusSuccessfulOK,
+		})
+		if !errors.Is(err, ErrUnsupportedVersion) {
+			t.Errorf("WriteResponse(%d.%d) error = %v, want ErrUnsupportedVersion", v.Major, v.Minor, err)
+		}
+	}
+	for _, id := range []int32{0, -1, -2147483648} {
+		var buf bytes.Buffer
+		err := WriteRequest(&buf, req(Version{1, 1}, id))
+		if !errors.Is(err, ErrInvalidRequestID) {
+			t.Errorf("WriteRequest(id %d) error = %v, want ErrInvalidRequestID", id, err)
+		}
+		if buf.Len() != 0 {
+			t.Errorf("WriteRequest(id %d) wrote %d bytes on error, want 0", id, buf.Len())
+		}
+		buf.Reset()
+		err = WriteResponse(&buf, &Response{
+			Message: Message{Version: Version{1, 1}, RequestID: id, Groups: req(Version{1, 1}, id).Groups},
+			Status:  StatusSuccessfulOK,
+		})
+		if !errors.Is(err, ErrInvalidRequestID) {
+			t.Errorf("WriteResponse(id %d) error = %v, want ErrInvalidRequestID", id, err)
+		}
+	}
+}
+
+func TestDuplicateAttributeNamesAcrossGroups(t *testing.T) {
+	wire := wireRequest(OpPrintJob, 1,
+		byte(DelimiterOperation),
+		byte(TagKeyword), 0x00, 0x01, 'a', 0x00, 0x01, 'x',
+		byte(DelimiterJob),
+		byte(TagKeyword), 0x00, 0x01, 'a', 0x00, 0x01, 'y',
+		byte(DelimiterEndOfAttributes),
+	)
+	req, _, err := ReadRequest(bytes.NewReader(wire))
+	if err != nil {
+		t.Fatalf("ReadRequest() error = %v", err)
+	}
+	if got, ok := req.Group(DelimiterOperation).Keyword("a"); !ok || got != "x" {
+		t.Errorf("operation Keyword(a) = (%q, %v), want (x, true)", got, ok)
+	}
+	if got, ok := req.Group(DelimiterJob).Keyword("a"); !ok || got != "y" {
+		t.Errorf("job Keyword(a) = (%q, %v), want (y, true)", got, ok)
+	}
+}
+
 func TestDocumentAfterEndTag(t *testing.T) {
 	bin := make([]byte, 256*4)
 	for i := range bin {
@@ -1044,19 +1341,28 @@ func TestBadFraming(t *testing.T) {
 			wantErr: ErrBadValueLength,
 		},
 		{
-			name: "collection additional value",
+			name: "collection additional value wrong tag",
 			wire: header(group,
 				byte(TagBegCollection), 0x00, 0x01, 'a', 0x00, 0x00,
 				byte(TagEndCollection), 0x00, 0x00, 0x00, 0x00,
-				byte(TagBegCollection), 0x00, 0x00, 0x00, 0x00,
+				byte(TagKeyword), 0x00, 0x00, 0x00, 0x01, 'y',
 				0x03),
 			wantErr: ErrMalformed,
 		},
 		{
-			name: "additional value tag mismatch",
+			name: "non-collection additional collection value",
 			wire: header(group,
 				byte(TagKeyword), 0x00, 0x01, 'a', 0x00, 0x01, 'x',
-				byte(TagURI), 0x00, 0x00, 0x00, 0x01, 'y',
+				byte(TagBegCollection), 0x00, 0x00, 0x00, 0x00,
+				byte(TagEndCollection), 0x00, 0x00, 0x00, 0x00,
+				0x03),
+			wantErr: ErrMalformed,
+		},
+		{
+			name: "duplicate attribute name",
+			wire: header(group,
+				byte(TagKeyword), 0x00, 0x01, 'a', 0x00, 0x01, 'x',
+				byte(TagKeyword), 0x00, 0x01, 'a', 0x00, 0x01, 'y',
 				0x03),
 			wantErr: ErrMalformed,
 		},
@@ -1090,7 +1396,7 @@ func TestSectionLimitBoundedMemory(t *testing.T) {
 	_, _ = wire.Write([]byte{0x01, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, byte(DelimiterOperation)})
 	for i := 0; i < 33; i++ {
 		_ = wire.WriteByte(byte(TagOctetString))
-		_, _ = wire.Write([]byte{0x00, 0x01, 'v', 0x7f, 0xff})
+		_, _ = wire.Write([]byte{0x00, 0x03, 'v', byte(i >> 8), byte(i), 0x7f, 0xff})
 		_, _ = wire.Write(big)
 	}
 	_ = wire.WriteByte(byte(DelimiterEndOfAttributes))
@@ -1141,9 +1447,9 @@ func TestDeclaredLengthOverSignedShort(t *testing.T) {
 func TestHostileCounts(t *testing.T) {
 	var wire bytes.Buffer
 	_, _ = wire.Write([]byte{0x01, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, byte(DelimiterOperation)})
-	tiny := []byte{byte(TagNoValue), 0x00, 0x01, 'a', 0x00, 0x00}
 	for i := 0; i < MaxAttributes+1; i++ {
-		_, _ = wire.Write(tiny)
+		// Unique names per attribute so the duplicate-name rule is not hit.
+		_, _ = wire.Write([]byte{byte(TagNoValue), 0x00, 0x03, 'a', byte(i >> 8), byte(i), 0x00, 0x00})
 	}
 	_ = wire.WriteByte(byte(DelimiterEndOfAttributes))
 	var before, after runtime.MemStats
@@ -1249,13 +1555,60 @@ func TestEncodeRejectsBadInput(t *testing.T) {
 			wantErr: ErrBadValueLength,
 		},
 		{
-			name: "collection two values",
+			name: "collection value wrong tag",
 			req: &Request{Message: Message{
 				Version: Version{1, 1}, RequestID: 1,
-				Groups: validGroup(attr(TagBegCollection, "a",
-					[]byte{0x37, 0, 0, 0, 0}, []byte{0x37, 0, 0, 0, 0})),
+				Groups: validGroup(Attribute{
+					Tag: TagBegCollection, Name: "a",
+					Values:    [][]byte{{0x37, 0, 0, 0, 0}, {0x37, 0, 0, 0, 0}},
+					ValueTags: []ValueTag{TagBegCollection, TagKeyword},
+				}),
 			}},
 			wantErr: ErrMalformed,
+		},
+		{
+			name: "mixed value collection tag",
+			req: &Request{Message: Message{
+				Version: Version{1, 1}, RequestID: 1,
+				Groups: validGroup(Attribute{
+					Tag: TagKeyword, Name: "a",
+					Values:    [][]byte{[]byte("x"), {0x37, 0, 0, 0, 0}},
+					ValueTags: []ValueTag{TagKeyword, TagBegCollection},
+				}),
+			}},
+			wantErr: ErrMalformed,
+		},
+		{
+			name: "duplicate attribute name",
+			req: &Request{Message: Message{
+				Version: Version{1, 1}, RequestID: 1,
+				Groups: validGroup(okAttr, attr(TagKeyword, "a", []byte("y"))),
+			}},
+			wantErr: ErrMalformed,
+		},
+		{
+			name: "unsupported version",
+			req: &Request{Message: Message{
+				Version: Version{0, 0}, RequestID: 1,
+				Groups: validGroup(okAttr),
+			}},
+			wantErr: ErrUnsupportedVersion,
+		},
+		{
+			name: "zero request id",
+			req: &Request{Message: Message{
+				Version: Version{1, 1}, RequestID: 0,
+				Groups: validGroup(okAttr),
+			}},
+			wantErr: ErrInvalidRequestID,
+		},
+		{
+			name: "negative request id",
+			req: &Request{Message: Message{
+				Version: Version{1, 1}, RequestID: -3,
+				Groups: validGroup(okAttr),
+			}},
+			wantErr: ErrInvalidRequestID,
 		},
 		{
 			name: "end delimiter as group",
@@ -1294,7 +1647,7 @@ func TestEncodeCountLimits(t *testing.T) {
 
 	attrs := make([]Attribute, MaxAttributes+1)
 	for i := range attrs {
-		attrs[i] = Attribute{Tag: TagNoValue, Name: "a", Values: [][]byte{[]byte{}}}
+		attrs[i] = Attribute{Tag: TagNoValue, Name: "a" + strconv.Itoa(i), Values: [][]byte{[]byte{}}}
 	}
 	req = &Request{Message: Message{
 		Version: Version{1, 1}, RequestID: 1,

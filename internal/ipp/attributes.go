@@ -8,10 +8,27 @@ import "encoding/binary"
 // value-length field, including nested member attributes and the
 // endCollection trailer, so it can be written back unchanged. A
 // language-tagged value holds the raw language and text length fields.
+//
+// Tag is the tag of the first value. ValueTags optionally records the tag of
+// each value in Values: RFC 8011 section 5.1 lets one multi-valued attribute
+// mix its defined syntaxes, for example a keyword followed by a name. When
+// ValueTags is nil, or shorter than Values, values without an entry use Tag.
 type Attribute struct {
-	Tag    ValueTag
-	Name   string
-	Values [][]byte
+	Tag       ValueTag
+	Name      string
+	Values    [][]byte
+	ValueTags []ValueTag
+}
+
+// tagAt returns the value tag of value i.
+func (a *Attribute) tagAt(i int) ValueTag {
+	if a != nil && i < len(a.ValueTags) {
+		return a.ValueTags[i]
+	}
+	if a == nil {
+		return 0
+	}
+	return a.Tag
 }
 
 // Raw returns the first value exactly as stored on the wire.
@@ -35,144 +52,206 @@ func (a *Attribute) OutOfBand() bool {
 	return a != nil && a.Tag.IsOutOfBand()
 }
 
-// StringValue returns the first value as a string for the string-like tags
-// (text, name, keyword, uri, uriScheme, charset, naturalLanguage,
-// mimeMediaType and memberAttrName). For language-tagged values it returns
-// the text part.
+// StringValue returns the first value whose tag is string-like (text, name,
+// keyword, uri, uriScheme, charset, naturalLanguage, mimeMediaType or
+// memberAttrName) as a string. For language-tagged values it returns the
+// text part. Values of other tags are skipped.
 func (a *Attribute) StringValue() (string, bool) {
-	if a == nil || len(a.Values) == 0 {
+	if a == nil {
 		return "", false
 	}
-	return stringValue(a.Tag, a.Values[0])
-}
-
-// Text returns the first value for text and name tags, with or without a
-// language. For language-tagged values it returns the text part.
-func (a *Attribute) Text() (string, bool) {
-	if a == nil || len(a.Values) == 0 {
-		return "", false
-	}
-	switch a.Tag {
-	case TagTextWithoutLanguage, TagNameWithoutLanguage:
-		return string(a.Values[0]), true
-	case TagTextWithLanguage, TagNameWithLanguage:
-		return languageText(a.Values[0])
+	for i, v := range a.Values {
+		if t := a.tagAt(i); isStringTag(t) {
+			return stringValue(t, v)
+		}
 	}
 	return "", false
 }
 
-// Keyword returns the first value if the tag is keyword.
+// Text returns the first value whose tag is text or name, with or without a
+// language. For language-tagged values it returns the text part. Values of
+// other tags are skipped.
+func (a *Attribute) Text() (string, bool) {
+	if a == nil {
+		return "", false
+	}
+	for i, v := range a.Values {
+		switch a.tagAt(i) {
+		case TagTextWithoutLanguage, TagNameWithoutLanguage:
+			return string(v), true
+		case TagTextWithLanguage, TagNameWithLanguage:
+			return languageText(v)
+		}
+	}
+	return "", false
+}
+
+// Keyword returns the first value tagged keyword.
 func (a *Attribute) Keyword() (string, bool) { return a.stringOf(TagKeyword) }
 
-// URI returns the first value if the tag is uri.
+// URI returns the first value tagged uri.
 func (a *Attribute) URI() (string, bool) { return a.stringOf(TagURI) }
 
-// URIScheme returns the first value if the tag is uriScheme.
+// URIScheme returns the first value tagged uriScheme.
 func (a *Attribute) URIScheme() (string, bool) { return a.stringOf(TagURIScheme) }
 
-// MimeMediaType returns the first value if the tag is mimeMediaType.
+// MimeMediaType returns the first value tagged mimeMediaType.
 func (a *Attribute) MimeMediaType() (string, bool) { return a.stringOf(TagMimeMediaType) }
 
-// Charset returns the first value if the tag is charset.
+// Charset returns the first value tagged charset.
 func (a *Attribute) Charset() (string, bool) { return a.stringOf(TagCharset) }
 
 func (a *Attribute) stringOf(tag ValueTag) (string, bool) {
-	if a == nil || len(a.Values) == 0 || a.Tag != tag {
+	if a == nil {
 		return "", false
 	}
-	return string(a.Values[0]), true
+	for i, v := range a.Values {
+		if a.tagAt(i) == tag {
+			return string(v), true
+		}
+	}
+	return "", false
 }
 
-// Int returns the first value if the tag is integer and the value is a
-// four-byte big-endian signed integer.
+// Int returns the first value tagged integer if it is a four-byte big-endian
+// signed integer. Values of other tags are skipped.
 func (a *Attribute) Int() (int, bool) { return a.intOf(TagInteger) }
 
-// Enum returns the first value if the tag is enum and the value is a
-// four-byte big-endian signed integer.
+// Enum returns the first value tagged enum if it is a four-byte big-endian
+// signed integer. Values of other tags are skipped.
 func (a *Attribute) Enum() (int, bool) { return a.intOf(TagEnum) }
 
 func (a *Attribute) intOf(tag ValueTag) (int, bool) {
-	if a == nil || len(a.Values) == 0 || a.Tag != tag {
+	if a == nil {
 		return 0, false
 	}
-	v := a.Values[0]
-	if len(v) != 4 {
-		return 0, false
+	for i, v := range a.Values {
+		if a.tagAt(i) != tag {
+			continue
+		}
+		if len(v) != 4 {
+			return 0, false
+		}
+		return int(int32(binary.BigEndian.Uint32(v))), true
 	}
-	return int(int32(binary.BigEndian.Uint32(v))), true
+	return 0, false
 }
 
-// Bool returns the first value if the tag is boolean and the value is a
-// single byte of 0 or 1.
+// Bool returns the first value tagged boolean if it is a single byte of 0 or
+// 1. Values of other tags are skipped.
 func (a *Attribute) Bool() (bool, bool) {
-	if a == nil || len(a.Values) == 0 || a.Tag != TagBoolean {
+	if a == nil {
 		return false, false
 	}
-	return boolValue(a.Values[0])
+	for i, v := range a.Values {
+		if a.tagAt(i) == TagBoolean {
+			return boolValue(v)
+		}
+	}
+	return false, false
 }
 
-// Bytes returns the first value if the tag is octetString.
+// Bytes returns the first value tagged octetString. Values of other tags are
+// skipped.
 func (a *Attribute) Bytes() ([]byte, bool) {
-	if a == nil || len(a.Values) == 0 || a.Tag != TagOctetString {
+	if a == nil {
 		return nil, false
 	}
-	return a.Values[0], true
+	for i, v := range a.Values {
+		if a.tagAt(i) == TagOctetString {
+			return v, true
+		}
+	}
+	return nil, false
 }
 
-// Strings returns every value as a string. It returns false if any value is
-// not of a string-like tag.
+// Strings returns every string-like value as a string, skipping values of
+// other tags. It returns false if no value is string-like or if a string-like
+// value cannot be decoded.
 func (a *Attribute) Strings() ([]string, bool) {
-	if a == nil || len(a.Values) == 0 {
+	if a == nil {
 		return nil, false
 	}
-	out := make([]string, 0, len(a.Values))
-	for _, v := range a.Values {
-		s, ok := stringValue(a.Tag, v)
+	var out []string
+	for i, v := range a.Values {
+		t := a.tagAt(i)
+		if !isStringTag(t) {
+			continue
+		}
+		s, ok := stringValue(t, v)
 		if !ok {
 			return nil, false
 		}
 		out = append(out, s)
 	}
+	if len(out) == 0 {
+		return nil, false
+	}
 	return out, true
 }
 
-// Ints returns every value as an int. It returns false unless the tag is
-// integer and every value is a four-byte big-endian signed integer.
+// Ints returns every value tagged integer as an int, skipping values of other
+// tags. It returns false if no value is tagged integer or if an integer value
+// is not a four-byte big-endian signed integer.
 func (a *Attribute) Ints() ([]int, bool) { return a.intsOf(TagInteger) }
 
-// Enums returns every value as an int. It returns false unless the tag is
-// enum and every value is a four-byte big-endian signed integer.
+// Enums returns every value tagged enum as an int, skipping values of other
+// tags. It returns false if no value is tagged enum or if an enum value is
+// not a four-byte big-endian signed integer.
 func (a *Attribute) Enums() ([]int, bool) { return a.intsOf(TagEnum) }
 
 func (a *Attribute) intsOf(tag ValueTag) ([]int, bool) {
-	if a == nil || len(a.Values) == 0 || a.Tag != tag {
+	if a == nil {
 		return nil, false
 	}
-	out := make([]int, 0, len(a.Values))
-	for _, v := range a.Values {
+	var out []int
+	for i, v := range a.Values {
+		if a.tagAt(i) != tag {
+			continue
+		}
 		if len(v) != 4 {
 			return nil, false
 		}
 		out = append(out, int(int32(binary.BigEndian.Uint32(v))))
 	}
+	if len(out) == 0 {
+		return nil, false
+	}
 	return out, true
 }
 
-// Bools returns every value as a bool. It returns false unless the tag is
-// boolean and every value is a single byte of 0 or 1.
+// Bools returns every value tagged boolean as a bool, skipping values of
+// other tags. It returns false if no value is tagged boolean or if a boolean
+// value is not a single byte of 0 or 1.
 func (a *Attribute) Bools() ([]bool, bool) {
-	if a == nil || len(a.Values) == 0 || a.Tag != TagBoolean {
+	if a == nil {
 		return nil, false
 	}
-	out := make([]bool, 0, len(a.Values))
-	for _, v := range a.Values {
+	var out []bool
+	for i, v := range a.Values {
+		if a.tagAt(i) != TagBoolean {
+			continue
+		}
 		b, ok := boolValue(v)
 		if !ok {
 			return nil, false
 		}
 		out = append(out, b)
 	}
+	if len(out) == 0 {
+		return nil, false
+	}
 	return out, true
+}
+
+func isStringTag(tag ValueTag) bool {
+	switch tag {
+	case TagTextWithoutLanguage, TagNameWithoutLanguage, TagKeyword, TagURI,
+		TagURIScheme, TagCharset, TagNaturalLanguage, TagMimeMediaType,
+		TagMemberAttrName, TagTextWithLanguage, TagNameWithLanguage:
+		return true
+	}
+	return false
 }
 
 func stringValue(tag ValueTag, v []byte) (string, bool) {

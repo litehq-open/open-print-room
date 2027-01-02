@@ -386,6 +386,7 @@ func readGroups(br *bufio.Reader) ([]*Group, error) {
 	s := newSectionReader(br)
 	var groups []*Group
 	var cur *Group
+	var names map[string]struct{}
 	attrs := 0
 	for {
 		head, err := s.peek(1)
@@ -410,6 +411,7 @@ func readGroups(br *bufio.Reader) ([]*Group, error) {
 			}
 			cur = &Group{Tag: tag}
 			groups = append(groups, cur)
+			names = make(map[string]struct{})
 			continue
 		}
 		if cur == nil {
@@ -418,16 +420,25 @@ func readGroups(br *bufio.Reader) ([]*Group, error) {
 		if attrs >= MaxAttributes {
 			return nil, ErrTooManyAttributes
 		}
-		attr, err := s.readAttribute()
+		attrs++
+		attr, err := s.readAttribute(&attrs)
 		if err != nil {
 			return nil, err
 		}
+		// RFC 8010 section 3.6: attribute names within a group are unique.
+		if _, dup := names[attr.Name]; dup {
+			return nil, ErrMalformed
+		}
+		names[attr.Name] = struct{}{}
 		cur.Attributes = append(cur.Attributes, attr)
-		attrs++
 	}
 }
 
-func (s *sectionReader) readAttribute() (Attribute, error) {
+// readAttribute reads one attribute, including any additional values that
+// follow it. Additional values have a name-length of 0 and may carry their
+// own value tag (RFC 8011 section 5.1). Each additional value counts against
+// MaxAttributes through attrs.
+func (s *sectionReader) readAttribute(attrs *int) (Attribute, error) {
 	tagByte, err := s.readByte()
 	if err != nil {
 		return Attribute{}, err
@@ -454,27 +465,15 @@ func (s *sectionReader) readAttribute() (Attribute, error) {
 			return Attribute{}, err
 		}
 		attr.Values = [][]byte{body}
-		// Collections are single-valued: an additional value is malformed.
-		next, err := s.peek(1)
+		attr.ValueTags = []ValueTag{TagBegCollection}
+	} else {
+		first, err := s.readValue(tag)
 		if err != nil {
 			return Attribute{}, err
 		}
-		if next[0] >= 0x10 {
-			p, err := s.peek(3)
-			if err != nil {
-				return Attribute{}, err
-			}
-			if binary.BigEndian.Uint16(p[1:3]) == 0 {
-				return Attribute{}, ErrMalformed
-			}
-		}
-		return attr, nil
+		attr.Values = [][]byte{first}
+		attr.ValueTags = []ValueTag{tag}
 	}
-	first, err := s.readValue(tag)
-	if err != nil {
-		return Attribute{}, err
-	}
-	attr.Values = [][]byte{first}
 	for {
 		next, err := s.peek(1)
 		if err != nil {
@@ -491,6 +490,10 @@ func (s *sectionReader) readAttribute() (Attribute, error) {
 			return attr, nil
 		}
 		// Additional value of the current attribute: name-length is 0.
+		if *attrs >= MaxAttributes {
+			return Attribute{}, ErrTooManyAttributes
+		}
+		*attrs++
 		addTagByte, err := s.readByte()
 		if err != nil {
 			return Attribute{}, err
@@ -499,7 +502,24 @@ func (s *sectionReader) readAttribute() (Attribute, error) {
 		if _, err := s.readLength(); err != nil {
 			return Attribute{}, err
 		}
-		if addTag != tag || addTag == TagBegCollection || addTag == TagEndCollection {
+		if addTag == TagEndCollection {
+			return Attribute{}, ErrMalformed
+		}
+		if tag == TagBegCollection {
+			// RFC 8010 section 3.1.6: another value of a collection
+			// attribute starts with begCollection and name-length 0.
+			if addTag != TagBegCollection {
+				return Attribute{}, ErrMalformed
+			}
+			body, err := s.readCollectionBody()
+			if err != nil {
+				return Attribute{}, err
+			}
+			attr.Values = append(attr.Values, body)
+			attr.ValueTags = append(attr.ValueTags, TagBegCollection)
+			continue
+		}
+		if addTag == TagBegCollection {
 			return Attribute{}, ErrMalformed
 		}
 		val, err := s.readValue(addTag)
@@ -507,6 +527,7 @@ func (s *sectionReader) readAttribute() (Attribute, error) {
 			return Attribute{}, err
 		}
 		attr.Values = append(attr.Values, val)
+		attr.ValueTags = append(attr.ValueTags, addTag)
 	}
 }
 
@@ -612,6 +633,12 @@ func (s *sectionReader) readCollectionBody() ([]byte, error) {
 }
 
 func writeMessage(w io.Writer, ver Version, code uint16, requestID int32, groups []*Group) error {
+	if !ver.Supported() {
+		return ErrUnsupportedVersion
+	}
+	if requestID <= 0 {
+		return ErrInvalidRequestID
+	}
 	bw := bufio.NewWriter(w)
 	var hdr [8]byte
 	hdr[0] = ver.Major
@@ -632,12 +659,20 @@ func writeMessage(w io.Writer, ver Version, code uint16, requestID int32, groups
 		if err := writeDelimiter(bw, g.Tag); err != nil {
 			return err
 		}
+		names := make(map[string]struct{}, len(g.Attributes))
 		for i := range g.Attributes {
 			attrs++
 			if attrs > MaxAttributes {
 				return ErrTooManyAttributes
 			}
-			if err := writeAttribute(bw, &g.Attributes[i]); err != nil {
+			a := &g.Attributes[i]
+			if a.Name != "" {
+				if _, dup := names[a.Name]; dup {
+					return ErrMalformed
+				}
+				names[a.Name] = struct{}{}
+			}
+			if err := writeAttribute(bw, a, &attrs); err != nil {
 				return err
 			}
 		}
@@ -657,7 +692,7 @@ func writeDelimiter(w *bufio.Writer, tag DelimiterTag) error {
 	}
 }
 
-func writeAttribute(w *bufio.Writer, a *Attribute) error {
+func writeAttribute(w *bufio.Writer, a *Attribute, attrs *int) error {
 	if a == nil {
 		return ErrMalformed
 	}
@@ -670,41 +705,66 @@ func writeAttribute(w *bufio.Writer, a *Attribute) error {
 	if a.Tag < 0x10 || a.Tag == TagEndCollection {
 		return ErrMalformed
 	}
+	if len(a.ValueTags) > len(a.Values) {
+		return ErrMalformed
+	}
 	if a.Tag == TagBegCollection {
-		if len(a.Values) != 1 {
-			return ErrMalformed
-		}
-		if err := w.WriteByte(byte(TagBegCollection)); err != nil {
-			return err
-		}
-		if err := writeName(w, a.Name); err != nil {
-			return err
-		}
-		if err := writeUint16(w, 0); err != nil {
-			return err
-		}
-		_, err := w.Write(a.Values[0])
-		return err
-	}
-	if err := w.WriteByte(byte(a.Tag)); err != nil {
-		return err
-	}
-	if err := writeName(w, a.Name); err != nil {
-		return err
-	}
-	for i, v := range a.Values {
-		if i > 0 {
-			if err := w.WriteByte(byte(a.Tag)); err != nil {
+		// RFC 8010 section 3.1.6: every value of a collection attribute is
+		// a begCollection; additional values carry a zero-length name.
+		for i, v := range a.Values {
+			if a.tagAt(i) != TagBegCollection {
+				return ErrMalformed
+			}
+			if i > 0 {
+				if *attrs >= MaxAttributes {
+					return ErrTooManyAttributes
+				}
+				*attrs++
+			}
+			if err := w.WriteByte(byte(TagBegCollection)); err != nil {
+				return err
+			}
+			if i == 0 {
+				if err := writeName(w, a.Name); err != nil {
+					return err
+				}
+			} else if err := writeUint16(w, 0); err != nil {
 				return err
 			}
 			if err := writeUint16(w, 0); err != nil {
 				return err
 			}
+			if _, err := w.Write(v); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for i, v := range a.Values {
+		tag := a.tagAt(i)
+		if tag < 0x10 || tag == TagEndCollection || tag == TagBegCollection {
+			return ErrMalformed
+		}
+		if i > 0 {
+			if *attrs >= MaxAttributes {
+				return ErrTooManyAttributes
+			}
+			*attrs++
+		}
+		if err := w.WriteByte(byte(tag)); err != nil {
+			return err
+		}
+		if i == 0 {
+			if err := writeName(w, a.Name); err != nil {
+				return err
+			}
+		} else if err := writeUint16(w, 0); err != nil {
+			return err
 		}
 		if len(v) > MaxValueLength {
 			return ErrBadValueLength
 		}
-		if a.Tag.IsOutOfBand() && len(v) != 0 {
+		if tag.IsOutOfBand() && len(v) != 0 {
 			return ErrBadValueLength
 		}
 		if err := writeUint16(w, uint16(len(v))); err != nil {

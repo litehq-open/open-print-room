@@ -3408,9 +3408,20 @@ func TestIPPProtocolErrors(t *testing.T) {
 		}
 	}
 
-	// HTTP-level handling: only POST with application/ipp (parameters
-	// allowed) reaches the IPP handler.
-	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete, http.MethodHead} {
+	// HTTP-level handling: GET /print/<token> is the Add the printer page for
+	// a browser; other non-POST methods get 405 and only POST with
+	// application/ipp (parameters allowed) reaches the IPP handler.
+	httpResp, body := env.do(http.MethodGet, "/print/"+token, "", nil, nil, "")
+	if httpResp.StatusCode != http.StatusOK {
+		t.Errorf("GET /print/<token> status = %d, want 200", httpResp.StatusCode)
+	}
+	if ct := httpResp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Errorf("GET /print/<token> Content-Type = %q, want text/html", ct)
+	}
+	if !bytes.Contains(body, []byte(token)) {
+		t.Error("GET /print/<token> page does not show the personal address")
+	}
+	for _, method := range []string{http.MethodPut, http.MethodDelete, http.MethodHead} {
 		httpResp, body := env.do(method, "/print/"+token, "", nil, nil, "")
 		if httpResp.StatusCode != http.StatusMethodNotAllowed {
 			t.Errorf("%s /print/<token> status = %d, want 405", method, httpResp.StatusCode)
@@ -3436,7 +3447,7 @@ func TestIPPProtocolErrors(t *testing.T) {
 	}
 	// A Content-Type with parameters is accepted.
 	wire = ippEncodeRequest(t, ippGetPrinterRequest(50))
-	httpResp, body := env.do(http.MethodPost, "/print/"+token, "", nil, bytes.NewReader(wire), "application/ipp; charset=utf-8")
+	httpResp, body = env.do(http.MethodPost, "/print/"+token, "", nil, bytes.NewReader(wire), "application/ipp; charset=utf-8")
 	if httpResp.StatusCode != http.StatusOK {
 		t.Fatalf("Content-Type with parameters status = %d, want 200", httpResp.StatusCode)
 	}

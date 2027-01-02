@@ -409,38 +409,44 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 			writeAdminCountBucket(&b, w.countBucket)
 		}
 	}
-	b.WriteString("<h2>Personal printer addresses</h2>\n<ul>\n")
-	activeAddress := make(map[string]bool)
-	for _, a := range addresses {
-		if !a.Withdrawn {
-			activeAddress[a.Person+"\x00"+a.Printer+"\x00"+addressKind(a.Kind)] = true
-		}
-	}
+	b.WriteString("<h2>Personal printer addresses</h2>\n")
 	if len(addresses) == 0 {
-		b.WriteString("<li>No addresses yet.</li>\n")
+		b.WriteString("<p>No addresses yet.</p>\n")
 	}
+	b.WriteString("<ul>\n")
 	for _, a := range addresses {
+		kind := addressKind(a.Kind)
 		b.WriteString("<li>" + html.EscapeString(a.ID) + " for " + html.EscapeString(a.Person) +
-			", " + html.EscapeString(addressKind(a.Kind)) + ", printer " + html.EscapeString(a.Printer))
+			", " + html.EscapeString(addressDisplayName(a.Name)) +
+			", " + html.EscapeString(addressKindLabel(kind)) +
+			", printer " + html.EscapeString(a.Printer))
 		if p, ok := printerByID[a.Printer]; ok {
 			b.WriteString(" (" + html.EscapeString(p.Name) + ")")
 		}
-		b.WriteString(", created " + html.EscapeString(a.CreatedAt.UTC().Format(time.RFC3339)) + ", ")
+		b.WriteString(", created " + html.EscapeString(a.CreatedAt.In(loc).Format("2006-01-02")))
+		if a.LastUsedAt != nil && !a.LastUsedAt.IsZero() {
+			b.WriteString(", last used " + html.EscapeString(formatAdminTime(*a.LastUsedAt, loc)))
+		} else {
+			b.WriteString(", last used never")
+		}
+		b.WriteString(", ")
 		if a.Withdrawn {
 			b.WriteString("withdrawn</li>\n")
 			continue
 		}
 		b.WriteString("active\n")
 		b.WriteString("<form method=\"post\" action=\"/admin/people/" + html.EscapeString(a.Person) +
-			"/addresses/" + html.EscapeString(a.ID) + "/withdraw\">")
-		b.WriteString("<input type=\"hidden\" name=\"csrf\" value=\"" + csrf + "\">")
-		b.WriteString("<button type=\"submit\">Withdraw</button></form>")
-		b.WriteString("<form method=\"post\" action=\"/admin/people/" + html.EscapeString(a.Person) +
 			"/addresses/" + html.EscapeString(a.ID) + "/replace\">")
 		b.WriteString("<input type=\"hidden\" name=\"csrf\" value=\"" + csrf + "\">")
-		b.WriteString("<button type=\"submit\">Replace</button></form></li>\n")
+		b.WriteString("<button type=\"submit\">Replace</button></form>")
+		b.WriteString("<form method=\"post\" action=\"/admin/people/" + html.EscapeString(a.Person) +
+			"/addresses/" + html.EscapeString(a.ID) +
+			"/withdraw\" onsubmit=\"return confirm('Withdraw this address? It will stop working at once.')\">")
+		b.WriteString("<input type=\"hidden\" name=\"csrf\" value=\"" + csrf + "\">")
+		b.WriteString("<button type=\"submit\">Withdraw</button></form></li>\n")
 	}
 	b.WriteString("</ul>\n")
+	b.WriteString("<p>Each address has its own name. A person may have several active addresses for the same printer and kind, one per computer. Withdrawing one leaves the others working.</p>\n")
 	for _, person := range s.peopleOrder {
 		for _, p := range printers {
 			kinds := []string{"monochrome"}
@@ -448,16 +454,15 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 				kinds = append(kinds, "color")
 			}
 			for _, kind := range kinds {
-				if activeAddress[person+"\x00"+p.ID+"\x00"+kind] {
-					continue
-				}
 				b.WriteString("<form method=\"post\" action=\"/admin/people/" + html.EscapeString(person) + "/addresses\">")
 				b.WriteString("<input type=\"hidden\" name=\"csrf\" value=\"" + csrf + "\">")
-				b.WriteString("<input type=\"hidden\" name=\"printer\" value=\"" + html.EscapeString(p.ID) + "\">")
-				b.WriteString("<input type=\"hidden\" name=\"kind\" value=\"" + kind + "\">")
-				b.WriteString("<p>Make " + kind + " address for " + html.EscapeString(person) + " on " + html.EscapeString(p.ID) +
-					" (" + html.EscapeString(p.Name) + ") ")
-				b.WriteString("<button type=\"submit\">Make " + kind + " address</button></p></form>\n")
+				b.WriteString("<input type=\"hidden\" name=\"printer\" value=\"" + html.EscapeString(p.ID) +
+					"\"><input type=\"hidden\" name=\"kind\" value=\"" + kind + "\">")
+				b.WriteString("<p>Make new " + html.EscapeString(addressKindLabel(kind)) + " address for " +
+					html.EscapeString(person) + " on " + html.EscapeString(p.ID) +
+					" (" + html.EscapeString(p.Name) + ") " +
+					"<label>Name <input name=\"name\" maxlength=\"60\" required></label> ")
+				b.WriteString("<button type=\"submit\">Make new address</button></p></form>\n")
 			}
 		}
 	}
@@ -846,24 +851,181 @@ func (s *Service) handleAdminCompany(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusSeeOther)
 }
 
+// addPrinterPageData is what the one-time address page and the GET
+// /print/<token> "Add the printer" page show.
+type addPrinterPageData struct {
+	Title       string
+	ShownOnce   bool
+	PrinterID   string
+	PrinterName string
+	AddressName string
+	KindLabel   string
+	Address     string
+}
+
+// renderAddPrinterPage builds the add-printer page shared by the one-time
+// address page and GET /print/<token>. Every value is HTML-escaped. The page
+// has no external resource, and the inline copy script reads the address from
+// the page text so the token never appears in a script, a request or a
+// referrer.
+func renderAddPrinterPage(d addPrinterPageData) string {
+	title := html.EscapeString(d.Title)
+	address := html.EscapeString(d.Address)
+	printerName := html.EscapeString(d.PrinterName)
+	addressName := html.EscapeString(d.AddressName)
+	kindLabel := html.EscapeString(d.KindLabel)
+	var b strings.Builder
+	b.WriteString(`<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>` + title + `</title></head>
+<body>
+<h1>` + title + `</h1>
+`)
+	if d.ShownOnce {
+		b.WriteString("<p>This address is shown once. Copy it now.</p>\n")
+	}
+	b.WriteString("<p>Printer: " + printerName + " (" + kindLabel + ")</p>\n")
+	b.WriteString("<p>Address name: " + addressName + "</p>\n")
+	if d.PrinterID != "" {
+		b.WriteString("<p>Printer id: " + html.EscapeString(d.PrinterID) + "</p>\n")
+	}
+	b.WriteString(`<p>Personal printer address:<br><code id="printer-address">` + address + `</code></p>
+<p><button type="button" id="copy-address">Copy address</button> <span id="copy-status" role="status" aria-live="polite"></span></p>
+<p>Treat this address like a password. Do not share it. If a computer is lost, ask the admin to withdraw that address; your other addresses keep working.</p>
+`)
+	if d.ShownOnce {
+		b.WriteString(`<p><a href="` + address + `">Open the Add the printer page</a></p>
+`)
+	}
+	b.WriteString(addPrinterDiagramSVG())
+	b.WriteString(addPrinterStepsHTML(printerName, address, kindLabel))
+	b.WriteString(addPrinterCopyScript())
+	b.WriteString("</body>\n</html>\n")
+	return b.String()
+}
+
+// addPrinterDiagramSVG is our own simple diagram of the flow: copy the
+// address, add the printer on the computer, print. It is not a screenshot.
+func addPrinterDiagramSVG() string {
+	return `<svg viewBox="0 0 640 120" role="img" aria-labelledby="flow-title" width="640" height="120">
+<title id="flow-title">Copy the personal address, add the printer on the computer, then print from any program</title>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="currentColor"/></marker></defs>
+<rect x="4" y="28" width="150" height="64" rx="8" fill="none" stroke="currentColor"/>
+<text x="79" y="56" text-anchor="middle" font-size="14">1. Copy address</text>
+<text x="79" y="76" text-anchor="middle" font-size="12">Copy address button</text>
+<path d="M154 60 H194" fill="none" stroke="currentColor" stroke-width="2" marker-end="url(#arrow)"/>
+<rect x="198" y="28" width="150" height="64" rx="8" fill="none" stroke="currentColor"/>
+<text x="273" y="56" text-anchor="middle" font-size="14">2. Add printer</text>
+<text x="273" y="76" text-anchor="middle" font-size="12">Windows or Mac</text>
+<path d="M348 60 H388" fill="none" stroke="currentColor" stroke-width="2" marker-end="url(#arrow)"/>
+<rect x="392" y="28" width="150" height="64" rx="8" fill="none" stroke="currentColor"/>
+<text x="467" y="56" text-anchor="middle" font-size="14">3. Print</text>
+<text x="467" y="76" text-anchor="middle" font-size="12">File &gt; Print</text>
+<path d="M542 60 H582" fill="none" stroke="currentColor" stroke-width="2" marker-end="url(#arrow)"/>
+<rect x="586" y="34" width="50" height="52" rx="6" fill="none" stroke="currentColor"/>
+<text x="611" y="66" text-anchor="middle" font-size="12">Page</text>
+</svg>
+`
+}
+
+// addPrinterStepsHTML holds the numbered steps for Windows 10/11, Mac and
+// iPhone/iPad. The Windows Add-Printer -IppURL line and the Mac route follow
+// the CTO device test notes; the iPhone and iPad steps follow Apple's support
+// page "Use AirPrint to print from your iPhone or iPad".
+func addPrinterStepsHTML(printerName, address, kindLabel string) string {
+	return `<h2>Windows 10 and 11</h2>
+<ol>
+<li>Open PowerShell and run <code>Add-Printer -IppURL "` + address + `"</code>. The printer appears under the name ` + printerName + ` with the built-in Microsoft IPP Class Driver. Nothing is downloaded.</li>
+<li>Or open Settings &gt; Bluetooth &amp; devices &gt; Printers &amp; scanners (Windows 11) or Settings &gt; Devices &gt; Printers &amp; scanners (Windows 10), choose Add device (or Add a printer or scanner), then Add manually and enter this address with device type IPP.</li>
+<li>To print from Word or another program, choose File &gt; Print (Ctrl+P) and pick ` + printerName + `.</li>
+<li>Choose copies, color or black and white, paper size and one-sided or two-sided printing in the print dialog. This is a ` + kindLabel + ` address: a B&amp;W address prints black and white only, and a color address also offers black and white. Two-sided choices are long edge or short edge when the printer supports two-sided printing.</li>
+<li>If the address stops working, the admin withdrew or replaced it. Ask the admin for a new address, remove the old printer in Settings &gt; Printers &amp; scanners, and add the new address with the steps above.</li>
+</ol>
+<h2>Mac</h2>
+<ol>
+<li>Open System Settings &gt; Printers &amp; Scanners and click Add Printer, Scanner, or Fax.</li>
+<li>Choose IPP/AirPrint in the Add Printer window and enter this personal address where the window asks for the printer address. Use the built-in driver; nothing is downloaded.</li>
+<li>Click Add. The printer appears with the name ` + printerName + `.</li>
+<li>To print, press Command+P in any app and choose ` + printerName + `. Copies, color or black and white, paper size and one-sided or two-sided printing come from the print dialog.</li>
+<li>If the address stops working, ask the admin for a new address, remove the old printer in Printers &amp; Scanners, and add the new address with the steps above.</li>
+</ol>
+<h2>iPhone and iPad</h2>
+<p>iPhone and iPad use AirPrint, which finds printers on the same Wi-Fi network. iOS and iPadOS do not have a field for typing an IPP address, so this personal address cannot be added on an iPhone or iPad. To print from an iPhone or iPad, open the print page in the browser instead.</p>
+<ol>
+<li>Make sure the printer supports AirPrint and that the iPhone or iPad is on the same Wi-Fi network.</li>
+<li>Open the app you want to print from, tap the Share or Actions button, scroll down and tap Print.</li>
+<li>Tap No Printer Selected and choose an AirPrint-enabled printer, choose copies or other options, and tap Print.</li>
+</ol>
+<p>Apple support page: <a href="https://support.apple.com/en-us/109349" rel="noopener noreferrer">Use AirPrint to print from your iPhone or iPad</a>.</p>
+`
+}
+
+// addPrinterCopyScript copies the address shown in #printer-address. The
+// script holds no token: it reads the page text, so the address never reaches
+// a log, a request or a referrer.
+func addPrinterCopyScript() string {
+	return `<script>
+(function () {
+  var button = document.getElementById("copy-address");
+  var code = document.getElementById("printer-address");
+  var status = document.getElementById("copy-status");
+  if (!button || !code || !status) {
+    return;
+  }
+  function fallback(text) {
+    var area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.top = "-1000px";
+    document.body.appendChild(area);
+    area.select();
+    var ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch (err) {
+      ok = false;
+    }
+    document.body.removeChild(area);
+    return ok;
+  }
+  function show(ok) {
+    status.textContent = ok ? "Copied." : "Could not copy. Select the address and copy it.";
+  }
+  button.addEventListener("click", function () {
+    var text = code.textContent || "";
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () {
+        show(true);
+      }, function () {
+        show(fallback(text));
+      });
+    } else {
+      show(fallback(text));
+    }
+  });
+})();
+</script>
+`
+}
+
 func (s *Service) showPrintAddress(w http.ResponseWriter, person string, rec *PrintAddressRecord, token string) {
 	printerName := ""
 	printers := s.printersSnapshot()
 	if p, ok := printerIn(printers, rec.Printer); ok {
 		printerName = p.Name
 	}
+	kind := addressKind(rec.Kind)
 	address := s.publicURL + "/print/" + token
-	page := `<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Personal printer address</title></head>
-<body>
-<h1>Personal printer address for ` + html.EscapeString(person) + `</h1>
-<p>This address is shown once. Copy it now.</p>
-<p>` + html.EscapeString(address) + `</p>
-<p>Printer: ` + html.EscapeString(rec.Printer) + ` (` + html.EscapeString(printerName) + `)</p>
-</body>
-</html>
-`
+	page := renderAddPrinterPage(addPrinterPageData{
+		Title:       "Personal printer address for " + person,
+		ShownOnce:   true,
+		PrinterID:   rec.Printer,
+		PrinterName: addressPrinterName(printerName, kind),
+		AddressName: addressDisplayName(rec.Name),
+		KindLabel:   addressKindLabel(kind),
+		Address:     address,
+	})
 	writeHTML(w, http.StatusCreated, page)
 }
 
@@ -882,19 +1044,21 @@ func (s *Service) handleCreateAddress(w http.ResponseWriter, r *http.Request, pe
 		writePlain(w, http.StatusBadRequest, "Choose a supported address kind.")
 		return
 	}
+	name, ok := normalizeAddressName(r.PostForm.Get("name"))
+	if !ok {
+		writePlain(w, http.StatusBadRequest, "The address name is too long or has characters that are not allowed.")
+		return
+	}
+	if name == "" {
+		writePlain(w, http.StatusBadRequest, "Enter a name for the address.")
+		return
+	}
 	token, err := randomHex(16)
 	if err != nil {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.")
 		return
 	}
 	s.mu.Lock()
-	for _, a := range s.printAddresses {
-		if a.Person == person && a.Printer == printerID && addressKind(a.Kind) == kind && !a.Withdrawn {
-			s.mu.Unlock()
-			writePlain(w, http.StatusBadRequest, "That person already has an active address for that printer.")
-			return
-		}
-	}
 	id, err := s.makeAddressIDLocked()
 	if err != nil {
 		s.mu.Unlock()
@@ -906,6 +1070,7 @@ func (s *Service) handleCreateAddress(w http.ResponseWriter, r *http.Request, pe
 		Person:    person,
 		Printer:   printerID,
 		Kind:      kind,
+		Name:      name,
 		TokenHash: protocol.HashToken(token),
 		CreatedAt: s.now(),
 	}
@@ -958,15 +1123,6 @@ func (s *Service) handleReplaceAddress(w http.ResponseWriter, person, addrID str
 		writePlain(w, http.StatusNotFound, "That address was not found.")
 		return
 	}
-	for _, a := range s.printAddresses {
-		sameKind := addressKind(a.Kind) == addressKind(old.Kind)
-		if a.ID != old.ID && a.Person == old.Person && a.Printer == old.Printer &&
-			sameKind && !a.Withdrawn {
-			s.mu.Unlock()
-			writePlain(w, http.StatusBadRequest, "That person already has an active address for that printer.")
-			return
-		}
-	}
 	id, err := s.makeAddressIDLocked()
 	if err != nil {
 		s.mu.Unlock()
@@ -978,6 +1134,7 @@ func (s *Service) handleReplaceAddress(w http.ResponseWriter, person, addrID str
 		Person:    old.Person,
 		Printer:   old.Printer,
 		Kind:      addressKind(old.Kind),
+		Name:      old.Name,
 		TokenHash: protocol.HashToken(token),
 		CreatedAt: s.now(),
 	}

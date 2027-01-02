@@ -26,19 +26,20 @@ import (
 // IPP endpoint limits. They are small on purpose: the service is one print
 // PC's queue, not an internet print service.
 const (
-	// ippRateLimit is the number of job requests (Print-Job, Create-Job,
-	// Send-Document, Validate-Job) one personal address may make per
+	// ippRateLimit is the number of Print-Job and Create-Job requests one address may make per
 	// ippRateWindow.
-	ippRateLimit = 10
+	ippRateLimit = 60
 	// ippRateWindow is the fixed window for ippRateLimit.
 	ippRateWindow = time.Minute
-	// ippReplayTTL is how long a successful request-id is remembered for
-	// idempotent retries.
-	ippReplayTTL = 24 * time.Hour
+	// Print-Job retries are remembered briefly because request-ids restart.
+	ippReplayTTL = 60 * time.Second
+	// Completed Send-Document retries are bound to their job-id and retained
+	// for the same period as the former completed-job memory.
+	ippSendReplayTTL = 24 * time.Hour
 	// ippMaxReplays bounds the replay store.
 	ippMaxReplays = 1024
 	// ippMaxPendingPerAddress bounds open Create-Job jobs per address.
-	ippMaxPendingPerAddress = 8
+	ippMaxPendingPerAddress = 30
 	// ippPendingTTL is how long a Create-Job job waits for Send-Document.
 	ippPendingTTL = 5 * time.Minute
 	// ippTempPrefix names the temporary files documents are streamed into
@@ -72,6 +73,7 @@ type ippPendingJob struct {
 	Options   protocol.Options `json:"options"`
 	Format    string           `json:"format"`
 	ExpiresAt time.Time        `json:"expires_at"`
+	CreatedAt time.Time        `json:"created_at"`
 }
 
 // ippRateCounter is one fixed-window counter per address token hash.
@@ -166,7 +168,7 @@ func (s *Service) handleIPP(w http.ResponseWriter, r *http.Request) {
 
 	now := s.now()
 	switch req.Operation {
-	case ipp.OpValidateJob, ipp.OpPrintJob, ipp.OpCreateJob, ipp.OpSendDocument:
+	case ipp.OpPrintJob, ipp.OpCreateJob:
 		s.ippMu.Lock()
 		s.sweepIPPStateLocked(now)
 		allowed := s.ippRateAllowedLocked(tokenHash, now)
@@ -536,6 +538,13 @@ func ippReplayIdentity(op ipp.OperationID, tokenHash string, requestID int32) st
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// ippSendIdentity deliberately excludes request-id. The owned job-id is the
+// durable identity for a Send-Document retry.
+func ippSendIdentity(tokenHash string, jobID int32) string {
+	h := sha256.Sum256([]byte("open-print-room-ipp-send\x00" + tokenHash + "\x00" + strconv.FormatInt(int64(jobID), 10)))
+	return hex.EncodeToString(h[:])
+}
+
 // ippReplayKey identifies the content of one logical request: the identity
 // plus the document digest, the resolved options and the document format.
 func ippReplayKey(identity string, docSum []byte, opts protocol.Options, format, extra string) string {
@@ -603,10 +612,9 @@ func (s *Service) ippPrintJob(req *ipp.Request, doc io.Reader, ctx *ippRequestCo
 
 	return s.withIPPLock(func(now time.Time) ippReply {
 		if rec := s.findIPPReplayLocked(identity, now); rec != nil {
-			if rec.Key != key {
-				return ippErrorReply(ipp.StatusClientErrorBadRequest)
+			if rec.Key == key {
+				return ippJobReply(ipp.StatusSuccessfulOK, rec.JobID, ctx.printerURI)
 			}
-			return ippJobReply(ipp.StatusSuccessfulOK, rec.JobID, ctx.printerURI)
 		}
 		id, err := s.nextIPPJobIDLocked()
 		if err != nil {
@@ -634,16 +642,7 @@ func (s *Service) ippCreateJob(req *ipp.Request, ctx *ippRequestContext) ippRepl
 	if st != ipp.StatusSuccessfulOK {
 		return ippErrorReply(st)
 	}
-	identity := ippReplayIdentity(req.Operation, ctx.tokenHash, req.RequestID)
-	key := ippReplayKey(identity, nil, resolved.Options, resolved.Format, "")
-
 	return s.withIPPLock(func(now time.Time) ippReply {
-		if rec := s.findIPPReplayLocked(identity, now); rec != nil {
-			if rec.Key != key {
-				return ippErrorReply(ipp.StatusClientErrorBadRequest)
-			}
-			return ippJobReply(ipp.StatusSuccessfulOK, rec.JobID, ctx.printerURI)
-		}
 		if s.pendingCountLocked(ctx.tokenHash) >= ippMaxPendingPerAddress {
 			return ippErrorReply(ipp.StatusServerErrorBusy)
 		}
@@ -659,23 +658,11 @@ func (s *Service) ippCreateJob(req *ipp.Request, ctx *ippRequestContext) ippRepl
 			Options:   resolved.Options,
 			Format:    resolved.Format,
 			ExpiresAt: now.Add(ippPendingTTL),
+			CreatedAt: now,
 		}
 		s.ippPending[id] = pending
-		oldReplays := make(map[string]*ippReplayRecord, len(s.ippReplays))
-		for oldIdentity, oldReplay := range s.ippReplays {
-			oldReplays[oldIdentity] = oldReplay
-		}
-		s.addIPPReplayLocked(&ippReplayRecord{
-			Identity: identity,
-			Key:      key,
-			JobID:    id,
-			Options:  resolved.Options,
-			Format:   resolved.Format,
-			Exp:      now.Add(ippReplayTTL),
-		}, now)
 		if err := s.saveIPPStateLocked(); err != nil {
 			delete(s.ippPending, id)
-			s.ippReplays = oldReplays
 			s.ippNextJobID = id
 			return ippErrorReply(ipp.StatusServerErrorInternalError)
 		}
@@ -693,13 +680,9 @@ func (s *Service) ippSendDocument(req *ipp.Request, doc io.Reader, ctx *ippReque
 	if st != ipp.StatusSuccessfulOK {
 		return ippErrorReply(st)
 	}
-	identity := ippReplayIdentity(req.Operation, ctx.tokenHash, req.RequestID)
+	identity := ippSendIdentity(ctx.tokenHash, jobID)
 	s.ippMu.Lock()
 	s.sweepIPPStateLocked(s.now())
-	if replay := s.findIPPReplayLocked(identity, s.now()); replay != nil && replay.JobID != jobID {
-		s.ippMu.Unlock()
-		return ippErrorReply(ipp.StatusClientErrorBadRequest)
-	}
 	s.ippMu.Unlock()
 
 	// last-document must be present and true: this service accepts one
@@ -745,17 +728,23 @@ func (s *Service) ippSendDocument(req *ipp.Request, doc io.Reader, ctx *ippReque
 	}
 	s.ippMu.Unlock()
 
-	if replay == nil || replay.JobID != jobID {
+	if replay == nil {
 		if pendingCopy == nil || pendingCopy.TokenHash != ctx.tokenHash ||
 			pendingCopy.Person != ctx.person || pendingCopy.PrinterID != ctx.printer.ID {
 			return ippErrorReply(ipp.StatusClientErrorNotFound)
 		}
 	}
 
-	resolved, st := resolveIPPJob(op, job, ctx.printer, base, baseFormat)
-	if st != ipp.StatusSuccessfulOK {
-		s.dropOwnPending(jobID, ctx)
-		return ippErrorReply(st)
+	var resolved ippResolved
+	if replay != nil {
+		resolved = ippResolved{Options: replay.Options, Format: replay.Format}
+	} else {
+		var st ipp.StatusCode
+		resolved, st = resolveIPPJob(op, job, ctx.printer, base, baseFormat)
+		if st != ipp.StatusSuccessfulOK {
+			s.dropOwnPending(jobID, ctx)
+			return ippErrorReply(st)
+		}
 	}
 	tmpPath, docSum, st := s.readIPPDocumentToTemp(doc)
 	if st != ipp.StatusSuccessfulOK {
@@ -763,6 +752,19 @@ func (s *Service) ippSendDocument(req *ipp.Request, doc io.Reader, ctx *ippReque
 		return ippErrorReply(st)
 	}
 	defer os.Remove(tmpPath)
+	if replay != nil {
+		key := ippReplayKey(identity, docSum, replay.Options, replay.Format, strconv.FormatInt(int64(jobID), 10))
+		return s.withIPPLock(func(now time.Time) ippReply {
+			rec := s.findIPPReplayLocked(identity, now)
+			if rec == nil {
+				return ippErrorReply(ipp.StatusClientErrorNotFound)
+			}
+			if rec.Key != key {
+				return ippErrorReply(ipp.StatusClientErrorNotPossible)
+			}
+			return ippJobReply(ipp.StatusSuccessfulOK, rec.JobID, ctx.printerURI)
+		})
+	}
 	raw, err := os.ReadFile(tmpPath)
 	if err != nil {
 		s.dropOwnPending(jobID, ctx)
@@ -778,8 +780,8 @@ func (s *Service) ippSendDocument(req *ipp.Request, doc io.Reader, ctx *ippReque
 
 	return s.withIPPLock(func(now time.Time) ippReply {
 		if rec := s.findIPPReplayLocked(identity, now); rec != nil {
-			if rec.JobID != jobID || rec.Key != key {
-				return ippErrorReply(ipp.StatusClientErrorBadRequest)
+			if rec.Key != key {
+				return ippErrorReply(ipp.StatusClientErrorNotPossible)
 			}
 			return ippJobReply(ipp.StatusSuccessfulOK, rec.JobID, ctx.printerURI)
 		}
@@ -793,7 +795,7 @@ func (s *Service) ippSendDocument(req *ipp.Request, doc io.Reader, ctx *ippReque
 			JobID:    jobID,
 			Options:  resolved.Options,
 			Format:   resolved.Format,
-			Exp:      now.Add(ippReplayTTL),
+			Exp:      now.Add(ippSendReplayTTL),
 		}
 		if err := s.createIPPQueuedJobLocked(ctx.person, ctx.printer.ID, resolved.Options, resolved.Format, pages, pdf, replay, p); err != nil {
 			return ippErrorReply(ipp.StatusServerErrorInternalError)
@@ -806,6 +808,7 @@ func (s *Service) ippSendDocument(req *ipp.Request, doc io.Reader, ctx *ippReque
 // the print PC. ippMu is held by the caller throughout this transaction.
 func (s *Service) createIPPQueuedJobLocked(person, printerID string, opts protocol.Options, format string, pages int, pdf []byte, replay *ippReplayRecord, pending *ippPendingJob) error {
 	jobID := replay.JobID
+	oldReplay := s.ippReplays[replay.Identity]
 	oldNext := s.ippNextJobID
 	if pending == nil {
 		oldNext = jobID
@@ -822,7 +825,11 @@ func (s *Service) createIPPQueuedJobLocked(person, printerID string, opts protoc
 	if err := s.saveIPPStateLocked(); err != nil {
 		delete(s.ippJobIDs, replay.RecordID)
 		delete(s.ippIDToRec, jobID)
-		delete(s.ippReplays, replay.Identity)
+		if oldReplay == nil {
+			delete(s.ippReplays, replay.Identity)
+		} else {
+			s.ippReplays[replay.Identity] = oldReplay
+		}
 		s.ippNextJobID = oldNext
 		return err
 	}
@@ -838,13 +845,13 @@ func (s *Service) createIPPQueuedJobLocked(person, printerID string, opts protoc
 	s.mu.Lock()
 	if err := atomicWriteFile(s.blobPath(recordID), pdf); err != nil {
 		s.mu.Unlock()
-		s.rollbackIPPQueuedJobLocked(replay, pending, oldNext)
+		s.rollbackIPPQueuedJobLocked(replay, pending, oldNext, oldReplay)
 		return err
 	}
 	if err := s.saveJobLocked(j); err != nil {
 		s.removeBlobLocked(recordID)
 		s.mu.Unlock()
-		s.rollbackIPPQueuedJobLocked(replay, pending, oldNext)
+		s.rollbackIPPQueuedJobLocked(replay, pending, oldNext, oldReplay)
 		return err
 	}
 	s.jobs[j.ID] = j
@@ -859,7 +866,7 @@ func (s *Service) createIPPQueuedJobLocked(person, printerID string, opts protoc
 			s.ippPending[pending.JobID] = pending
 		}
 		s.mu.Unlock()
-		s.rollbackIPPQueuedJobLocked(replay, pending, oldNext)
+		s.rollbackIPPQueuedJobLocked(replay, pending, oldNext, oldReplay)
 		return err
 	}
 	s.signalLocked()
@@ -867,10 +874,14 @@ func (s *Service) createIPPQueuedJobLocked(person, printerID string, opts protoc
 	return nil
 }
 
-func (s *Service) rollbackIPPQueuedJobLocked(replay *ippReplayRecord, pending *ippPendingJob, oldNext int32) {
+func (s *Service) rollbackIPPQueuedJobLocked(replay *ippReplayRecord, pending *ippPendingJob, oldNext int32, oldReplay *ippReplayRecord) {
 	delete(s.ippJobIDs, replay.RecordID)
 	delete(s.ippIDToRec, replay.JobID)
-	delete(s.ippReplays, replay.Identity)
+	if oldReplay == nil {
+		delete(s.ippReplays, replay.Identity)
+	} else {
+		s.ippReplays[replay.Identity] = oldReplay
+	}
 	if pending != nil {
 		s.ippPending[pending.JobID] = pending
 	}
@@ -896,8 +907,14 @@ func (s *Service) ippGetJobAttributes(req *ipp.Request, ctx *ippRequestContext) 
 		return ippErrorReply(st)
 	}
 	var job *JobRecord
+	waiting := false
 	s.ippMu.Lock()
 	s.sweepIPPStateLocked(s.now())
+	if p := s.ippPending[id]; p != nil && p.TokenHash == ctx.tokenHash && p.Person == ctx.person && p.PrinterID == ctx.printer.ID {
+		waiting = true
+		job = &JobRecord{CreatedAt: p.CreatedAt, State: protocol.StateQueued}
+	}
+	if job == nil {
 	if recID, ok := s.ippIDToRec[id]; ok {
 		s.mu.Lock()
 		if j := s.jobs[recID]; j != nil && j.Person == ctx.person && j.Printer == ctx.printer.ID {
@@ -906,13 +923,22 @@ func (s *Service) ippGetJobAttributes(req *ipp.Request, ctx *ippRequestContext) 
 		}
 		s.mu.Unlock()
 	}
+	}
 	s.ippMu.Unlock()
 	if job == nil {
 		return ippErrorReply(ipp.StatusClientErrorNotFound)
 	}
+	group := ippJobDescriptionGroup(id, ctx.printerURI, job, true)
+	if waiting {
+		for i := range group.Attributes {
+			if group.Attributes[i].Name == "job-state-reasons" {
+				group.Attributes[i] = ippAttrKeyword("job-state-reasons", "job-incoming")
+			}
+		}
+	}
 	return ippReply{
 		status: ipp.StatusSuccessfulOK,
-		groups: []*ipp.Group{ippOperationGroup(), ippJobDescriptionGroup(id, ctx.printerURI, job, true)},
+		groups: []*ipp.Group{ippOperationGroup(), group},
 	}
 }
 
@@ -937,6 +963,7 @@ func (s *Service) ippGetJobs(req *ipp.Request, ctx *ippRequestContext) ippReply 
 		job JobRecord
 	}
 	var entries []entry
+	pendingIDs := make(map[int32]bool)
 	s.ippMu.Lock()
 	s.sweepIPPStateLocked(s.now())
 	s.mu.Lock()
@@ -955,13 +982,29 @@ func (s *Service) ippGetJobs(req *ipp.Request, ctx *ippRequestContext) ippReply 
 		}
 		entries = append(entries, entry{id: id, job: *j})
 	}
+	for id, p := range s.ippPending {
+		if p.TokenHash != ctx.tokenHash || p.Person != ctx.person || p.PrinterID != ctx.printer.ID || which == "completed" {
+			continue
+		}
+		j := &JobRecord{CreatedAt: p.CreatedAt, State: protocol.StateQueued}
+		entries = append(entries, entry{id: id, job: *j})
+		pendingIDs[id] = true
+	}
 	s.mu.Unlock()
 	s.ippMu.Unlock()
 	// Newest first, by IPP job-id descending.
 	sort.Slice(entries, func(i, j int) bool { return entries[i].id > entries[j].id })
 	groups := []*ipp.Group{ippOperationGroup()}
 	for i := range entries {
-		groups = append(groups, ippJobDescriptionGroup(entries[i].id, ctx.printerURI, &entries[i].job, false))
+		g := ippJobDescriptionGroup(entries[i].id, ctx.printerURI, &entries[i].job, false)
+		if pendingIDs[entries[i].id] {
+			for j := range g.Attributes {
+				if g.Attributes[j].Name == "job-state-reasons" {
+					g.Attributes[j] = ippAttrKeyword("job-state-reasons", "job-incoming")
+				}
+			}
+		}
+		groups = append(groups, g)
 	}
 	return ippReply{status: ipp.StatusSuccessfulOK, groups: groups}
 }
@@ -1341,7 +1384,9 @@ func resolveIPPJob(op, job *ipp.Group, printer protocol.Printer, base protocol.O
 				return res, ipp.StatusClientErrorBadRequest
 			}
 			paper := string(a.Values[0])
-			if paper != protocol.PaperA4 && paper != protocol.PaperA3 {
+			if mapped, ok := paperFromMediaName(paper); ok {
+				paper = mapped
+			} else {
 				return res, ipp.StatusClientErrorAttributesOrValuesNotSupported
 			}
 			opts.Paper = paper
@@ -1352,6 +1397,9 @@ func resolveIPPJob(op, job *ipp.Group, printer protocol.Printer, base protocol.O
 			paper, ok := parseMediaColPaper(a.Raw())
 			if !ok {
 				return res, ipp.StatusClientErrorAttributesOrValuesNotSupported
+			}
+			if paper == "" {
+				paper = defaultPaperFor(printer)
 			}
 			opts.Paper = paper
 		}
@@ -1439,13 +1487,16 @@ func parseMediaColPaper(body []byte) (string, bool) {
 	if !ok {
 		return "", false
 	}
+	hasPaper := false
 	for _, m := range members {
 		switch {
 		case m.name == "media-size-name" && (m.tag == ipp.TagKeyword || m.tag == ipp.TagNameWithoutLanguage):
+			hasPaper = true
 			if paper, ok := paperFromMediaName(string(m.val)); ok {
 				return paper, true
 			}
 		case m.name == "media-size" && m.tag == ipp.TagBegCollection:
+			hasPaper = true
 			var x, y int32
 			haveX, haveY := false, false
 			for _, inner := range m.col {
@@ -1466,7 +1517,7 @@ func parseMediaColPaper(body []byte) (string, bool) {
 			}
 		}
 	}
-	return "", false
+	return "", !hasPaper
 }
 
 func paperFromMediaName(name string) (string, bool) {
@@ -1477,6 +1528,13 @@ func paperFromMediaName(name string) (string, bool) {
 		return protocol.PaperA3, true
 	}
 	return "", false
+}
+
+func standardMediaName(paper string) string {
+	if paper == protocol.PaperA3 {
+		return "iso_a3_297x420mm"
+	}
+	return "iso_a4_210x297mm"
 }
 
 func paperFromDimensions(x, y int32) (string, bool) {
@@ -1684,9 +1742,11 @@ func (s *Service) ippPrinterAttributes(person string, printer protocol.Printer, 
 	}
 	mediaSizes := make([][]byte, 0, len(printer.Paper))
 	mediaCols := make([][]byte, 0, len(printer.Paper))
+	mediaNames := make([]string, 0, len(printer.Paper))
 	for _, paper := range printer.Paper {
 		mediaSizes = append(mediaSizes, ippMediaSizeBody(paper))
 		mediaCols = append(mediaCols, ippMediaColBody(paper))
+		mediaNames = append(mediaNames, standardMediaName(paper))
 	}
 	attrs := []ipp.Attribute{
 		ippAttrCharset("charset-configured", "utf-8"),
@@ -1721,7 +1781,7 @@ func (s *Service) ippPrinterAttributes(person string, printer protocol.Printer, 
 		ippAttrKeyword("job-password-encryption-supported", "none"),
 		ippAttrNoValue("job-preferred-attributes-supported"),
 		ippAttrNoValue("job-resolvers-supported"),
-		ippAttrInteger("media-bottom-margin-supported", 0),
+		ippAttrInteger("media-bottom-margin-supported", 423),
 		ippAttrCollections("media-col-database", mediaCols...),
 		ippAttrNoValue("media-col-database.media-source-properties"),
 		ippAttrCollection("media-col-default", ippMediaColBody(defPaper)),
@@ -1731,14 +1791,14 @@ func (s *Service) ippPrinterAttributes(person string, printer protocol.Printer, 
 			"media-bottom-margin", "media-left-margin", "media-right-margin",
 			"media-size", "media-size-name", "media-source",
 			"media-top-margin", "media-type"),
-		ippAttrKeyword("media-default", defPaper),
-		ippAttrInteger("media-left-margin-supported", 0),
-		ippAttrKeyword("media-ready", printer.Paper...),
-		ippAttrInteger("media-right-margin-supported", 0),
+		ippAttrKeyword("media-default", standardMediaName(defPaper)),
+		ippAttrInteger("media-left-margin-supported", 423),
+		ippAttrKeyword("media-ready", mediaNames...),
+		ippAttrInteger("media-right-margin-supported", 423),
 		ippAttrCollections("media-size-supported", mediaSizes...),
 		ippAttrKeyword("media-source-supported", "auto", "main"),
-		ippAttrKeyword("media-supported", printer.Paper...),
-		ippAttrInteger("media-top-margin-supported", 0),
+		ippAttrKeyword("media-supported", mediaNames...),
+		ippAttrInteger("media-top-margin-supported", 423),
 		ippAttrKeyword("media-type-supported", "stationery"),
 		ippAttrBool("multiple-document-jobs-supported", false),
 		ippAttrInteger("multiple-operation-timeout", 120),
@@ -2034,6 +2094,11 @@ func ippMediaSizeBody(paper string) []byte {
 func ippMediaColBody(paper string) []byte {
 	return ippCollectionBody(
 		ippCollectionMemberCollection("media-size", ippMediaSizeBody(paper)),
+		ippCollectionMember(ipp.TagKeyword, "media-size-name", []byte(standardMediaName(paper))),
+		ippCollectionMember(ipp.TagInteger, "media-bottom-margin", ippIntValue(423)),
+		ippCollectionMember(ipp.TagInteger, "media-left-margin", ippIntValue(423)),
+		ippCollectionMember(ipp.TagInteger, "media-right-margin", ippIntValue(423)),
+		ippCollectionMember(ipp.TagInteger, "media-top-margin", ippIntValue(423)),
 		ippCollectionMember(ipp.TagKeyword, "media-source", []byte("auto")),
 		ippCollectionMember(ipp.TagKeyword, "media-type", []byte("stationery")),
 	)

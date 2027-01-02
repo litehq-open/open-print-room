@@ -130,7 +130,10 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "/print/"):
 		s.handleIPP(w, r)
 	case strings.HasPrefix(path, "/print-pc/"):
-		if path == "/print-pc/v1/pair" { s.handlePair(w, r); return }
+		if path == "/print-pc/v1/pair" {
+			s.handlePair(w, r)
+			return
+		}
 		s.handlePrintPC(w, r)
 	case strings.HasPrefix(path, "/connected/"):
 		s.handleConnected(w, r)

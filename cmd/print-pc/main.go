@@ -28,8 +28,14 @@ func main() {
 
 	var err error
 	if *pairMode {
-		if *serviceURL == "" || *pairCode == "" { err = fmt.Errorf("-pair requires -service and -code") } else { err = pairPrintPC(ctx,*serviceURL,*pairCode,*configPath,*queue,*name,*color) }
-	} else { err = runPlatform(ctx, *configPath) }
+		if *serviceURL == "" || *pairCode == "" {
+			err = fmt.Errorf("-pair requires -service and -code")
+		} else {
+			err = pairPrintPC(ctx, *serviceURL, *pairCode, *configPath, *queue, *name, *color)
+		}
+	} else {
+		err = runPlatform(ctx, *configPath)
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "print-pc:", err)
 		os.Exit(1)

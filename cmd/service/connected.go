@@ -46,12 +46,7 @@ func (s *Service) handleConnected(w http.ResponseWriter, r *http.Request) {
 			writeMethodNotAllowedAPI(w)
 			return
 		}
-		printers := make([]protocol.Printer, 0, len(s.printers))
-		for _, p := range s.printers {
-			cp := p
-			cp.Paper = append([]string(nil), p.Paper...)
-			printers = append(printers, cp)
-		}
+		printers := s.printersSnapshot()
 		writeJSON(w, http.StatusOK, printers)
 	case "/connected/v1/page-counts":
 		if r.Method != http.MethodGet {

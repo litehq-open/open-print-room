@@ -334,7 +334,7 @@ Request body:
 ```
 
 - `print_pc` must match the token's print PC, otherwise `403` with code `forbidden`.
-- `version` is the print PC program version.
+- `version` is the print PC program version, at most 64 bytes with no control characters; otherwise `400` with code `bad_request`.
 - Response `200`:
 
 ```json
@@ -518,12 +518,20 @@ characters. The admin page shows the code once, its expiry and the service
 URL. The print computer exchanges the code for a 128-bit bearer token; only
 the token hash is stored in `print_pcs.json`. The print computer, any new
 paired printer record and the consumed code hash are committed together in
-`print_pcs.json`, so a failed commit leaves neither change durable. If the code
+`print_pcs.json`, so a failed commit leaves neither change durable. Only
+paired print computers are stored in full in `print_pcs.json`; config-file
+print computers are stored only as their heartbeat version and last-seen time,
+merged by id on startup. A config-file print computer removed from the config
+file is never resurrected, and a printer removed from the config file is not
+rebuilt as a paired printer. If the code
 remains in `pairing.json` after a restart, the consumed hash takes precedence;
 cleanup of that file is best effort. Unknown, expired and used
-codes all return the same `404 not_found` response. Attempts are reserved
+codes all return the same `404 not_found` response, with the same status and
+body. Attempts are reserved
 before verification and limited to 10 per client IP per minute. Inactive IP
-entries expire and the in-memory table is bounded.
+entries expire and the in-memory table is bounded. At most 32 pairing codes
+may be outstanding at once; making another returns `429` with a plain message.
+Pairing codes and tokens are never written to logs.
 
 Withdrawing a paired print computer first commits its revocation, withdrawal
 record and any paired printer removal in one atomic write. Waiting jobs for
@@ -544,12 +552,17 @@ uses this shape:
 
 The service creates a printer and binds the print computer to it. When the
 admin selected an existing printer, the printer fields in the request are
-ignored. A successful response contains `print_pc_id`, `printer_id`,
+ignored. `version` is validated like the heartbeat version. A successful
+response contains `print_pc_id`, `printer_id`,
 `printer_name` and the raw `token` once. The command `print-pc -pair -service
-<url> -code <code> -config <path>` stores the result in the local config.
+<url> -code <code> -config <path>` stores the result in the local config. Its
+HTTP client refuses redirects to another host or to a non-HTTPS address.
 Paired computers can be withdrawn in the admin page; config-file computers
 are listed as read-only.
 
 Heartbeats carry the program `version`. The admin page shows each computer's
-version and last-seen time in the building time zone. A computer is `behind`
+printer name, its label when set, its version and last-seen time in the
+building time zone. A computer is `behind`
 when its numeric version is less than the service's `latestPrintPCVersion`.
+Heartbeat version and last-seen state is written to disk no more than once
+per minute.

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
@@ -23,6 +24,8 @@ const pairingAlphabet = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
 const pairingRateWindow = time.Minute
 const pairingRateLimit = 10
 const pairingFailureIPs = 1024
+
+var errTooManyPairingCodes = errors.New("too many pairing codes")
 
 type pairingRecord struct {
 	Hash    string    `json:"hash"`
@@ -105,16 +108,23 @@ func (s *Service) loadPairings() error {
 			known[pc.ID] = true
 		}
 		for _, pc := range store.PrintPCs {
-			if !known[pc.ID] {
-				s.printPCs = append(s.printPCs, pc)
-			} else {
+			if known[pc.ID] {
+				// A config-file computer keeps its config settings; only
+				// its heartbeat state is restored.
 				for i := range s.printPCs {
 					if s.printPCs[i].ID == pc.ID {
 						s.printPCs[i].Version = pc.Version
 						s.printPCs[i].LastSeen = pc.LastSeen
 					}
 				}
+				continue
 			}
+			// Only paired computers are stored in full. A non-paired entry
+			// for an id that is no longer in the config is never revived.
+			if !pc.Paired {
+				continue
+			}
+			s.printPCs = append(s.printPCs, pc)
 		}
 		for _, p := range store.PairedPrinters {
 			s.addPairedPrinterLocked(p)
@@ -132,7 +142,7 @@ func (s *Service) loadPairings() error {
 	// Older data files have no paired printer list; rebuild those printers
 	// from the paired print computers that still point at them.
 	for _, pc := range s.printPCs {
-		if !pc.Paired {
+		if !pc.Paired || !pc.CreatedPrinter {
 			continue
 		}
 		if _, ok := s.printersByID[pc.Printer]; ok {
@@ -197,12 +207,36 @@ func (s *Service) savePairingsLocked() error {
 	return atomicWriteFile(filepath.Join(s.dataDir, "pairing.json"), b)
 }
 
+// storedPrintPCs returns the print computer records that belong in
+// print_pcs.json. Paired computers are stored in full. Config-file computers
+// are stored only as their heartbeat version and last-seen time, so those
+// survive a restart without a removed config entry being resurrected.
+func storedPrintPCs(pcs []PrintPCConfig) []PrintPCConfig {
+	out := make([]PrintPCConfig, 0, len(pcs))
+	for _, pc := range pcs {
+		if pc.Paired {
+			out = append(out, pc)
+			continue
+		}
+		if pc.Version == "" && pc.LastSeen.IsZero() {
+			continue
+		}
+		out = append(out, PrintPCConfig{
+			ID:       pc.ID,
+			Version:  pc.Version,
+			LastSeen: pc.LastSeen,
+		})
+	}
+	return out
+}
+
 func (s *Service) writePrintPCStoreLocked(store printPCStore) error {
 	if s.savePrintPCsHook != nil {
 		if e := s.savePrintPCsHook(); e != nil {
 			return e
 		}
 	}
+	store.PrintPCs = storedPrintPCs(store.PrintPCs)
 	b, e := json.MarshalIndent(store, "", "  ")
 	if e != nil {
 		return e
@@ -383,7 +417,7 @@ func (s *Service) issuePairing(printer, label string) (string, time.Time, error)
 	}
 	s.pairings = keep
 	if len(s.pairings) >= 32 {
-		return "", time.Time{}, os.ErrInvalid
+		return "", time.Time{}, errTooManyPairingCodes
 	}
 	rec := pairingRecord{Hash: hashPairCode(code), Expires: now.Add(pairingLifetime), Printer: printer, Label: label}
 	s.pairings = append(s.pairings, rec)
@@ -417,6 +451,10 @@ func (s *Service) handlePair(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, protocol.CodeBadRequest, "The request could not be understood.")
 		return
 	}
+	if !validVersion(req.Version) {
+		writeError(w, 400, protocol.CodeBadRequest, "The version is not valid.")
+		return
+	}
 	// Always hash and compare against every record to keep unknown, expired and used responses alike.
 	code, validFormat := normalizePairCode(req.Code)
 	hash := hashPairCode(code)
@@ -435,7 +473,7 @@ func (s *Service) handlePair(w http.ResponseWriter, r *http.Request) {
 	rec := s.pairings[index]
 	printerID, printerName := rec.Printer, ""
 	if printerID != "" {
-		p, ok := s.printersByID[printerID]
+		p, ok := printerIn(s.printersSnapshotLocked(), printerID)
 		if !ok {
 			s.mu.Unlock()
 			writeError(w, 404, protocol.CodeNotFound, "This pairing code is not valid.")
@@ -469,7 +507,17 @@ func (s *Service) handlePair(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, protocol.CodeInternalError, "Something went wrong.")
 		return
 	}
-	pc := PrintPCConfig{ID: pcID, Printer: printerID, TokenSHA256: hashPairCode(token), Paired: true, CreatedPrinter: rec.Printer == "", PrinterName: printerName, Label: rec.Label, PrinterColor: req.Color, Version: req.Version}
+	pc := PrintPCConfig{
+		ID:             pcID,
+		Printer:        printerID,
+		TokenSHA256:    hashPairCode(token),
+		Paired:         true,
+		CreatedPrinter: rec.Printer == "",
+		PrinterName:    printerName,
+		Label:          rec.Label,
+		PrinterColor:   req.Color,
+		Version:        req.Version,
+	}
 	newPCs := append(append([]PrintPCConfig(nil), s.printPCs...), pc)
 	newUsed := append(append([]usedPairingCode(nil), s.usedPairingCodes...), usedPairingCode{Hash: rec.Hash, Expires: rec.Expires})
 	newPairedPrinters := append([]pairedPrinterRecord(nil), s.pairedPrinters...)
@@ -480,7 +528,13 @@ func (s *Service) handlePair(w http.ResponseWriter, r *http.Request) {
 	}
 	// The new print computer and the consumed code hash are one atomic write;
 	// a failed write leaves the code usable and neither record durable.
-	if e = s.writePrintPCStoreLocked(printPCStore{PrintPCs: newPCs, PairedPrinters: newPairedPrinters, UsedCodes: newUsed, Withdrawals: s.withdrawals}); e != nil {
+	store := printPCStore{
+		PrintPCs:       newPCs,
+		PairedPrinters: newPairedPrinters,
+		UsedCodes:      newUsed,
+		Withdrawals:    s.withdrawals,
+	}
+	if e = s.writePrintPCStoreLocked(store); e != nil {
 		s.mu.Unlock()
 		writeError(w, 500, protocol.CodeInternalError, "Something went wrong.")
 		return

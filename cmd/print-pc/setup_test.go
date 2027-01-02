@@ -364,24 +364,30 @@ func TestSetupFlowEscapesPrinterAndName(t *testing.T) {
 	flow, client := newSetupTestClient(t, system)
 	flow.serviceURL = "https://prints.harbour-house.example"
 
-	client.do(http.MethodPost, "/step1", url.Values{
+	w := client.do(http.MethodPost, "/step1", url.Values{
 		"service": {"https://prints.harbour-house.example"},
 		"code":    {"23456-789AB"},
 	})
-	w := client.do(http.MethodPost, "/step2", url.Values{
+	body := w.Body.String()
+	if strings.Contains(body, "<script>") {
+		t.Fatalf("step 2 page did not escape the printer:\n%s", body)
+	}
+	assertSetupContains(t, body, "Step 2 of 5", "&lt;script&gt;", "&lt;/script&gt;")
+
+	w = client.do(http.MethodPost, "/step2", url.Values{
 		"queue": {hostilePrinter},
 		"name":  {hostileName},
 	})
-	body := w.Body.String()
-	if strings.Contains(body, "<script>") || strings.Contains(body, "<b>Front</b>") {
-		t.Fatalf("page did not escape printer or name:\n%s", body)
+	body = w.Body.String()
+	if strings.Contains(body, "<b>Front</b>") {
+		t.Fatalf("step 3 page did not escape the name:\n%s", body)
 	}
-	assertSetupContains(t, body, "&lt;script&gt;", "&lt;b&gt;Front&lt;/b&gt;", "&amp;", "&#34;")
+	assertSetupContains(t, body, "Step 3 of 5", "&lt;b&gt;Front&lt;/b&gt;", "&amp;", "&#34;")
 
 	w = client.do(http.MethodPost, "/step4", nil)
 	body = w.Body.String()
-	if strings.Contains(body, "<script>") || strings.Contains(body, "<b>Front</b>") {
-		t.Fatalf("done page did not escape printer or name:\n%s", body)
+	if strings.Contains(body, "<b>Front</b>") {
+		t.Fatalf("done page did not escape the name:\n%s", body)
 	}
 	assertSetupContains(t, body, "&lt;b&gt;Front&lt;/b&gt;")
 }

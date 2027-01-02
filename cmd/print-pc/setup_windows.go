@@ -198,7 +198,7 @@ func parsePrinterInfo4(buf []byte, count uint32) []string {
 		if info.PrinterName == nil {
 			continue
 		}
-		name := syscall.UTF16PtrToString(info.PrinterName)
+		name := utf16PtrToString(info.PrinterName)
 		if name != "" {
 			names = append(names, name)
 		}
@@ -206,6 +206,21 @@ func parsePrinterInfo4(buf []byte, count uint32) []string {
 	runtime.KeepAlive(buf)
 	sort.Strings(names)
 	return names
+}
+
+func utf16PtrToString(p *uint16) string {
+	if p == nil {
+		return ""
+	}
+	var units []uint16
+	for offset := 0; ; offset++ {
+		value := *(*uint16)(unsafe.Add(unsafe.Pointer(p), offset*2))
+		if value == 0 {
+			break
+		}
+		units = append(units, value)
+	}
+	return syscall.UTF16ToString(units)
 }
 
 type registryValue struct {

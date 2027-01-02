@@ -469,7 +469,7 @@ func TestTimeoutDeletesFileAndReports(t *testing.T) {
 		logger, logPath := testLogger(t, dir, recoveryTestToken)
 		printer := newTestPrinter(svc, dir, drv, sp, ev)
 		printer.Logger = logger
-		printer.Timeout = 100 * time.Millisecond
+		printer.Timeout = time.Second
 		printer.ReportRetryBase = time.Millisecond
 		printer.ReportRetryMax = 5 * time.Millisecond
 

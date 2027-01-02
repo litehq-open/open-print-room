@@ -64,7 +64,7 @@ func TestSecureProtectedDirectoryRefusesExistingPermissiveACL(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join(path, "should-not-exist")); !os.IsNotExist(statErr) {
 		t.Fatalf("startup wrote into refused directory: %v", statErr)
 	}
-	if listing := icaclsListing(path); !strings.Contains(listing, "S-1-5-32-545") {
+	if listing := icaclsListing(path); !strings.Contains(listing, "BUILTIN\\Users:") {
 		t.Fatalf("refusal silently changed the existing DACL:\n%s", listing)
 	}
 }

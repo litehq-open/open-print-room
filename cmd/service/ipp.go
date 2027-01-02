@@ -108,6 +108,7 @@ type ippRequestContext struct {
 	printer     protocol.Printer
 	printerURI  string
 	addressKind string
+	addressID   string
 }
 
 // handleIPP serves POST /print/<token>: one personal printer address speaking
@@ -162,13 +163,14 @@ func (s *Service) handleIPP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := &ippRequestContext{
-		version:    req.Version,
-		requestID:  req.RequestID,
-		tokenHash:  tokenHash,
-		person:     addr.Person,
-		printer:    printer,
-		printerURI: s.publicURL + "/print/" + token,
+		version:     req.Version,
+		requestID:   req.RequestID,
+		tokenHash:   tokenHash,
+		person:      addr.Person,
+		printer:     printer,
+		printerURI:  s.publicURL + "/print/" + token,
 		addressKind: addr.Kind,
+		addressID:   addr.ID,
 	}
 
 	now := s.now()
@@ -1674,7 +1676,7 @@ func (s *Service) ippGetPrinterAttributes(req *ipp.Request, ctx *ippRequestConte
 	} else {
 		printer.Name += " color"
 	}
-	all := s.ippPrinterAttributes(ctx.person, printer, ctx.printerURI)
+	all := s.ippPrinterAttributes(ctx.person, printer, ctx.printerURI, ctx.addressID)
 	selected := selectIPPPrinterAttributes(all, hasRequested, requested)
 	return ippReply{
 		status: ipp.StatusSuccessfulOK,
@@ -1820,7 +1822,7 @@ func selectIPPPrinterAttributes(all []ipp.Attribute, hasRequested bool, requeste
 //	pwg-raster-document-type-supported, queued-job-count, sides-default,
 //	sides-supported, uri-security-supported, uri-authentication-supported,
 //	which-jobs-supported.
-func (s *Service) ippPrinterAttributes(person string, printer protocol.Printer, printerURI string) []ipp.Attribute {
+func (s *Service) ippPrinterAttributes(person string, printer protocol.Printer, printerURI, addressID string) []ipp.Attribute {
 	now := s.now()
 	up := now.Unix()
 	defPaper := defaultPaperFor(printer)
@@ -1950,7 +1952,7 @@ func (s *Service) ippPrinterAttributes(person string, printer protocol.Printer, 
 		ippAttrNoValue("printer-supply-info-uri"),
 		ippAttrInteger("printer-up-time", int32(up)),
 		ippAttrURI("printer-uri-supported", printerURI),
-		ippAttrURI("printer-uuid", ippPrinterUUID(printer.ID)),
+		ippAttrURI("printer-uuid", ippPrinterUUID(addressID)),
 		ippAttrResolutions("pwg-raster-document-resolution-supported", 3, 300, 600),
 		ippAttrKeyword("pwg-raster-document-sheet-back", "normal"),
 		ippAttrKeyword("pwg-raster-document-type-supported", rasterTypes...),
@@ -2196,11 +2198,16 @@ func ippMediaColBody(paper string) []byte {
 	)
 }
 
-func ippPrinterUUID(printerID string) string {
-	sum := sha256.Sum256([]byte("open-print-room-printer\x00" + printerID))
+// ippPrinterUUID returns the printer-uuid for a personal printer address. It
+// is derived deterministically from the address record id, never from the
+// printer id or the token, so the same address always gets the same uuid
+// (including after a restart), two addresses of one printer get different
+// uuids, and the uuid cannot be computed from the address or the token.
+func ippPrinterUUID(addressID string) string {
+	sum := sha256.Sum256([]byte("open-print-room-printer\x00" + addressID))
 	var b [16]byte
 	copy(b[:], sum[:16])
-	b[6] = (b[6] & 0x0f) | 0x50
+	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
 	h := hex.EncodeToString(b[:])
 	return "urn:uuid:" + h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]

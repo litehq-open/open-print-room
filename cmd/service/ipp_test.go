@@ -1837,27 +1837,27 @@ func TestIPPCreateJobSendDocument(t *testing.T) {
 	rateSafe()
 	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(10, "application/pdf"))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
-	if id := ippResponseJobID(t, resp); id != 2 {
-		t.Errorf("Create-Job 10 job-id = %d, want 2", id)
+	if id := ippResponseJobID(t, resp); id != 3 {
+		t.Errorf("Create-Job 10 job-id = %d, want 3", id)
 	}
 	rateSafe()
 	missingLast := ippRequest(ipp.OpSendDocument, 11, ippGroup(ipp.DelimiterOperation,
-		ippOpAttrs(ippReqInteger("job-id", 2))...))
+		ippOpAttrs(ippReqInteger("job-id", 3))...))
 	ippExpectDocStatus(t, env, token, missingLast, pdf, ipp.StatusClientErrorAttributesOrValuesNotSupported)
-	if snap := env.ippSnapshot(); snap.pending != 0 || snap.jobs != 1 {
-		t.Errorf("after missing last-document snapshot = %+v, want 0 pending and 1 job", snap)
+	if snap := env.ippSnapshot(); snap.pending != 0 || snap.jobs != 2 {
+		t.Errorf("after missing last-document snapshot = %+v, want 0 pending and 2 jobs", snap)
 	}
 	rateSafe()
-	ippExpectDocStatus(t, env, token, ippSendDocumentRequest(12, 2, true, ""), pdf, ipp.StatusClientErrorNotFound)
+	ippExpectDocStatus(t, env, token, ippSendDocumentRequest(12, 3, true, ""), pdf, ipp.StatusClientErrorNotFound)
 
 	rateSafe()
 	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(13, "application/pdf"))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
-	if id := ippResponseJobID(t, resp); id != 3 {
-		t.Errorf("Create-Job 13 job-id = %d, want 3", id)
+	if id := ippResponseJobID(t, resp); id != 4 {
+		t.Errorf("Create-Job 13 job-id = %d, want 4", id)
 	}
 	rateSafe()
-	ippExpectDocStatus(t, env, token, ippSendDocumentRequest(14, 3, false, ""), pdf, ipp.StatusClientErrorAttributesOrValuesNotSupported)
+	ippExpectDocStatus(t, env, token, ippSendDocumentRequest(14, 4, false, ""), pdf, ipp.StatusClientErrorAttributesOrValuesNotSupported)
 	if snap := env.ippSnapshot(); snap.pending != 0 {
 		t.Errorf("after last-document=false pending = %d, want 0", snap.pending)
 	}
@@ -1866,12 +1866,12 @@ func TestIPPCreateJobSendDocument(t *testing.T) {
 	rateSafe()
 	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(15, "application/pdf"))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
-	if id := ippResponseJobID(t, resp); id != 4 {
-		t.Errorf("Create-Job 15 job-id = %d, want 4", id)
+	if id := ippResponseJobID(t, resp); id != 5 {
+		t.Errorf("Create-Job 15 job-id = %d, want 5", id)
 	}
 	rateSafe()
 	badLast := ippRequest(ipp.OpSendDocument, 16, ippGroup(ipp.DelimiterOperation,
-		ippOpAttrs(ippReqInteger("job-id", 4), ippReqKeyword("last-document", "true"))...))
+		ippOpAttrs(ippReqInteger("job-id", 5), ippReqKeyword("last-document", "true"))...))
 	ippExpectDocStatus(t, env, token, badLast, pdf, ipp.StatusClientErrorBadRequest)
 	if snap := env.ippSnapshot(); snap.pending != 0 {
 		t.Errorf("after bad last-document pending = %d, want 0", snap.pending)
@@ -1881,11 +1881,11 @@ func TestIPPCreateJobSendDocument(t *testing.T) {
 	rateSafe()
 	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(17, "application/pdf"))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
-	if id := ippResponseJobID(t, resp); id != 5 {
-		t.Errorf("Create-Job 17 job-id = %d, want 5", id)
+	if id := ippResponseJobID(t, resp); id != 6 {
+		t.Errorf("Create-Job 17 job-id = %d, want 6", id)
 	}
 	rateSafe()
-	ippExpectDocStatus(t, env, token, ippSendDocumentRequest(18, 5, true, "", ippReqInteger("copies", 0)), pdf, ipp.StatusClientErrorAttributesOrValuesNotSupported)
+	ippExpectDocStatus(t, env, token, ippSendDocumentRequest(18, 6, true, "", ippReqInteger("copies", 0)), pdf, ipp.StatusClientErrorAttributesOrValuesNotSupported)
 	if snap := env.ippSnapshot(); snap.pending != 0 {
 		t.Errorf("after invalid job attribute pending = %d, want 0", snap.pending)
 	}
@@ -1894,11 +1894,11 @@ func TestIPPCreateJobSendDocument(t *testing.T) {
 	rateSafe()
 	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(19, "application/pdf"))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
-	if id := ippResponseJobID(t, resp); id != 6 {
-		t.Errorf("Create-Job 19 job-id = %d, want 6", id)
+	if id := ippResponseJobID(t, resp); id != 7 {
+		t.Errorf("Create-Job 19 job-id = %d, want 7", id)
 	}
 	rateSafe()
-	ippExpectDocStatus(t, env, token, ippSendDocumentRequest(20, 6, true, ""), []byte("broken"), ipp.StatusClientErrorDocumentFormatError)
+	ippExpectDocStatus(t, env, token, ippSendDocumentRequest(20, 7, true, ""), []byte("broken"), ipp.StatusClientErrorDocumentFormatError)
 	if snap := env.ippSnapshot(); snap.pending != 0 {
 		t.Errorf("after unreadable document pending = %d, want 0", snap.pending)
 	}
@@ -1909,26 +1909,26 @@ func TestIPPCreateJobSendDocument(t *testing.T) {
 	rateSafe()
 	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(21, "application/pdf"))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
-	if id := ippResponseJobID(t, resp); id != 7 {
-		t.Errorf("Create-Job 21 job-id = %d, want 7", id)
+	if id := ippResponseJobID(t, resp); id != 8 {
+		t.Errorf("Create-Job 21 job-id = %d, want 8", id)
 	}
 	rateSafe()
-	ippExpectDocStatus(t, env, otherToken, ippSendDocumentRequest(1, 7, true, ""), pdf, ipp.StatusClientErrorNotFound)
-	if snap := env.ippSnapshot(); snap.pending != 1 || snap.jobs != 1 {
-		t.Errorf("after other address Send-Document snapshot = %+v, want 1 pending and 1 job", snap)
+	ippExpectDocStatus(t, env, otherToken, ippSendDocumentRequest(1, 8, true, ""), pdf, ipp.StatusClientErrorNotFound)
+	if snap := env.ippSnapshot(); snap.pending != 1 || snap.jobs != 2 {
+		t.Errorf("after other address Send-Document snapshot = %+v, want 1 pending and 2 jobs", snap)
 	}
 	rateSafe()
-	_, _, resp = ippDoDoc(t, env, token, ippSendDocumentRequest(22, 7, true, ""), pdf)
+	_, _, resp = ippDoDoc(t, env, token, ippSendDocumentRequest(22, 8, true, ""), pdf)
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
-	if id := ippResponseJobID(t, resp); id != 7 {
-		t.Errorf("owner Send-Document job-id = %d, want 7", id)
+	if id := ippResponseJobID(t, resp); id != 8 {
+		t.Errorf("owner Send-Document job-id = %d, want 8", id)
 	}
-	j = env.ippJobByID(7)
+	j = env.ippJobByID(8)
 	if j.Person != "member-001" || j.Printer != "harbour-front" {
 		t.Errorf("Send-Document job owner = %q/%q, want member-001/harbour-front", j.Person, j.Printer)
 	}
-	if snap := env.ippSnapshot(); snap.pending != 0 || snap.jobs != 2 {
-		t.Errorf("after owner Send-Document snapshot = %+v, want 0 pending and 2 jobs", snap)
+	if snap := env.ippSnapshot(); snap.pending != 0 || snap.jobs != 3 {
+		t.Errorf("after owner Send-Document snapshot = %+v, want 0 pending and 3 jobs", snap)
 	}
 	env.ippAssertNoTempFiles()
 }

@@ -589,7 +589,8 @@ func (s *Service) handleAdminCompany(w http.ResponseWriter, r *http.Request) {
 	if !validCompany(company) { writePlain(w, http.StatusBadRequest, "That company is not valid."); return }
 	s.mu.Lock()
 	old, had := s.companies[person]
-	if company == "" { delete(s.companies, person) } else { s.companies[person] = company }
+	// Keep an explicit empty value so it overrides a company from config after restart.
+	s.companies[person] = company
 	if err := s.saveSettingsLocked(); err != nil {
 		if had { s.companies[person] = old } else { delete(s.companies, person) }
 		s.mu.Unlock(); writePlain(w, http.StatusInternalServerError, "Something went wrong."); return

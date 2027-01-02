@@ -40,7 +40,7 @@ func (e *testEnv) jobsFor(person string) []JobRecord {
 }
 
 func TestStateMachineAndPrintAgain(t *testing.T) {
-	env := newTestEnv(t, nil)
+	env := newTestEnv(t, func(cfg *Config) { cfg.Companies = map[string]string{"member-001": "Harbour House A"} })
 	memberCookie := env.memberCookie("member-001", "harbour-front", "harbour-copy")
 
 	pdf := makeTestPDF(2)
@@ -274,6 +274,11 @@ func TestStateMachineAndPrintAgain(t *testing.T) {
 	}
 
 	// Print again makes a new job id and leaves the old job unknown.
+	adminCookie, csrf := env.adminLogin()
+	resp, body = env.doForm(http.MethodPost, "/admin/people/member-001/company", adminCookie, url.Values{"csrf": {csrf}, "company": {"Harbour House B"}})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("change company status = %d, want 303 (body %s)", resp.StatusCode, body)
+	}
 	resp, body = env.doForm(http.MethodPost, "/jobs/"+unknownJob.JobID+"/again", memberCookie, nil)
 	if resp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("print again status = %d, want 303 (body %s)", resp.StatusCode, body)
@@ -299,6 +304,12 @@ func TestStateMachineAndPrintAgain(t *testing.T) {
 	}
 	if newJob.ID == unknownJob.JobID {
 		t.Errorf("print again reused the old job id")
+	}
+	if newJob.Company != "Harbour House B" {
+		t.Errorf("print again company = %q, want current company Harbour House B", newJob.Company)
+	}
+	if unknownJob.Company != "Harbour House A" {
+		t.Errorf("original job company = %q, want snapshot Harbour House A", unknownJob.Company)
 	}
 	if newJob.Pages != unknownJob.Pages || newJob.Options.Paper != unknownJob.Paper ||
 		newJob.Options.Copies != unknownJob.Copies || newJob.Options.Color != unknownJob.Color ||

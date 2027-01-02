@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -50,6 +51,62 @@ func TestAdminCompanySetting(t *testing.T) {
 	if got:=env.svc.companies["member-001"]; got!="" { t.Errorf("company after clear = %q",got) }
 	jobs:=env.jobsFor("member-001")
 	if len(jobs)!=1 || jobs[0].Company!="Harbour House" { t.Errorf("job company snapshot = %+v",jobs) }
+}
+
+func TestClearedCompanyOverrideSurvivesRestart(t *testing.T) {
+	env := newTestEnv(t, func(cfg *Config) { cfg.Companies = map[string]string{"member-001": "Harbour House A", "member-002": "Harbour House C"} })
+	cookie, csrf := env.adminLogin()
+	resp, _ := env.doForm(http.MethodPost, "/admin/people/member-001/company", cookie, url.Values{"csrf": {csrf}, "company": {""}})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("clear company status = %d, want 303", resp.StatusCode)
+	}
+	job, _, err := env.svc.createJob("member-001", "", "", "harbour-front", protocol.Options{Paper: "A4", Copies: 1}, 2, makeTestPDF(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	printed := env.svc.now()
+	env.svc.mu.Lock()
+	job.State, job.PrintedAt = protocol.StatePrinted, &printed
+	if err := env.svc.saveJobLocked(job); err != nil {
+		env.svc.mu.Unlock()
+		t.Fatal(err)
+	}
+	env.svc.mu.Unlock()
+
+	env.svc.Close()
+	restarted, err := NewService(env.cfg, nil)
+	if err != nil {
+		t.Fatalf("NewService() after clear = %v", err)
+	}
+	env.svc = restarted
+	t.Cleanup(restarted.Close)
+	if got := restarted.companies["member-001"]; got != "" {
+		t.Errorf("cleared company after restart = %q, want empty", got)
+	}
+	if got := restarted.companies["member-002"]; got != "Harbour House C" {
+		t.Errorf("unmodified config company after restart = %q, want Harbour House C", got)
+	}
+	if got := restarted.jobs[job.ID].Company; got != "" {
+		t.Errorf("job company after restart = %q, want empty snapshot", got)
+	}
+	counts, message := restarted.pageCountsForPeriod(printed.Format("2006-01-02"), printed.Format("2006-01-02"), time.UTC)
+	if message != "" || len(counts) != 1 || len(counts[0].Split) != 1 || counts[0].Split[0].Company != "" {
+		t.Errorf("counts after restart = %+v, message %q", counts, message)
+	}
+	peopleReq := httptest.NewRequest(http.MethodGet, "/connected/v1/people", nil)
+	peopleReq.Header.Set("Authorization", "Bearer "+testConnectedToken)
+	peopleRec := httptest.NewRecorder()
+	restarted.Handler().ServeHTTP(peopleRec, peopleReq)
+	if peopleRec.Code != http.StatusOK || !strings.Contains(peopleRec.Body.String(), `"person":"member-001","company":""`) || !strings.Contains(peopleRec.Body.String(), `"person":"member-002","company":"Harbour House C"`) {
+		t.Errorf("connected people after restart = %d %s", peopleRec.Code, peopleRec.Body.String())
+	}
+	adminReq := httptest.NewRequest(http.MethodGet, "/admin", nil)
+	adminReq.Header.Set("Cookie", cookie)
+	adminRec := httptest.NewRecorder()
+	restarted.Handler().ServeHTTP(adminRec, adminReq)
+	if adminRec.Code != http.StatusOK || !strings.Contains(adminRec.Body.String(), `member-001 (company: )`) {
+		t.Errorf("admin page after restart does not show empty company (status %d)", adminRec.Code)
+	}
 }
 
 func TestConfigPeopleStringAndObject(t *testing.T) {

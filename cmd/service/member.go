@@ -500,6 +500,7 @@ func (s *Service) handleJobPath(w http.ResponseWriter, r *http.Request) {
 	nj := &JobRecord{
 		ID:         newJobID,
 		Person:     old.Person,
+		Company:    s.companies[old.Person],
 		Printer:    old.Printer,
 		Options:    old.Options,
 		Pages:      old.Pages,

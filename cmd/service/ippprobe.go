@@ -49,12 +49,44 @@ type ippProbe struct {
 	maxDocumentBytes int64
 }
 
-func newIPPProbe(logFile *os.File) *ippProbe {
+func newIPPProbe(logFile *os.File, maxDocumentBytes int64) *ippProbe {
 	return &ippProbe{
 		logFile:          logFile,
 		start:            time.Now(),
-		maxDocumentBytes: maxProbeDocumentBytes,
+		maxDocumentBytes: maxDocumentBytes,
 	}
+}
+
+// probeListenIsLoopback reports whether a listen address is on the loopback
+// interface. Plain HTTP is only allowed there.
+func probeListenIsLoopback(listen string) bool {
+	host, _, err := net.SplitHostPort(listen)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	return ip.Equal(net.IPv4(127, 0, 0, 1)) || ip.Equal(net.IPv6loopback)
+}
+
+// validateProbeListen checks the probe TLS and listen settings before the log
+// file is opened.
+func validateProbeListen(listen, certPath, keyPath string) error {
+	if (certPath == "") != (keyPath == "") {
+		return errors.New("both -cert and -key are required for TLS")
+	}
+	if listen == "" {
+		listen = "127.0.0.1:631"
+	}
+	if certPath == "" && !probeListenIsLoopback(listen) {
+		return errors.New("plain HTTP is only allowed on a loopback listen address (127.0.0.1, ::1, localhost); use -cert and -key otherwise")
+	}
+	return nil
 }
 
 func openProbeLog(path string) (*os.File, error) {
@@ -74,8 +106,8 @@ func runIPPProbe(logPath, listen, certPath, keyPath string, stderr io.Writer) in
 		fmt.Fprintln(stderr, "service: a probe log file is required")
 		return 1
 	}
-	if (certPath == "") != (keyPath == "") {
-		fmt.Fprintln(stderr, "service: both -cert and -key are required for TLS")
+	if err := validateProbeListen(listen, certPath, keyPath); err != nil {
+		fmt.Fprintln(stderr, "service:", err)
 		return 1
 	}
 	if listen == "" {
@@ -88,7 +120,7 @@ func runIPPProbe(logPath, listen, certPath, keyPath string, stderr io.Writer) in
 	}
 	defer logFile.Close()
 
-	probe := newIPPProbe(logFile)
+	probe := newIPPProbe(logFile, maxProbeDocumentBytes)
 	srv := &http.Server{
 		Addr:              listen,
 		Handler:           probe,
@@ -320,7 +352,7 @@ func requestDocumentFormat(req *ipp.Request) string {
 			}
 		}
 	}
-	return "application/pdf"
+	return "none"
 }
 
 func requestAttributeNames(req *ipp.Request) string {
@@ -358,7 +390,7 @@ func (p *ippProbe) logRequest(req *ipp.Request, format string, size int64) {
 // could not be parsed (or whose version is not supported). Only the header
 // numbers are written, never any attribute value.
 func (p *ippProbe) logHeader(op ipp.OperationID, ver ipp.Version, requestID int32) {
-	p.writeLogLine(fmt.Sprintf("ipp probe: op=%s ipp=%d.%d request-id=%d format=application/pdf size=0 attrs=\n",
+	p.writeLogLine(fmt.Sprintf("ipp probe: op=%s ipp=%d.%d request-id=%d format=none size=0 attrs=\n",
 		probeOperationName(op),
 		ver.Major,
 		ver.Minor,
@@ -548,12 +580,15 @@ func (p *ippProbe) printerAttributes(r *http.Request, req *ipp.Request) []ipp.At
 		return all
 	}
 	includeAll := false
+	includePrinterDescription := false
 	includeJobTemplate := false
 	wanted := make(map[string]struct{}, len(requested))
 	for _, name := range requested {
 		switch name {
-		case "all", "printer-description":
+		case "all":
 			includeAll = true
+		case "printer-description":
+			includePrinterDescription = true
 		case "job-template":
 			includeJobTemplate = true
 		default:
@@ -569,7 +604,11 @@ func (p *ippProbe) printerAttributes(r *http.Request, req *ipp.Request) []ipp.At
 			out = append(out, a)
 			continue
 		}
-		if includeJobTemplate && isJobTemplatePrinterAttribute(a.Name) {
+		isTemplate := isJobTemplatePrinterAttribute(a.Name)
+		if includeJobTemplate && isTemplate {
+			out = append(out, a)
+		}
+		if includePrinterDescription && !isTemplate {
 			out = append(out, a)
 		}
 	}
@@ -635,7 +674,7 @@ func (p *ippProbe) allPrinterAttributes(r *http.Request, req *ipp.Request) []ipp
 			"orientation-requested", "output-bin", "page-ranges", "print-color-mode",
 			"print-quality", "printer-resolution", "sides", "job-name", "document-format"),
 		boolAttr("job-ids-supported", false),
-		boolAttr("job-resolvers-supported", false),
+		noValueAttr("job-resolvers-supported"),
 		intAttr("media-bottom-margin-supported", 0),
 		collectionAttr("media-col-database", mediaColA4, mediaColA3),
 		collectionAttr("media-col-default", mediaColA4),

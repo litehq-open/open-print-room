@@ -1608,7 +1608,7 @@ func TestAddPrinterPageMatchesGuide(t *testing.T) {
 	guideWords := strings.Join(strings.Fields(guide), " ")
 	for _, want := range []string{
 		"the built-in Microsoft IPP Class Driver did not check the server certificate in our real test",
-		"a self-signed or untrusted certificate therefore does not protect the personal address against someone in the middle on Windows",
+		"A self-signed or untrusted certificate therefore does not protect the personal address against someone in the middle on Windows",
 		"Use a publicly trusted certificate and a trusted network",
 	} {
 		if !strings.Contains(guideWords, want) {
@@ -1622,7 +1622,7 @@ func TestAddPrinterPageMatchesGuide(t *testing.T) {
 	readmeWords := strings.Join(strings.Fields(string(readmeData)), " ")
 	for _, want := range []string{
 		"the built-in Microsoft IPP Class Driver did not check the server certificate in our real test",
-		"a self-signed or untrusted certificate therefore does not protect the personal address against someone in the middle on Windows",
+		"A self-signed or untrusted certificate therefore does not protect the personal address against someone in the middle on Windows",
 		"Use a publicly trusted certificate and a trusted network",
 	} {
 		if !strings.Contains(readmeWords, want) {

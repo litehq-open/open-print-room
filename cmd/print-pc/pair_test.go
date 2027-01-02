@@ -182,8 +182,8 @@ func TestPairPrintPCPrinterNameRefusedOn400(t *testing.T) {
 				})
 			}))
 			defer server.Close()
-			dir := t.TempDir()
-			caPath := filepath.Join(dir, "ca.pem")
+			root, dir := pairTestConfigFolder(t)
+			caPath := filepath.Join(root, "ca.pem")
 			if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600); err != nil {
 				t.Fatal(err)
 			}

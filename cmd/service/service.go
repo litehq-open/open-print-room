@@ -90,6 +90,19 @@ type Service struct {
 	// to observe or pace password checks.
 	verifyAdminPassword func(hash, password string) bool
 
+	// startedAt is when the service started; printer-up-time is measured
+	// from it.
+	startedAt time.Time
+
+	// IPP endpoint state, protected by ippMu. Lock order: ippMu before mu.
+	ippMu         sync.Mutex
+	ippNextJobID  int32
+	ippJobIDs     map[string]int32
+	ippIDToRec    map[int32]string
+	ippReplays    map[string]*ippReplayRecord
+	ippPending    map[int32]*ippPendingJob
+	ippRate       map[string]*ippRateWindow
+
 	mu               sync.Mutex
 	jobs             map[string]*JobRecord
 	links            map[string]*LinkRecord
@@ -280,6 +293,12 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 		connectedHash:       connectedHash,
 		adminHash:           cfg.AdminPasswordHash,
 		verifyAdminPassword: verifyPassword,
+		ippNextJobID:        1,
+		ippJobIDs:           make(map[string]int32),
+		ippIDToRec:          make(map[int32]string),
+		ippReplays:          make(map[string]*ippReplayRecord),
+		ippPending:          make(map[int32]*ippPendingJob),
+		ippRate:             make(map[string]*ippRateWindow),
 		jobs:                make(map[string]*JobRecord),
 		links:               make(map[string]*LinkRecord),
 		linksByHash:         make(map[string]*LinkRecord),
@@ -304,6 +323,10 @@ func NewService(cfg Config, logger *log.Logger) (*Service, error) {
 	}
 	if err := s.loadUploads(); err != nil {
 		return nil, errors.New("stored upload records could not be read")
+	}
+	s.startedAt = s.now()
+	if err := s.loadIPPState(); err != nil {
+		return nil, errors.New("stored IPP state could not be read")
 	}
 	s.mu.Lock()
 	s.sweepLocked(s.now())

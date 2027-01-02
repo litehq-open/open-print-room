@@ -1,0 +1,2839 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/litehq-open/open-print-room/internal/ipp"
+	"github.com/litehq-open/open-print-room/internal/protocol"
+)
+
+// --- Environment and helpers -----------------------------------------------
+
+// newIPPEnvInDir starts the service over plain HTTP (IPP over HTTP is what a
+// phone or computer speaks to a personal printer address) in dir.
+func newIPPEnvInDir(t *testing.T, dir string, modify func(*Config)) *testEnv {
+	t.Helper()
+	cfg := testConfig(t, dir)
+	if modify != nil {
+		modify(&cfg)
+	}
+	logs := &syncBuffer{}
+	svc, err := NewService(cfg, log.New(logs, "", 0))
+	if err != nil {
+		t.Fatalf("NewService() error = %v", err)
+	}
+	ts := httptest.NewServer(svc.Handler())
+	t.Cleanup(func() {
+		svc.Close()
+		ts.Close()
+	})
+	return &testEnv{
+		t:       t,
+		svc:     svc,
+		baseURL: ts.URL,
+		client:  ts.Client(),
+		logs:    logs,
+		cfg:     cfg,
+		dir:     dir,
+	}
+}
+
+func newIPPEnv(t *testing.T, modify func(*Config)) *testEnv {
+	t.Helper()
+	return newIPPEnvInDir(t, t.TempDir(), modify)
+}
+
+// ippClock is a settable clock for tests that need to cross the one-minute
+// rate window, the five-minute pending timeout or the 24-hour replay window.
+type ippClock struct {
+	now time.Time
+}
+
+func (c *ippClock) Now() time.Time { return c.now }
+
+func (c *ippClock) Tick(d time.Duration) { c.now = c.now.Add(d) }
+
+func newIPPClockEnv(t *testing.T, modify func(*Config)) (*testEnv, *ippClock) {
+	t.Helper()
+	env := newIPPEnv(t, modify)
+	clock := &ippClock{now: time.Now().UTC().Truncate(time.Second)}
+	env.svc.now = clock.Now
+	return env, clock
+}
+
+// ippCreateAddress makes a personal printer address and returns its record id
+// and clear token.
+func (e *testEnv) ippCreateAddress(adminCookie, adminCSRF, person, printer string) (string, string) {
+	e.t.Helper()
+	resp, body := e.createAddress(adminCookie, adminCSRF, person, printer)
+	if resp.StatusCode != http.StatusCreated {
+		e.t.Fatalf("create address status = %d, want 201 (body %s)", resp.StatusCode, body)
+	}
+	token := extractAddressToken(e.t, body)
+	rec := e.activeAddress(person, printer)
+	if rec == nil {
+		e.t.Fatalf("created address for %s on %s not found", person, printer)
+	}
+	return rec.ID, token
+}
+
+// ippNewAddress logs in as admin and creates one address.
+func (e *testEnv) ippNewAddress(person, printer string) string {
+	e.t.Helper()
+	adminCookie, adminCSRF := e.adminLogin()
+	_, token := e.ippCreateAddress(adminCookie, adminCSRF, person, printer)
+	return token
+}
+
+func ippEncodeRequest(t *testing.T, req *ipp.Request) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := ipp.WriteRequest(&buf, req); err != nil {
+		t.Fatalf("WriteRequest() error = %v", err)
+	}
+	return buf.Bytes()
+}
+
+func ippPostWire(t *testing.T, e *testEnv, token string, wire []byte) (*http.Response, []byte) {
+	t.Helper()
+	return e.do(http.MethodPost, "/print/"+token, "", nil, bytes.NewReader(wire), "application/ipp")
+}
+
+func ippPost(t *testing.T, e *testEnv, token string, req *ipp.Request, doc []byte) (*http.Response, []byte) {
+	t.Helper()
+	wire := ippEncodeRequest(t, req)
+	wire = append(wire, doc...)
+	return ippPostWire(t, e, token, wire)
+}
+
+func ippReadResponse(t *testing.T, body []byte) *ipp.Response {
+	t.Helper()
+	resp, rest, err := ipp.ReadResponse(bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("ReadResponse() error = %v (body %x)", err, body)
+	}
+	if rest != nil {
+		if extra, _ := io.ReadAll(rest); len(extra) != 0 {
+			t.Fatalf("response has %d trailing bytes", len(extra))
+		}
+	}
+	return resp
+}
+
+func ippOpAttrs(extra ...ipp.Attribute) []ipp.Attribute {
+	attrs := []ipp.Attribute{
+		{Tag: ipp.TagCharset, Name: "attributes-charset", Values: [][]byte{[]byte("utf-8")}},
+		{Tag: ipp.TagNaturalLanguage, Name: "attributes-natural-language", Values: [][]byte{[]byte("en")}},
+	}
+	return append(attrs, extra...)
+}
+
+func ippGroup(tag ipp.DelimiterTag, attrs ...ipp.Attribute) *ipp.Group {
+	return &ipp.Group{Tag: tag, Attributes: attrs}
+}
+
+func ippRequest(op ipp.OperationID, reqID int32, groups ...*ipp.Group) *ipp.Request {
+	return &ipp.Request{
+		Message:   ipp.Message{Version: ipp.Version{Major: 1, Minor: 1}, RequestID: reqID, Groups: groups},
+		Operation: op,
+	}
+}
+
+func ippReqAttr(tag ipp.ValueTag, name string, values ...[]byte) ipp.Attribute {
+	return ipp.Attribute{Tag: tag, Name: name, Values: values}
+}
+
+func ippReqKeyword(name string, values ...string) ipp.Attribute {
+	list := make([][]byte, 0, len(values))
+	for _, v := range values {
+		list = append(list, []byte(v))
+	}
+	return ipp.Attribute{Tag: ipp.TagKeyword, Name: name, Values: list}
+}
+
+func ippReqName(name, value string) ipp.Attribute {
+	return ipp.Attribute{Tag: ipp.TagNameWithoutLanguage, Name: name, Values: [][]byte{[]byte(value)}}
+}
+
+func ippReqInteger(name string, v int32) ipp.Attribute {
+	b := make([]byte, 4)
+	binary.BigEndian.PutUint32(b, uint32(v))
+	return ipp.Attribute{Tag: ipp.TagInteger, Name: name, Values: [][]byte{b}}
+}
+
+func ippReqBool(name string, v bool) ipp.Attribute {
+	b := byte(0)
+	if v {
+		b = 1
+	}
+	return ipp.Attribute{Tag: ipp.TagBoolean, Name: name, Values: [][]byte{{b}}}
+}
+
+func ippReqMime(name, value string) ipp.Attribute {
+	return ipp.Attribute{Tag: ipp.TagMimeMediaType, Name: name, Values: [][]byte{[]byte(value)}}
+}
+
+func ippReqURI(name, value string) ipp.Attribute {
+	return ipp.Attribute{Tag: ipp.TagURI, Name: name, Values: [][]byte{[]byte(value)}}
+}
+
+func ippGetPrinterRequest(reqID int32, requested ...string) *ipp.Request {
+	op := ippOpAttrs()
+	if len(requested) > 0 {
+		op = append(op, ippReqKeyword("requested-attributes", requested...))
+	}
+	return ippRequest(ipp.OpGetPrinterAttributes, reqID, ippGroup(ipp.DelimiterOperation, op...))
+}
+
+func ippPrintJobRequest(reqID int32, format string, jobAttrs ...ipp.Attribute) *ipp.Request {
+	op := ippOpAttrs()
+	if format != "" {
+		op = append(op, ippReqMime("document-format", format))
+	}
+	groups := []*ipp.Group{ippGroup(ipp.DelimiterOperation, op...)}
+	if len(jobAttrs) > 0 {
+		groups = append(groups, ippGroup(ipp.DelimiterJob, jobAttrs...))
+	}
+	return ippRequest(ipp.OpPrintJob, reqID, groups...)
+}
+
+func ippValidateJobRequest(reqID int32, format string, jobAttrs ...ipp.Attribute) *ipp.Request {
+	op := ippOpAttrs()
+	if format != "" {
+		op = append(op, ippReqMime("document-format", format))
+	}
+	groups := []*ipp.Group{ippGroup(ipp.DelimiterOperation, op...)}
+	if len(jobAttrs) > 0 {
+		groups = append(groups, ippGroup(ipp.DelimiterJob, jobAttrs...))
+	}
+	return ippRequest(ipp.OpValidateJob, reqID, groups...)
+}
+
+func ippCreateJobRequest(reqID int32, format string, jobAttrs ...ipp.Attribute) *ipp.Request {
+	op := ippOpAttrs()
+	if format != "" {
+		op = append(op, ippReqMime("document-format", format))
+	}
+	groups := []*ipp.Group{ippGroup(ipp.DelimiterOperation, op...)}
+	if len(jobAttrs) > 0 {
+		groups = append(groups, ippGroup(ipp.DelimiterJob, jobAttrs...))
+	}
+	return ippRequest(ipp.OpCreateJob, reqID, groups...)
+}
+
+func ippSendDocumentRequest(reqID int32, jobID int32, last bool, format string, jobAttrs ...ipp.Attribute) *ipp.Request {
+	op := ippOpAttrs(
+		ippReqInteger("job-id", jobID),
+		ippReqBool("last-document", last),
+	)
+	if format != "" {
+		op = append(op, ippReqMime("document-format", format))
+	}
+	groups := []*ipp.Group{ippGroup(ipp.DelimiterOperation, op...)}
+	if len(jobAttrs) > 0 {
+		groups = append(groups, ippGroup(ipp.DelimiterJob, jobAttrs...))
+	}
+	return ippRequest(ipp.OpSendDocument, reqID, groups...)
+}
+
+func ippGetJobRequest(reqID int32, jobID int32) *ipp.Request {
+	return ippRequest(ipp.OpGetJobAttributes, reqID,
+		ippGroup(ipp.DelimiterOperation, ippOpAttrs(ippReqInteger("job-id", jobID))...))
+}
+
+func ippGetJobsRequest(reqID int32, which string) *ipp.Request {
+	op := ippOpAttrs()
+	if which != "" {
+		op = append(op, ippReqKeyword("which-jobs", which))
+	}
+	return ippRequest(ipp.OpGetJobs, reqID, ippGroup(ipp.DelimiterOperation, op...))
+}
+
+func ippCancelJobRequest(reqID int32, jobID int32) *ipp.Request {
+	return ippRequest(ipp.OpCancelJob, reqID,
+		ippGroup(ipp.DelimiterOperation, ippOpAttrs(ippReqInteger("job-id", jobID))...))
+}
+
+func ippExpectStatus(t *testing.T, resp *ipp.Response, want ipp.StatusCode) {
+	t.Helper()
+	if resp.Status != want {
+		t.Fatalf("IPP status = 0x%04X, want 0x%04X", uint16(resp.Status), uint16(want))
+	}
+}
+
+func ippPrinterGroup(t *testing.T, resp *ipp.Response) *ipp.Group {
+	t.Helper()
+	g := resp.Group(ipp.DelimiterPrinter)
+	if g == nil {
+		t.Fatalf("response has no printer group (status 0x%04X)", uint16(resp.Status))
+	}
+	return g
+}
+
+func ippJobGroup(t *testing.T, resp *ipp.Response) *ipp.Group {
+	t.Helper()
+	g := resp.Group(ipp.DelimiterJob)
+	if g == nil {
+		t.Fatalf("response has no job group (status 0x%04X)", uint16(resp.Status))
+	}
+	return g
+}
+
+func ippJobGroups(resp *ipp.Response) []*ipp.Group {
+	var out []*ipp.Group
+	for _, g := range resp.Groups {
+		if g != nil && g.Tag == ipp.DelimiterJob {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+func ippResponseJobID(t *testing.T, resp *ipp.Response) int32 {
+	t.Helper()
+	v, ok := ippJobGroup(t, resp).Int("job-id")
+	if !ok {
+		t.Fatal("job group has no integer job-id")
+	}
+	return int32(v)
+}
+
+func ippResponseJobURI(t *testing.T, resp *ipp.Response) string {
+	t.Helper()
+	u, ok := ippJobGroup(t, resp).URI("job-uri")
+	if !ok {
+		t.Fatal("job group has no job-uri")
+	}
+	return u
+}
+
+// ippDo sends a request with no document and decodes the response.
+func ippDo(t *testing.T, e *testEnv, token string, req *ipp.Request) (*http.Response, []byte, *ipp.Response) {
+	t.Helper()
+	httpResp, body := ippPost(t, e, token, req, nil)
+	ippResp := ippReadResponse(t, body)
+	return httpResp, body, ippResp
+}
+
+// ippDoDoc sends a request with a document and decodes the response.
+func ippDoDoc(t *testing.T, e *testEnv, token string, req *ipp.Request, doc []byte) (*http.Response, []byte, *ipp.Response) {
+	t.Helper()
+	httpResp, body := ippPost(t, e, token, req, doc)
+	ippResp := ippReadResponse(t, body)
+	return httpResp, body, ippResp
+}
+
+// ippPrintJob submits a PDF with Print-Job and returns the IPP job-id.
+func ippPrintJob(t *testing.T, e *testEnv, token string, reqID int32, pdf []byte, jobAttrs ...ipp.Attribute) int32 {
+	t.Helper()
+	_, _, resp := ippDoDoc(t, e, token, ippPrintJobRequest(reqID, "application/pdf", jobAttrs...), pdf)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	return ippResponseJobID(t, resp)
+}
+
+func (e *testEnv) ippJobs() []JobRecord {
+	e.t.Helper()
+	e.svc.mu.Lock()
+	defer e.svc.mu.Unlock()
+	out := make([]JobRecord, 0, len(e.svc.jobs))
+	for _, j := range e.svc.jobs {
+		out = append(out, *j)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	return out
+}
+
+func (e *testEnv) ippJobByID(id int32) JobRecord {
+	e.t.Helper()
+	e.svc.ippMu.Lock()
+	recID, ok := e.svc.ippIDToRec[id]
+	e.svc.ippMu.Unlock()
+	if !ok {
+		e.t.Fatalf("no stored job for IPP job-id %d", id)
+	}
+	e.svc.mu.Lock()
+	defer e.svc.mu.Unlock()
+	j := e.svc.jobs[recID]
+	if j == nil {
+		e.t.Fatalf("job record %q is missing", recID)
+	}
+	return *j
+}
+
+func (e *testEnv) ippTempFiles() []string {
+	e.t.Helper()
+	entries, err := os.ReadDir(e.dir)
+	if err != nil {
+		e.t.Fatalf("ReadDir(data dir) error = %v", err)
+	}
+	var out []string
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasPrefix(entry.Name(), ippTempPrefix) {
+			out = append(out, entry.Name())
+		}
+	}
+	return out
+}
+
+func (e *testEnv) ippAssertNoTempFiles() {
+	e.t.Helper()
+	if temp := e.ippTempFiles(); len(temp) != 0 {
+		e.t.Fatalf("temporary document files left behind: %v", temp)
+	}
+}
+
+type ippStateSnapshot struct {
+	jobs    int
+	files   int
+	replays int
+	pending int
+	nextID  int32
+}
+
+func (e *testEnv) ippSnapshot() ippStateSnapshot {
+	e.t.Helper()
+	var snap ippStateSnapshot
+	e.svc.mu.Lock()
+	snap.jobs = len(e.svc.jobs)
+	e.svc.mu.Unlock()
+	snap.files = len(e.jobFiles())
+	e.svc.ippMu.Lock()
+	snap.replays = len(e.svc.ippReplays)
+	snap.pending = len(e.svc.ippPending)
+	snap.nextID = e.svc.ippNextJobID
+	e.svc.ippMu.Unlock()
+	return snap
+}
+
+func (e *testEnv) ippAssertSnapshotUnchanged(before ippStateSnapshot, what string) {
+	e.t.Helper()
+	after := e.ippSnapshot()
+	if after != before {
+		e.t.Fatalf("%s changed stored state: before %+v, after %+v", what, before, after)
+	}
+	e.ippAssertNoTempFiles()
+}
+
+func (e *testEnv) ippAssertNoStoredJob(what string) {
+	e.t.Helper()
+	if jobs := e.ippJobs(); len(jobs) != 0 {
+		e.t.Fatalf("%s stored %d jobs, want 0", what, len(jobs))
+	}
+	if files := e.jobFiles(); len(files) != 0 {
+		e.t.Fatalf("%s stored files %v, want none", what, files)
+	}
+	e.ippAssertNoTempFiles()
+}
+
+func ippSHA256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// --- PWG Raster fixtures ---------------------------------------------------
+
+func ippRasterHeader(colorSpace, width, height, resX, resY, bytesPerLine, bitsPerColor, bitsPerPixel, numColors, totalPages uint32) []byte {
+	h := make([]byte, 1796)
+	copy(h, "PwgRaster")
+	put := func(off int, v uint32) { binary.BigEndian.PutUint32(h[off:off+4], v) }
+	put(276, resX)
+	put(280, resY)
+	put(372, width)
+	put(376, height)
+	put(384, bitsPerColor)
+	put(388, bitsPerPixel)
+	put(392, bytesPerLine)
+	put(396, 0)
+	put(400, colorSpace)
+	put(420, numColors)
+	put(452, totalPages)
+	return h
+}
+
+func ippRasterTinySRGBPage(totalPages uint32) []byte {
+	h := ippRasterHeader(19, 1, 1, 72, 72, 3, 8, 24, 3, totalPages)
+	return append(h, 0x00, 0x00, 0x10, 0x20, 0x30)
+}
+
+func ippRasterTinySgrayPage(totalPages uint32) []byte {
+	h := ippRasterHeader(18, 1, 1, 72, 72, 1, 8, 8, 1, totalPages)
+	return append(h, 0x00, 0x00, 0x80)
+}
+
+func ippRasterStream(pages ...[]byte) []byte {
+	out := []byte("RaS2")
+	for _, p := range pages {
+		out = append(out, p...)
+	}
+	return out
+}
+
+// --- Tests -----------------------------------------------------------------
+
+func TestIPPAddressPageLinksBackToAdminAndNoStore(t *testing.T) {
+	env := newIPPEnv(t, nil)
+	adminCookie, adminCSRF := env.adminLogin()
+
+	resp, body := env.createAddress(adminCookie, adminCSRF, "member-001", "harbour-front")
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create address status = %d, want 201", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("create address Cache-Control = %q, want no-store", got)
+	}
+	if !strings.Contains(string(body), `<a href="/admin">`) {
+		t.Errorf("address page has no link back to /admin: %s", body)
+	}
+	if !strings.Contains(string(body), "Back to admin") {
+		t.Errorf("address page has no back link text: %s", body)
+	}
+	token := extractAddressToken(t, body)
+	rec := env.activeAddress("member-001", "harbour-front")
+	if rec == nil {
+		t.Fatal("address record not found")
+	}
+
+	resp, body = env.replaceAddress(adminCookie, adminCSRF, "member-001", rec.ID)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("replace address status = %d, want 201 (body %s)", resp.StatusCode, body)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("replace address Cache-Control = %q, want no-store", got)
+	}
+	if !strings.Contains(string(body), `<a href="/admin">`) {
+		t.Errorf("replaced address page has no link back to /admin: %s", body)
+	}
+	newToken := extractAddressToken(t, body)
+	if newToken == token {
+		t.Error("replace address kept the same token")
+	}
+}
+
+func TestIPPBadTokenIndistinguishable(t *testing.T) {
+	dir := t.TempDir()
+	env := newIPPEnvInDir(t, dir, nil)
+	adminCookie, adminCSRF := env.adminLogin()
+	_, activeToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-001", "harbour-front")
+	withdrawnID, withdrawnToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-002", "harbour-front")
+	resp, body := env.withdrawAddress(adminCookie, adminCSRF, "member-002", withdrawnID)
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("withdraw address status = %d, want 303 (body %s)", resp.StatusCode, body)
+	}
+
+	badTokens := []string{
+		strings.Repeat("a", 32),
+		strings.Repeat("0", 32),
+		withdrawnToken,
+		"nope",
+		"",
+		strings.Repeat("f", 64),
+	}
+	var firstBody []byte
+	for i, tok := range badTokens {
+		httpResp, respBody, ippResp := ippDo(t, env, tok, ippGetPrinterRequest(5))
+		if httpResp.StatusCode != http.StatusOK {
+			t.Errorf("bad token %d: HTTP status = %d, want 200", i, httpResp.StatusCode)
+		}
+		if ct := httpResp.Header.Get("Content-Type"); ct != "application/ipp" {
+			t.Errorf("bad token %d: Content-Type = %q, want application/ipp", i, ct)
+		}
+		ippExpectStatus(t, ippResp, ipp.StatusClientErrorNotAuthorized)
+		if ippResp.RequestID != 5 || ippResp.Version != (ipp.Version{Major: 1, Minor: 1}) {
+			t.Errorf("bad token %d: response version %d.%d id %d, want 1.1 id 5",
+				i, ippResp.Version.Major, ippResp.Version.Minor, ippResp.RequestID)
+		}
+		if len(ippResp.Groups) != 1 || ippResp.Groups[0].Tag != ipp.DelimiterOperation {
+			t.Errorf("bad token %d: groups = %d, want only the operation group", i, len(ippResp.Groups))
+		}
+		if i == 0 {
+			firstBody = respBody
+		} else if !bytes.Equal(firstBody, respBody) {
+			t.Errorf("bad token %d: response body differs from the unknown-token body", i)
+		}
+		if tok != "" && bytes.Contains(respBody, []byte(tok)) {
+			t.Errorf("bad token %d: response body echoes the token", i)
+		}
+	}
+	env.ippAssertNoStoredJob("bad tokens")
+	if snap := env.ippSnapshot(); snap.replays != 0 || snap.pending != 0 || snap.nextID != 1 {
+		t.Errorf("bad tokens changed IPP state: %+v", snap)
+	}
+
+	// A job sent to a bad token is refused the same way and stores nothing.
+	_, _, resp2 := ippDoDoc(t, env, strings.Repeat("a", 32), ippPrintJobRequest(6, "application/pdf"), makeTestPDF(1))
+	ippExpectStatus(t, resp2, ipp.StatusClientErrorNotAuthorized)
+	env.ippAssertNoStoredJob("Print-Job to unknown token")
+
+	// The active token still works.
+	_, _, okResp := ippDo(t, env, activeToken, ippGetPrinterRequest(7))
+	ippExpectStatus(t, okResp, ipp.StatusSuccessfulOK)
+	ippPrinterGroup(t, okResp)
+
+	// Addresses whose person or printer is no longer in the settings are
+	// refused exactly like an unknown token.
+	_, personGoneToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-002", "harbour-copy")
+	_, printerGoneToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-001", "harbour-copy")
+	env2 := newIPPEnvInDir(t, dir, func(cfg *Config) {
+		cfg.People = []string{"member-001"}
+		cfg.Printers = []protocol.Printer{
+			{ID: "harbour-front", Name: "Front office", Paper: []string{"A4", "A3"}, Color: true, Duplex: true, PDFDirect: true},
+		}
+		cfg.PrintPCs = []PrintPCConfig{
+			{ID: "harbour-front-pc", Printer: "harbour-front", TokenSHA256: protocol.HashToken(testPCFrontToken)},
+		}
+	})
+	_, unknownBody, unknownResp := ippDo(t, env2, strings.Repeat("a", 32), ippGetPrinterRequest(9))
+	ippExpectStatus(t, unknownResp, ipp.StatusClientErrorNotAuthorized)
+	for name, tok := range map[string]string{
+		"person removed":  personGoneToken,
+		"printer removed": printerGoneToken,
+	} {
+		_, respBody, ippResp := ippDo(t, env2, tok, ippGetPrinterRequest(9))
+		ippExpectStatus(t, ippResp, ipp.StatusClientErrorNotAuthorized)
+		if !bytes.Equal(respBody, unknownBody) {
+			t.Errorf("%s: response differs from the unknown-token response", name)
+		}
+		if bytes.Contains(respBody, []byte(tok)) {
+			t.Errorf("%s: response echoes the token", name)
+		}
+	}
+	_, _, stillOK := ippDo(t, env2, activeToken, ippGetPrinterRequest(9))
+	ippExpectStatus(t, stillOK, ipp.StatusSuccessfulOK)
+}
+
+// ippRequiredPrinterAttributeNames is the union of PWG 5100.14-2013 Table 6
+// (Required Printer Description Attributes), Table 8 (Required Job Template
+// Attributes) and the IPP Everywhere 1.1 job template additions.
+var ippRequiredPrinterAttributeNames = []string{
+	// PWG 5100.14 Table 6.
+	"charset-configured",
+	"charset-supported",
+	"color-supported",
+	"compression-supported",
+	"copies-default",
+	"copies-supported",
+	"document-format-default",
+	"document-format-supported",
+	"document-password-supported",
+	"feed-orientation-default",
+	"feed-orientation-supported",
+	"finishings-default",
+	"finishings-supported",
+	"generated-natural-language-supported",
+	"identify-actions-default",
+	"identify-actions-supported",
+	"ipp-features-supported",
+	"ipp-versions-supported",
+	"job-account-id-default",
+	"job-account-id-supported",
+	"job-accounting-user-id-default",
+	"job-accounting-user-id-supported",
+	"job-constraints-supported",
+	"job-creation-attributes-supported",
+	"job-ids-supported",
+	"job-password-supported",
+	"job-password-encryption-supported",
+	"job-preferred-attributes-supported",
+	"job-resolvers-supported",
+	"media-bottom-margin-supported",
+	"media-col-database",
+	"media-col-database.media-source-properties",
+	"media-col-default",
+	"media-col-ready",
+	"media-col-ready.media-source-properties",
+	"media-col-supported",
+	"media-default",
+	"media-left-margin-supported",
+	"media-ready",
+	"media-right-margin-supported",
+	"media-size-supported",
+	"media-source-supported",
+	"media-supported",
+	"media-top-margin-supported",
+	"media-type-supported",
+	"multiple-document-jobs-supported",
+	"multiple-operation-timeout",
+	"multiple-operation-timeout-action",
+	"natural-language-configured",
+	"operations-supported",
+	"orientation-requested-default",
+	"orientation-requested-supported",
+	"output-bin-default",
+	"output-bin-supported",
+	"overrides-supported",
+	"page-ranges-supported",
+	"pages-per-minute",
+	"pages-per-minute-color",
+	"print-color-mode-default",
+	"print-color-mode-supported",
+	"print-content-optimize-default",
+	"print-content-optimize-supported",
+	"print-rendering-intent-default",
+	"print-rendering-intent-supported",
+	"print-quality-default",
+	"print-quality-supported",
+	"printer-alert",
+	"printer-alert-description",
+	"printer-charge-info",
+	"printer-charge-info-uri",
+	"printer-config-change-date-time",
+	"printer-config-change-time",
+	"printer-device-id",
+	"printer-geo-location",
+	"printer-get-attributes-supported",
+	"printer-icc-profiles",
+	"printer-icons",
+	"printer-info",
+	"printer-is-accepting-jobs",
+	"printer-location",
+	"printer-make-and-model",
+	"printer-mandatory-job-attributes",
+	"printer-more-info",
+	"printer-name",
+	"printer-organization",
+	"printer-organizational-unit",
+	"printer-resolution-default",
+	"printer-resolution-supported",
+	"printer-state",
+	"printer-state-change-date-time",
+	"printer-state-change-time",
+	"printer-state-message",
+	"printer-state-reasons",
+	"printer-supply",
+	"printer-supply-description",
+	"printer-supply-info-uri",
+	"printer-up-time",
+	"printer-uri-supported",
+	"printer-uuid",
+	"pwg-raster-document-resolution-supported",
+	"pwg-raster-document-sheet-back",
+	"pwg-raster-document-type-supported",
+	"queued-job-count",
+	"sides-default",
+	"sides-supported",
+	"uri-security-supported",
+	"uri-authentication-supported",
+	"which-jobs-supported",
+	// PWG 5100.14 Table 8 job template attributes.
+	"media-col.media-bottom-margin",
+	"media-col.media-left-margin",
+	"media-col.media-right-margin",
+	"media-col.media-size",
+	"media-col.media-source",
+	"media-col.media-top-margin",
+	"media-col.media-type",
+	"multiple-document-handling-default",
+	"multiple-document-handling-supported",
+	// IPP Everywhere 1.1 additions.
+	"job-hold-until-default",
+	"job-hold-until-supported",
+	"job-priority-default",
+	"job-priority-supported",
+	"job-sheets-default",
+	"job-sheets-supported",
+	"number-up-default",
+	"number-up-supported",
+	"print-scaling-default",
+	"print-scaling-supported",
+	"pdl-override-supported",
+	"printer-current-time",
+	"multiple-operation-time-out",
+}
+
+func ippStringsAttr(t *testing.T, g *ipp.Group, name string) []string {
+	t.Helper()
+	a := g.Get(name)
+	if a == nil {
+		t.Fatalf("printer group has no %s", name)
+	}
+	vals, ok := a.Strings()
+	if !ok {
+		t.Fatalf("%s is not a string-like attribute", name)
+	}
+	return vals
+}
+
+func ippContainsString(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestIPPGetPrinterAttributes(t *testing.T) {
+	env, clock := newIPPClockEnv(t, nil)
+	token := env.ippNewAddress("member-001", "harbour-front")
+	monoToken := env.ippNewAddress("member-001", "harbour-copy")
+	basePrinterURI := "https://prints.harbour-house.example/print/" + token
+
+	httpResp, _, resp := ippDo(t, env, token, ippGetPrinterRequest(1))
+	if httpResp.StatusCode != http.StatusOK {
+		t.Fatalf("Get-Printer-Attributes HTTP status = %d, want 200", httpResp.StatusCode)
+	}
+	if ct := httpResp.Header.Get("Content-Type"); ct != "application/ipp" {
+		t.Errorf("Content-Type = %q, want application/ipp", ct)
+	}
+	if cc := httpResp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", cc)
+	}
+	if nosniff := httpResp.Header.Get("X-Content-Type-Options"); nosniff != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %q, want nosniff", nosniff)
+	}
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if resp.Version != (ipp.Version{Major: 1, Minor: 1}) || resp.RequestID != 1 {
+		t.Errorf("response version %d.%d id %d, want 1.1 id 1", resp.Version.Major, resp.Version.Minor, resp.RequestID)
+	}
+	op := resp.Group(ipp.DelimiterOperation)
+	if op == nil {
+		t.Fatal("response has no operation group")
+	}
+	if v, ok := op.Charset("attributes-charset"); !ok || v != "utf-8" {
+		t.Errorf("attributes-charset = (%q, %v), want (utf-8, true)", v, ok)
+	}
+	if v, ok := op.Get("attributes-natural-language").StringValue(); !ok || v != "en" {
+		t.Errorf("attributes-natural-language = (%q, %v), want (en, true)", v, ok)
+	}
+
+	g := ippPrinterGroup(t, resp)
+	mediaColMembers := map[string]bool{}
+	for _, name := range ippRequiredPrinterAttributeNames {
+		if member, ok := strings.CutPrefix(name, "media-col."); ok {
+			// Table 8 names media-col members in dotted form; they live
+			// inside media-col-supported and the media-col collections.
+			mediaColMembers[member] = true
+			continue
+		}
+		if g.Get(name) == nil {
+			t.Errorf("Get-Printer-Attributes is missing required attribute %q", name)
+		}
+	}
+
+	if v, ok := g.Charset("charset-configured"); !ok || v != "utf-8" {
+		t.Errorf("charset-configured = (%q, %v), want utf-8", v, ok)
+	}
+	if v, ok := g.Charset("charset-supported"); !ok || v != "utf-8" {
+		t.Errorf("charset-supported = (%q, %v), want utf-8", v, ok)
+	}
+	if v, ok := g.Get("natural-language-configured").StringValue(); !ok || v != "en" {
+		t.Errorf("natural-language-configured = (%q, %v), want en", v, ok)
+	}
+	if v, ok := g.Get("generated-natural-language-supported").StringValue(); !ok || v != "en" {
+		t.Errorf("generated-natural-language-supported = (%q, %v), want en", v, ok)
+	}
+	if v, ok := g.Bool("color-supported"); !ok || !v {
+		t.Errorf("color-supported = (%v, %v), want true", v, ok)
+	}
+	if v, ok := g.MimeMediaType("document-format-default"); !ok || v != "application/pdf" {
+		t.Errorf("document-format-default = (%q, %v), want application/pdf", v, ok)
+	}
+	formats := ippStringsAttr(t, g, "document-format-supported")
+	if !ippContainsString(formats, "application/pdf") || !ippContainsString(formats, "image/pwg-raster") {
+		t.Errorf("document-format-supported = %v, want application/pdf and image/pwg-raster", formats)
+	}
+	rasterTypes := ippStringsAttr(t, g, "pwg-raster-document-type-supported")
+	for _, want := range []string{"sgray_8", "srgb_8", "cmyk_8"} {
+		if !ippContainsString(rasterTypes, want) {
+			t.Errorf("pwg-raster-document-type-supported = %v, missing %q", rasterTypes, want)
+		}
+	}
+	if v, ok := g.Keyword("pwg-raster-document-sheet-back"); !ok || v != "normal" {
+		t.Errorf("pwg-raster-document-sheet-back = (%q, %v), want normal", v, ok)
+	}
+	if v, ok := g.Int("copies-default"); !ok || v != 1 {
+		t.Errorf("copies-default = (%d, %v), want 1", v, ok)
+	}
+	copiesRange := g.Get("copies-supported")
+	if copiesRange == nil || copiesRange.Tag != ipp.TagRangeOfInteger || len(copiesRange.Raw()) != 8 {
+		t.Fatalf("copies-supported = %+v, want rangeOfInteger of 8 bytes", copiesRange)
+	}
+	lo := int32(binary.BigEndian.Uint32(copiesRange.Raw()[0:4]))
+	hi := int32(binary.BigEndian.Uint32(copiesRange.Raw()[4:8]))
+	if lo != 1 || hi != protocol.MaxCopies {
+		t.Errorf("copies-supported = %d..%d, want 1..%d", lo, hi, protocol.MaxCopies)
+	}
+	sides := ippStringsAttr(t, g, "sides-supported")
+	if !ippContainsString(sides, "one-sided") || !ippContainsString(sides, "two-sided-long-edge") {
+		t.Errorf("sides-supported = %v, want one-sided and two-sided-long-edge", sides)
+	}
+	if v, ok := g.Keyword("sides-default"); !ok || v != "one-sided" {
+		t.Errorf("sides-default = (%q, %v), want one-sided", v, ok)
+	}
+	colorModes := ippStringsAttr(t, g, "print-color-mode-supported")
+	for _, want := range []string{"auto", "color", "monochrome"} {
+		if !ippContainsString(colorModes, want) {
+			t.Errorf("print-color-mode-supported = %v, missing %q", colorModes, want)
+		}
+	}
+	if v, ok := g.Keyword("print-color-mode-default"); !ok || v != "color" {
+		t.Errorf("print-color-mode-default = (%q, %v), want color", v, ok)
+	}
+	media := ippStringsAttr(t, g, "media-supported")
+	if !ippContainsString(media, "A4") || !ippContainsString(media, "A3") {
+		t.Errorf("media-supported = %v, want A4 and A3", media)
+	}
+	if v, ok := g.Keyword("media-default"); !ok || v != "A4" {
+		t.Errorf("media-default = (%q, %v), want A4", v, ok)
+	}
+	colSupported := ippStringsAttr(t, g, "media-col-supported")
+	for member := range mediaColMembers {
+		if !ippContainsString(colSupported, member) {
+			t.Errorf("media-col-supported = %v, missing required member %q", colSupported, member)
+		}
+	}
+	colDefault := g.Get("media-col-default")
+	if colDefault == nil || colDefault.Tag != ipp.TagBegCollection {
+		t.Fatalf("media-col-default = %+v, want collection", colDefault)
+	}
+	if paper, ok := parseMediaColPaper(colDefault.Raw()); !ok || paper != "A4" {
+		t.Errorf("media-col-default paper = (%q, %v), want A4", paper, ok)
+	}
+	defaultMembers, ok := parseIPPCollection(colDefault.Raw())
+	if !ok {
+		t.Fatalf("media-col-default is not a parsable collection")
+	}
+	defaultMemberNames := map[string]bool{}
+	for _, m := range defaultMembers {
+		defaultMemberNames[m.name] = true
+	}
+	for _, member := range []string{"media-size", "media-source", "media-type"} {
+		if !defaultMemberNames[member] {
+			t.Errorf("media-col-default members = %v, missing %q", defaultMemberNames, member)
+		}
+	}
+	colDB := g.Get("media-col-database")
+	if colDB == nil || colDB.Tag != ipp.TagBegCollection || len(colDB.Values) != 2 {
+		t.Fatalf("media-col-database = %+v, want 2 collection values", colDB)
+	}
+	var dbPapers []string
+	for _, body := range colDB.Values {
+		paper, ok := parseMediaColPaper(body)
+		if !ok {
+			t.Errorf("media-col-database value is not a media-col we can read")
+			continue
+		}
+		dbPapers = append(dbPapers, paper)
+	}
+	if !ippContainsString(dbPapers, "A4") || !ippContainsString(dbPapers, "A3") {
+		t.Errorf("media-col-database papers = %v, want A4 and A3", dbPapers)
+	}
+	sizeSupported := g.Get("media-size-supported")
+	if sizeSupported == nil || sizeSupported.Tag != ipp.TagBegCollection || len(sizeSupported.Values) != 2 {
+		t.Fatalf("media-size-supported = %+v, want 2 collection values", sizeSupported)
+	}
+	for _, body := range sizeSupported.Values {
+		members, ok := parseIPPCollection(body)
+		if !ok {
+			t.Fatalf("media-size-supported value does not parse")
+		}
+		seen := map[string]int32{}
+		for _, m := range members {
+			if len(m.val) == 4 {
+				seen[m.name] = int32(binary.BigEndian.Uint32(m.val))
+			}
+		}
+		if _, ok := paperFromDimensions(seen["x-dimension"], seen["y-dimension"]); !ok {
+			t.Errorf("media-size-supported value = %v, want A4 or A3 dimensions", seen)
+		}
+	}
+	opsAttr := g.Get("operations-supported")
+	if opsAttr == nil {
+		t.Fatal("operations-supported is missing")
+	}
+	ops, ok := opsAttr.Enums()
+	if !ok {
+		t.Fatal("operations-supported is not an enum list")
+	}
+	for _, want := range []int{0x0002, 0x0004, 0x0005, 0x0006, 0x0008, 0x0009, 0x000A, 0x000B} {
+		found := false
+		for _, got := range ops {
+			if got == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("operations-supported = %v, missing 0x%04X", ops, want)
+		}
+	}
+	if v := ippStringsAttr(t, g, "ipp-versions-supported"); !ippContainsString(v, "1.1") || !ippContainsString(v, "2.0") {
+		t.Errorf("ipp-versions-supported = %v, want 1.1 and 2.0", v)
+	}
+	which := ippStringsAttr(t, g, "which-jobs-supported")
+	for _, want := range []string{"completed", "not-completed", "all"} {
+		if !ippContainsString(which, want) {
+			t.Errorf("which-jobs-supported = %v, missing %q", which, want)
+		}
+	}
+	if v, ok := g.Get("printer-name").StringValue(); !ok || v != "Front office" {
+		t.Errorf("printer-name = (%q, %v), want Front office", v, ok)
+	}
+	if v, ok := g.Text("printer-info"); !ok || v != "Front office" {
+		t.Errorf("printer-info = (%q, %v), want Front office", v, ok)
+	}
+	if v, ok := g.Bool("printer-is-accepting-jobs"); !ok || !v {
+		t.Errorf("printer-is-accepting-jobs = (%v, %v), want true", v, ok)
+	}
+	if v, ok := g.Enum("printer-state"); !ok || v != 3 {
+		t.Errorf("printer-state = (%d, %v), want 3 (idle)", v, ok)
+	}
+	if v, ok := g.Keyword("printer-state-reasons"); !ok || v != "none" {
+		t.Errorf("printer-state-reasons = (%q, %v), want none", v, ok)
+	}
+	if v, ok := g.URI("printer-uri-supported"); !ok || v != basePrinterURI {
+		t.Errorf("printer-uri-supported = (%q, %v), want %q", v, ok, basePrinterURI)
+	}
+	if v, ok := g.URI("printer-uuid"); !ok || !strings.HasPrefix(v, "urn:uuid:") || len(v) != len("urn:uuid:")+36 {
+		t.Errorf("printer-uuid = (%q, %v), want urn:uuid with 36 hex groups", v, ok)
+	}
+	if v, ok := g.Int("printer-up-time"); !ok || v < 0 {
+		t.Errorf("printer-up-time = (%d, %v), want non-negative", v, ok)
+	}
+	if v, ok := g.Int("queued-job-count"); !ok || v != 0 {
+		t.Errorf("queued-job-count = (%d, %v), want 0", v, ok)
+	}
+	if v, ok := g.Int("pages-per-minute-color"); !ok || v != 1 {
+		t.Errorf("pages-per-minute-color = (%d, %v), want 1 on a color printer", v, ok)
+	}
+	if a := g.Get("printer-current-time"); a == nil || a.Tag != ipp.TagDateTime || len(a.Raw()) != 11 {
+		t.Errorf("printer-current-time = %+v, want an 11-byte dateTime", a)
+	}
+
+	// A monochrome single-sided A4 printer advertises only what it can do.
+	_, _, monoResp := ippDo(t, env, monoToken, ippGetPrinterRequest(2))
+	ippExpectStatus(t, monoResp, ipp.StatusSuccessfulOK)
+	mono := ippPrinterGroup(t, monoResp)
+	if v, ok := mono.Bool("color-supported"); !ok || v {
+		t.Errorf("mono color-supported = (%v, %v), want false", v, ok)
+	}
+	monoColor := ippStringsAttr(t, mono, "print-color-mode-supported")
+	if ippContainsString(monoColor, "color") {
+		t.Errorf("mono print-color-mode-supported = %v, must not offer color", monoColor)
+	}
+	if !ippContainsString(monoColor, "monochrome") || !ippContainsString(monoColor, "auto") {
+		t.Errorf("mono print-color-mode-supported = %v, want auto and monochrome", monoColor)
+	}
+	if v, ok := mono.Keyword("print-color-mode-default"); !ok || v != "monochrome" {
+		t.Errorf("mono print-color-mode-default = (%q, %v), want monochrome", v, ok)
+	}
+	monoSides := ippStringsAttr(t, mono, "sides-supported")
+	if len(monoSides) != 1 || monoSides[0] != "one-sided" {
+		t.Errorf("mono sides-supported = %v, want only one-sided", monoSides)
+	}
+	if v, ok := mono.Keyword("sides-default"); !ok || v != "one-sided" {
+		t.Errorf("mono sides-default = (%q, %v), want one-sided", v, ok)
+	}
+	monoTypes := ippStringsAttr(t, mono, "pwg-raster-document-type-supported")
+	if ippContainsString(monoTypes, "cmyk_8") {
+		t.Errorf("mono pwg-raster-document-type-supported = %v, must not offer cmyk_8", monoTypes)
+	}
+	if !ippContainsString(monoTypes, "sgray_8") || !ippContainsString(monoTypes, "srgb_8") {
+		t.Errorf("mono pwg-raster-document-type-supported = %v, want sgray_8 and srgb_8", monoTypes)
+	}
+	if monoMedia := ippStringsAttr(t, mono, "media-supported"); len(monoMedia) != 1 || monoMedia[0] != "A4" {
+		t.Errorf("mono media-supported = %v, want only A4", monoMedia)
+	}
+	if v, ok := mono.Int("pages-per-minute-color"); !ok || v != 0 {
+		t.Errorf("mono pages-per-minute-color = (%d, %v), want 0", v, ok)
+	}
+
+	// requested-attributes: individual names.
+	_, _, subResp := ippDo(t, env, token, ippGetPrinterRequest(3, "printer-name", "queued-job-count"))
+	ippExpectStatus(t, subResp, ipp.StatusSuccessfulOK)
+	sub := ippPrinterGroup(t, subResp)
+	if len(sub.Attributes) != 2 || sub.Get("printer-name") == nil || sub.Get("queued-job-count") == nil {
+		t.Errorf("requested two names returned %d attributes: %+v", len(sub.Attributes), sub.Attributes)
+	}
+
+	// printer-description excludes job template attributes.
+	_, _, descResp := ippDo(t, env, token, ippGetPrinterRequest(4, "printer-description"))
+	ippExpectStatus(t, descResp, ipp.StatusSuccessfulOK)
+	desc := ippPrinterGroup(t, descResp)
+	if desc.Get("printer-name") == nil || desc.Get("color-supported") == nil || desc.Get("operations-supported") == nil {
+		t.Error("printer-description is missing printer description attributes")
+	}
+	for _, name := range []string{"copies-default", "copies-supported", "sides-default", "sides-supported", "media-default", "media-supported", "media-col-default", "print-color-mode-default"} {
+		if desc.Get(name) != nil {
+			t.Errorf("printer-description includes job template attribute %q", name)
+		}
+	}
+
+	// job-template excludes printer description attributes.
+	_, _, tmplResp := ippDo(t, env, token, ippGetPrinterRequest(5, "job-template"))
+	ippExpectStatus(t, tmplResp, ipp.StatusSuccessfulOK)
+	tmpl := ippPrinterGroup(t, tmplResp)
+	for _, name := range []string{"copies-default", "copies-supported", "sides-default", "sides-supported", "media-default", "media-supported", "media-col-default", "print-color-mode-default", "print-color-mode-supported"} {
+		if tmpl.Get(name) == nil {
+			t.Errorf("job-template is missing %q", name)
+		}
+	}
+	for _, name := range []string{"printer-name", "color-supported", "operations-supported", "queued-job-count", "document-format-default"} {
+		if tmpl.Get(name) != nil {
+			t.Errorf("job-template includes printer description attribute %q", name)
+		}
+	}
+
+	// all returns the full set.
+	_, _, allResp := ippDo(t, env, token, ippGetPrinterRequest(6, "all"))
+	ippExpectStatus(t, allResp, ipp.StatusSuccessfulOK)
+	all := ippPrinterGroup(t, allResp)
+	if len(all.Attributes) != len(g.Attributes) {
+		t.Errorf("requested-attributes=all returned %d attributes, want %d", len(all.Attributes), len(g.Attributes))
+	}
+
+	// A mix of a group name and an individual name.
+	_, _, mixResp := ippDo(t, env, token, ippGetPrinterRequest(7, "printer-description", "printer-name", "copies-default"))
+	ippExpectStatus(t, mixResp, ipp.StatusSuccessfulOK)
+	mix := ippPrinterGroup(t, mixResp)
+	if mix.Get("printer-name") == nil || mix.Get("copies-default") == nil || mix.Get("color-supported") == nil {
+		t.Error("mixed requested-attributes is missing attributes")
+	}
+
+	// Unknown requested name yields an empty printer group, not an error.
+	_, _, noneResp := ippDo(t, env, token, ippGetPrinterRequest(8, "no-such-attribute"))
+	ippExpectStatus(t, noneResp, ipp.StatusSuccessfulOK)
+	if none := ippPrinterGroup(t, noneResp); len(none.Attributes) != 0 {
+		t.Errorf("unknown requested-attributes returned %d attributes, want 0", len(none.Attributes))
+	}
+
+	// A requested-attributes value with the wrong syntax is a bad request.
+	badReq := ippRequest(ipp.OpGetPrinterAttributes, 9, ippGroup(ipp.DelimiterOperation,
+		ippOpAttrs(ippReqInteger("requested-attributes", 1))...))
+	_, _, badResp := ippDo(t, env, token, badReq)
+	ippExpectStatus(t, badResp, ipp.StatusClientErrorBadRequest)
+
+	// queued-job-count counts this person's jobs on this printer only.
+	clock.Tick(2 * time.Minute)
+	ippPrintJob(t, env, token, 20, makeTestPDF(1))
+	clock.Tick(2 * time.Minute)
+	ippPrintJob(t, env, token, 21, makeTestPDF(1))
+	clock.Tick(2 * time.Minute)
+	otherToken := env.ippNewAddress("member-002", "harbour-front")
+	ippPrintJob(t, env, otherToken, 22, makeTestPDF(1))
+	clock.Tick(2 * time.Minute)
+	ippPrintJob(t, env, monoToken, 23, makeTestPDF(1))
+
+	_, _, countResp := ippDo(t, env, token, ippGetPrinterRequest(24, "queued-job-count"))
+	ippExpectStatus(t, countResp, ipp.StatusSuccessfulOK)
+	if v, ok := ippPrinterGroup(t, countResp).Int("queued-job-count"); !ok || v != 2 {
+		t.Errorf("queued-job-count for member-001 on harbour-front = (%d, %v), want 2", v, ok)
+	}
+	_, _, countResp = ippDo(t, env, otherToken, ippGetPrinterRequest(25, "queued-job-count"))
+	if v, ok := ippPrinterGroup(t, countResp).Int("queued-job-count"); !ok || v != 1 {
+		t.Errorf("queued-job-count for member-002 on harbour-front = (%d, %v), want 1", v, ok)
+	}
+	_, _, countResp = ippDo(t, env, monoToken, ippGetPrinterRequest(26, "queued-job-count"))
+	if v, ok := ippPrinterGroup(t, countResp).Int("queued-job-count"); !ok || v != 1 {
+		t.Errorf("queued-job-count for member-001 on harbour-copy = (%d, %v), want 1", v, ok)
+	}
+	env.ippAssertNoTempFiles()
+}
+
+func ippExpectDocStatus(t *testing.T, env *testEnv, token string, req *ipp.Request, doc []byte, want ipp.StatusCode) []byte {
+	t.Helper()
+	httpResp, body, resp := ippDoDoc(t, env, token, req, doc)
+	if httpResp.StatusCode != http.StatusOK {
+		t.Fatalf("IPP request HTTP status = %d, want 200", httpResp.StatusCode)
+	}
+	if ct := httpResp.Header.Get("Content-Type"); ct != "application/ipp" {
+		t.Errorf("Content-Type = %q, want application/ipp", ct)
+	}
+	if cc := httpResp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", cc)
+	}
+	ippExpectStatus(t, resp, want)
+	if token != "" && bytes.Contains(body, []byte(token)) {
+		t.Errorf("IPP response body echoes the address token")
+	}
+	return body
+}
+
+func TestIPPPrintJobPDFAndOptions(t *testing.T) {
+	env, clock := newIPPClockEnv(t, nil)
+	token := env.ippNewAddress("member-001", "harbour-front")
+	monoToken := env.ippNewAddress("member-001", "harbour-copy")
+	printerURI := "https://prints.harbour-house.example/print/" + token
+	pdf := makeTestPDF(2)
+
+	// Rate-limit bookkeeping for this test: tick the clock whenever a batch of
+	// eight job requests has been sent, so the one-minute window never fills
+	// up unless a test asks for it.
+	sent := 0
+	rateSafe := func() {
+		if sent >= 8 {
+			clock.Tick(2 * time.Minute)
+			sent = 0
+		}
+		sent++
+	}
+
+	// Default format is application/pdf, and with no job template attributes
+	// the printer defaults apply: A4, 1 copy, the printer's colour default,
+	// one-sided.
+	rateSafe()
+	httpResp, body, resp := ippDoDoc(t, env, token, ippPrintJobRequest(1, ""), pdf)
+	if httpResp.StatusCode != http.StatusOK {
+		t.Fatalf("Print-Job HTTP status = %d, want 200", httpResp.StatusCode)
+	}
+	if ct := httpResp.Header.Get("Content-Type"); ct != "application/ipp" {
+		t.Errorf("Print-Job Content-Type = %q, want application/ipp", ct)
+	}
+	if cc := httpResp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("Print-Job Cache-Control = %q, want no-store", cc)
+	}
+	if nosniff := httpResp.Header.Get("X-Content-Type-Options"); nosniff != "nosniff" {
+		t.Errorf("Print-Job X-Content-Type-Options = %q, want nosniff", nosniff)
+	}
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if resp.Version != (ipp.Version{Major: 1, Minor: 1}) || resp.RequestID != 1 {
+		t.Errorf("response version %d.%d id %d, want 1.1 id 1", resp.Version.Major, resp.Version.Minor, resp.RequestID)
+	}
+	if bytes.Contains(body, []byte(token)) {
+		t.Error("Print-Job response echoes the address token")
+	}
+	jobID := ippResponseJobID(t, resp)
+	if jobID != 1 {
+		t.Errorf("first job-id = %d, want 1", jobID)
+	}
+	if uri := ippResponseJobURI(t, resp); uri != printerURI+"/1" {
+		t.Errorf("first job-uri = %q, want %q", uri, printerURI+"/1")
+	}
+	jg := ippJobGroup(t, resp)
+	if st, ok := jg.Enum("job-state"); !ok || st != 3 {
+		t.Errorf("Print-Job job-state = (%d, %v), want 3 (pending)", st, ok)
+	}
+	if reasons, ok := jg.Keyword("job-state-reasons"); !ok || reasons != "none" {
+		t.Errorf("Print-Job job-state-reasons = (%q, %v), want none", reasons, ok)
+	}
+
+	j := env.ippJobByID(1)
+	wantOpts := protocol.Options{Paper: protocol.PaperA4, Copies: 1, Color: true}
+	if j.Options != wantOpts {
+		t.Errorf("stored options = %+v, want %+v", j.Options, wantOpts)
+	}
+	if j.Person != "member-001" || j.Printer != "harbour-front" {
+		t.Errorf("stored job owner/printer = %q/%q, want member-001/harbour-front", j.Person, j.Printer)
+	}
+	if j.Pages != 2 || j.TotalPages != 2 {
+		t.Errorf("stored pages = %d total %d, want 2/2", j.Pages, j.TotalPages)
+	}
+	if j.State != protocol.StateQueued {
+		t.Errorf("stored state = %q, want queued", j.State)
+	}
+	if j.Detail != "" {
+		t.Errorf("stored detail = %q, want empty", j.Detail)
+	}
+	if j.Size != int64(len(pdf)) || j.SHA256 != ippSHA256Hex(pdf) {
+		t.Errorf("stored size/sha = %d/%s, want %d/%s", j.Size, j.SHA256, len(pdf), ippSHA256Hex(pdf))
+	}
+	files := env.jobFiles()
+	if len(files) != 1 {
+		t.Fatalf("stored job files = %v, want 1", files)
+	}
+	blob, err := os.ReadFile(filepath.Join(env.dir, "files", j.FileID+".pdf"))
+	if err != nil {
+		t.Fatalf("read stored blob error = %v", err)
+	}
+	if !bytes.Equal(blob, pdf) {
+		t.Error("stored blob does not match the sent PDF")
+	}
+	env.ippAssertNoTempFiles()
+
+	// job-name and document-name are ignored: never stored, echoed or logged.
+	const (
+		markerName = "Harbour-House-private-file-name.pdf"
+		markerDoc  = "Harbour-House-private-document-marker"
+	)
+	rateSafe()
+	_, body, resp = ippDoDoc(t, env, token, ippPrintJobRequest(2, "application/pdf",
+		ippReqName("job-name", markerName),
+		ippReqName("document-name", markerName),
+	), pdf)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if bytes.Contains(body, []byte(markerName)) {
+		t.Error("Print-Job response echoes the document name")
+	}
+	if ippResponseJobID(t, resp) != 2 {
+		t.Errorf("second job-id = %d, want 2", ippResponseJobID(t, resp))
+	}
+	j = env.ippJobByID(2)
+	if j.Options != wantOpts || j.Pages != 2 {
+		t.Errorf("job with job-name stored %+v pages %d, want defaults", j.Options, j.Pages)
+	}
+
+	// Explicit job template attributes.
+	rateSafe()
+	_, _, resp = ippDoDoc(t, env, token, ippPrintJobRequest(3, "application/pdf",
+		ippReqInteger("copies", 3),
+		ippReqKeyword("sides", "two-sided-long-edge"),
+		ippReqKeyword("print-color-mode", "monochrome"),
+		ippReqKeyword("media", "A3"),
+	), makeTestPDF(1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if got := ippResponseJobID(t, resp); got != 3 {
+		t.Errorf("third job-id = %d, want 3", got)
+	}
+	j = env.ippJobByID(3)
+	wantOpts = protocol.Options{Paper: protocol.PaperA3, Copies: 3, Color: false, Duplex: true}
+	if j.Options != wantOpts {
+		t.Errorf("explicit options = %+v, want %+v", j.Options, wantOpts)
+	}
+	if j.Pages != 1 || j.TotalPages != 3 {
+		t.Errorf("explicit job pages = %d total %d, want 1/3", j.Pages, j.TotalPages)
+	}
+
+	// media-col with a media-size-name keyword.
+	rateSafe()
+	colName := ippCollectionBody(
+		ippCollectionMember(ipp.TagKeyword, "media-size-name", []byte("iso_a3_297x420mm")),
+	)
+	_, _, resp = ippDoDoc(t, env, token, ippPrintJobRequest(4, "application/pdf",
+		ippReqKeyword("print-color-mode", "auto"),
+		ipp.Attribute{Tag: ipp.TagBegCollection, Name: "media-col", Values: [][]byte{colName}},
+	), makeTestPDF(1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	j = env.ippJobByID(ippResponseJobID(t, resp))
+	wantOpts = protocol.Options{Paper: protocol.PaperA3, Copies: 1, Color: true}
+	if j.Options != wantOpts {
+		t.Errorf("media-col name options = %+v, want %+v", j.Options, wantOpts)
+	}
+
+	// media-col with explicit A4 dimensions.
+	rateSafe()
+	colDims := ippMediaSizeBody(protocol.PaperA4)
+	_, _, resp = ippDoDoc(t, env, token, ippPrintJobRequest(5, "application/pdf",
+		ipp.Attribute{Tag: ipp.TagBegCollection, Name: "media-col", Values: [][]byte{
+			ippCollectionBody(ippCollectionMemberCollection("media-size", colDims)),
+		}},
+	), makeTestPDF(1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	j = env.ippJobByID(ippResponseJobID(t, resp))
+	wantOpts = protocol.Options{Paper: protocol.PaperA4, Copies: 1, Color: true}
+	if j.Options != wantOpts {
+		t.Errorf("media-col dimensions options = %+v, want %+v", j.Options, wantOpts)
+	}
+
+	// Explicit one-sided and colour on a duplex colour printer.
+	rateSafe()
+	_, _, resp = ippDoDoc(t, env, token, ippPrintJobRequest(6, "application/pdf",
+		ippReqKeyword("sides", "one-sided"),
+		ippReqKeyword("print-color-mode", "color"),
+	), makeTestPDF(1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	j = env.ippJobByID(ippResponseJobID(t, resp))
+	wantOpts = protocol.Options{Paper: protocol.PaperA4, Copies: 1, Color: true}
+	if j.Options != wantOpts {
+		t.Errorf("one-sided colour options = %+v, want %+v", j.Options, wantOpts)
+	}
+
+	// A document carrying a marker in its bytes must never appear in logs.
+	rateSafe()
+	markerPDF := append(makeTestPDF(1), []byte("\n%"+markerDoc+"\n")...)
+	_, _, resp = ippDoDoc(t, env, token, ippPrintJobRequest(7, "application/pdf"), markerPDF)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	// The marker PDF parses with the same page count as the plain one.
+	if j := env.ippJobByID(ippResponseJobID(t, resp)); j.Pages != 1 {
+		t.Errorf("marker PDF pages = %d, want 1", j.Pages)
+	}
+
+	before := env.ippSnapshot()
+
+	// Refusals: every one returns the documented IPP status and stores
+	// nothing. Refused documents are never queued, saved or left in a temp
+	// file.
+	rateSafe()
+	ippExpectDocStatus(t, env, token, ippPrintJobRequest(20, "image/urf"), pdf, ipp.StatusClientErrorDocumentFormatNotSupported)
+	rateSafe()
+	ippExpectDocStatus(t, env, token, ippPrintJobRequest(21, "text/plain"), pdf, ipp.StatusClientErrorDocumentFormatNotSupported)
+	rateSafe()
+	ippExpectDocStatus(t, env, token, ippPrintJobRequest(22, "application/pdf", ippReqInteger("copies", 0)), pdf, ipp.StatusClientErrorAttributesOrValuesNotSupported)
+	rateSafe()
+	ippExpectDocStatus(t, env, token, ippPrintJobRequest(23, "application/pdf", ippReqInteger("copies", 1000)), pdf, ipp.StatusClientErrorAttributesOrValuesNotSupported)
+	rateSafe()
+	ippExpectDocStatus(t, env, token, ippPrintJobRequest(24, "application/pdf", ippReqKeyword("copies", "two")), pdf, ipp.StatusClientErrorBadRequest)
+	rateSafe()
+	ippExpectDocStatus(t, env, token, ippPrintJobRequest(25, "application/pdf", ippReqKeyword("sides", "two-sided-short-edge")), pdf, ipp.StatusClientErrorAttributesOrValuesNotSupported)
+	rateSafe()
+	ippExpectDocStatus(t, env, token, ippPrintJobRequest(26, "application/pdf", ippReqInteger("sides", 1)), pdf, ipp.StatusClientErrorBadRequest)
+	rateSafe()
+	ippExpectDocStatus(t, env, token, ippPrintJobRequest(27, "application/pdf", ippReqKeyword("print-color-mode", "bi-level")), pdf, ipp.StatusClientErrorAttributesOrValuesNotSupported)
+	rateSafe()
+	ippExpectDocStatus(t, env, token, ippPrintJobRequest(28, "application/pdf", ippReqInteger("print-color-mode", 1)), pdf, ipp.StatusClientErrorBadRequest)
+	rateSafe()
+	ippExpectDocStatus(t, env, token, ippPrintJobRequest(29, "application/pdf", ippReqKeyword("media", "Letter")), pdf, ipp.StatusClientErrorAttributesOrValuesNotSupported)
+	rateSafe()
+	ippExpectDocStatus(t, env, token, ippPrintJobRequest(30, "application/pdf", ippReqKeyword("media", "A5")), makeTestPDF(1), ipp.StatusClientErrorAttributesOrValuesNotSupported)
+	// A3 is not available on the monochrome A4 printer.
+	rateSafe()
+	ippExpectDocStatus(t, env, monoToken, ippPrintJobRequest(31, "application/pdf", ippReqKeyword("media", "A3")), makeTestPDF(1), ipp.StatusClientErrorAttributesOrValuesNotSupported)
+	rateSafe()
+	ippExpectDocStatus(t, env, monoToken, ippPrintJobRequest(32, "application/pdf", ippReqKeyword("print-color-mode", "color")), makeTestPDF(1), ipp.StatusClientErrorAttributesOrValuesNotSupported)
+	rateSafe()
+	ippExpectDocStatus(t, env, token, ippPrintJobRequest(33, "application/pdf", ippReqKeyword("media-col", "A4")), pdf, ipp.StatusClientErrorBadRequest)
+	rateSafe()
+	badCol := ippCollectionBody(ippCollectionMemberCollection("media-size", ippCollectionBody(
+		ippCollectionMember(ipp.TagInteger, "x-dimension", ippIntValue(100)),
+		ippCollectionMember(ipp.TagInteger, "y-dimension", ippIntValue(200)),
+	)))
+	ippExpectDocStatus(t, env, token, ippPrintJobRequest(34, "application/pdf",
+		ipp.Attribute{Tag: ipp.TagBegCollection, Name: "media-col", Values: [][]byte{badCol}}), pdf, ipp.StatusClientErrorAttributesOrValuesNotSupported)
+	rateSafe()
+	ippExpectDocStatus(t, env, token, ippPrintJobRequest(35, "application/pdf"), []byte("not a pdf at all"), ipp.StatusClientErrorDocumentFormatError)
+	rateSafe()
+	ippExpectDocStatus(t, env, token, ippPrintJobRequest(36, "image/pwg-raster"), []byte("not a raster at all"), ipp.StatusClientErrorDocumentFormatError)
+	rateSafe()
+	ippExpectDocStatus(t, env, token, ippPrintJobRequest(37, "application/pdf"), nil, ipp.StatusClientErrorDocumentFormatError)
+
+	// The document size limit is enforced while streaming, and the temp file
+	// is removed when the limit is crossed.
+	rateSafe()
+	oldMax := env.svc.maxPDFSize
+	env.svc.maxPDFSize = 64
+	rateSafe()
+	ippExpectDocStatus(t, env, token, ippPrintJobRequest(38, "application/pdf"), makeTestPDF(1), ipp.StatusClientErrorRequestEntityTooLarge)
+	env.svc.maxPDFSize = oldMax
+
+	// The converted PDF from a PWG Raster job is held to the same limit.
+	oldMax = env.svc.maxPDFSize
+	env.svc.maxPDFSize = 16
+	if _, _, st := env.svc.prepareIPPDocument("image/pwg-raster", ippRasterStream(ippRasterTinySRGBPage(1))); st != ipp.StatusClientErrorRequestEntityTooLarge {
+		t.Errorf("converted raster over the PDF limit status = 0x%04X, want 0x%04X", uint16(st), uint16(ipp.StatusClientErrorRequestEntityTooLarge))
+	}
+	env.svc.maxPDFSize = oldMax
+
+	env.ippAssertSnapshotUnchanged(before, "refused Print-Job requests")
+
+	logs := env.logs.String()
+	for _, secret := range []string{token, markerName, markerDoc, "member-001"} {
+		if strings.Contains(logs, secret) {
+			t.Errorf("service logs contain private value %q", secret)
+		}
+	}
+}
+
+func TestIPPPrintJobPWGRaster(t *testing.T) {
+	env, clock := newIPPClockEnv(t, nil)
+	token := env.ippNewAddress("member-001", "harbour-front")
+	monoToken := env.ippNewAddress("member-001", "harbour-copy")
+
+	// One sRGB page.
+	_, _, resp := ippDoDoc(t, env, token, ippPrintJobRequest(1, "image/pwg-raster"), ippRasterStream(ippRasterTinySRGBPage(1)))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	jobID := ippResponseJobID(t, resp)
+	j := env.ippJobByID(jobID)
+	if j.Pages != 1 || j.TotalPages != 1 {
+		t.Errorf("sRGB raster pages = %d total %d, want 1/1", j.Pages, j.TotalPages)
+	}
+	if j.Options != (protocol.Options{Paper: protocol.PaperA4, Copies: 1, Color: true}) {
+		t.Errorf("sRGB raster options = %+v, want A4 1 colour", j.Options)
+	}
+	blob, err := os.ReadFile(filepath.Join(env.dir, "files", j.FileID+".pdf"))
+	if err != nil {
+		t.Fatalf("read converted blob error = %v", err)
+	}
+	if !bytes.HasPrefix(blob, []byte("%PDF-")) {
+		t.Error("stored raster job blob is not a PDF")
+	}
+	if n, err := protocol.CountPages(blob); err != nil || n != 1 {
+		t.Errorf("converted PDF pages = (%d, %v), want 1", n, err)
+	}
+	if j.Size != int64(len(blob)) || j.SHA256 != ippSHA256Hex(blob) {
+		t.Errorf("stored raster size/sha do not match the converted PDF")
+	}
+	env.ippAssertNoTempFiles()
+
+	// Two pages with two-sided printing: total pages counts copies too.
+	clock.Tick(2 * time.Minute)
+	twoPages := ippRasterStream(ippRasterTinySRGBPage(2), ippRasterTinySRGBPage(2))
+	_, _, resp = ippDoDoc(t, env, token, ippPrintJobRequest(2, "image/pwg-raster",
+		ippReqInteger("copies", 2),
+		ippReqKeyword("sides", "two-sided-long-edge"),
+	), twoPages)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	j = env.ippJobByID(ippResponseJobID(t, resp))
+	if j.Pages != 2 || j.TotalPages != 4 {
+		t.Errorf("two-page raster pages = %d total %d, want 2/4", j.Pages, j.TotalPages)
+	}
+	if !j.Options.Duplex || j.Options.Copies != 2 {
+		t.Errorf("two-page raster options = %+v, want duplex and 2 copies", j.Options)
+	}
+
+	// sGray on the monochrome printer.
+	clock.Tick(2 * time.Minute)
+	_, _, resp = ippDoDoc(t, env, monoToken, ippPrintJobRequest(3, "image/pwg-raster",
+		ippReqKeyword("print-color-mode", "monochrome"),
+	), ippRasterStream(ippRasterTinySgrayPage(1)))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	j = env.ippJobByID(ippResponseJobID(t, resp))
+	if j.Pages != 1 {
+		t.Errorf("sGray raster pages = %d, want 1", j.Pages)
+	}
+	if j.Options.Color {
+		t.Errorf("sGray raster options = %+v, want monochrome", j.Options)
+	}
+	if j.Printer != "harbour-copy" {
+		t.Errorf("sGray raster printer = %q, want harbour-copy", j.Printer)
+	}
+
+	// A broken raster is a document format error and stores nothing.
+	before := env.ippSnapshot()
+	clock.Tick(2 * time.Minute)
+	ippExpectDocStatus(t, env, token, ippPrintJobRequest(4, "image/pwg-raster"), []byte("RaS2garbage"), ipp.StatusClientErrorDocumentFormatError)
+	env.ippAssertSnapshotUnchanged(before, "broken raster Print-Job")
+
+	// A raster with a page count above the shared limit is refused.
+	before = env.ippSnapshot()
+	clock.Tick(2 * time.Minute)
+	over := ippRasterStream(ippRasterTinySRGBPage(uint32(protocol.MaxPages + 1)))
+	ippExpectDocStatus(t, env, token, ippPrintJobRequest(5, "image/pwg-raster"), over, ipp.StatusClientErrorDocumentFormatError)
+	env.ippAssertSnapshotUnchanged(before, "over-limit raster Print-Job")
+	env.ippAssertNoTempFiles()
+}
+
+func TestIPPValidateJob(t *testing.T) {
+	env, clock := newIPPClockEnv(t, nil)
+	token := env.ippNewAddress("member-001", "harbour-front")
+	before := env.ippSnapshot()
+
+	_, _, resp := ippDo(t, env, token, ippValidateJobRequest(1, "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if len(resp.Groups) != 1 || resp.Groups[0].Tag != ipp.DelimiterOperation {
+		t.Errorf("Validate-Job groups = %d, want only the operation group", len(resp.Groups))
+	}
+	_, _, resp = ippDo(t, env, token, ippValidateJobRequest(2, "image/pwg-raster",
+		ippReqInteger("copies", 2),
+		ippReqKeyword("sides", "two-sided-long-edge"),
+		ippReqKeyword("media", "A3"),
+		ippReqKeyword("print-color-mode", "monochrome"),
+	))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	// Default document format and default job attributes are valid too.
+	_, _, resp = ippDo(t, env, token, ippValidateJobRequest(3, ""))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+
+	_, _, resp = ippDo(t, env, token, ippValidateJobRequest(4, "image/urf"))
+	ippExpectStatus(t, resp, ipp.StatusClientErrorDocumentFormatNotSupported)
+	_, _, resp = ippDo(t, env, token, ippValidateJobRequest(5, "application/pdf", ippReqInteger("copies", 0)))
+	ippExpectStatus(t, resp, ipp.StatusClientErrorAttributesOrValuesNotSupported)
+	_, _, resp = ippDo(t, env, token, ippValidateJobRequest(6, "application/pdf", ippReqKeyword("copies", "one")))
+	ippExpectStatus(t, resp, ipp.StatusClientErrorBadRequest)
+	_, _, resp = ippDo(t, env, token, ippValidateJobRequest(7, "application/pdf", ippReqKeyword("media", "Letter")))
+	ippExpectStatus(t, resp, ipp.StatusClientErrorAttributesOrValuesNotSupported)
+	_, _, resp = ippDo(t, env, token, ippValidateJobRequest(8, "application/pdf", ippReqKeyword("sides", "two-sided-short-edge")))
+	ippExpectStatus(t, resp, ipp.StatusClientErrorAttributesOrValuesNotSupported)
+
+	// Validate-Job never creates a job, a file, a pending job or a replay.
+	env.ippAssertSnapshotUnchanged(before, "Validate-Job")
+	env.ippAssertNoStoredJob("Validate-Job")
+
+	// Validate-Job counts against the per-minute job request limit.
+	for i := 0; i < 2; i++ {
+		_, _, resp = ippDo(t, env, token, ippValidateJobRequest(int32(10+i), "application/pdf"))
+		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	}
+	_, _, resp = ippDo(t, env, token, ippValidateJobRequest(12, "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusServerErrorBusy)
+	clock.Tick(2 * time.Minute)
+	_, _, resp = ippDo(t, env, token, ippValidateJobRequest(13, "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+}
+
+func TestIPPCreateJobSendDocument(t *testing.T) {
+	env, clock := newIPPClockEnv(t, nil)
+	token := env.ippNewAddress("member-001", "harbour-front")
+	otherToken := env.ippNewAddress("member-002", "harbour-front")
+	printerURI := "https://prints.harbour-house.example/print/" + token
+	pdf := makeTestPDF(2)
+
+	sent := 0
+	rateSafe := func() {
+		if sent >= 8 {
+			clock.Tick(2 * time.Minute)
+			sent = 0
+		}
+		sent++
+	}
+
+	// Create-Job reserves a job id and options but queues nothing.
+	rateSafe()
+	_, _, resp := ippDo(t, env, token, ippCreateJobRequest(1, "application/pdf",
+		ippReqInteger("copies", 2),
+		ippReqKeyword("sides", "two-sided-long-edge"),
+	))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 1 {
+		t.Errorf("Create-Job job-id = %d, want 1", id)
+	}
+	if uri := ippResponseJobURI(t, resp); uri != printerURI+"/1" {
+		t.Errorf("Create-Job job-uri = %q, want %q", uri, printerURI+"/1")
+	}
+	if st, ok := ippJobGroup(t, resp).Enum("job-state"); !ok || st != 3 {
+		t.Errorf("Create-Job job-state = (%d, %v), want 3 (pending)", st, ok)
+	}
+	env.ippAssertNoStoredJob("Create-Job")
+	snap := env.ippSnapshot()
+	if snap.pending != 1 || snap.nextID != 2 || snap.replays != 1 {
+		t.Errorf("after Create-Job snapshot = %+v, want 1 pending, next id 2, 1 replay", snap)
+	}
+
+	// Send-Document completes the job with the Create-Job options and format.
+	rateSafe()
+	_, _, resp = ippDoDoc(t, env, token, ippSendDocumentRequest(2, 1, true, ""), pdf)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 1 {
+		t.Errorf("Send-Document job-id = %d, want 1", id)
+	}
+	if uri := ippResponseJobURI(t, resp); uri != printerURI+"/1" {
+		t.Errorf("Send-Document job-uri = %q, want %q", uri, printerURI+"/1")
+	}
+	jobs := env.ippJobs()
+	if len(jobs) != 1 {
+		t.Fatalf("stored jobs after Send-Document = %d, want 1", len(jobs))
+	}
+	j := env.ippJobByID(1)
+	wantOpts := protocol.Options{Paper: protocol.PaperA4, Copies: 2, Color: true, Duplex: true}
+	if j.Options != wantOpts {
+		t.Errorf("Send-Document options = %+v, want %+v", j.Options, wantOpts)
+	}
+	if j.Pages != 2 || j.TotalPages != 4 {
+		t.Errorf("Send-Document pages = %d total %d, want 2/4", j.Pages, j.TotalPages)
+	}
+	if j.State != protocol.StateQueued {
+		t.Errorf("Send-Document job state = %q, want queued", j.State)
+	}
+	if len(env.jobFiles()) != 1 {
+		t.Errorf("stored files after Send-Document = %v, want 1", env.jobFiles())
+	}
+	snap = env.ippSnapshot()
+	if snap.pending != 0 || snap.replays != 2 {
+		t.Errorf("after Send-Document snapshot = %+v, want 0 pending, 2 replays", snap)
+	}
+
+	// Retrying the same Send-Document request-id and document returns the
+	// same job and adds nothing.
+	rateSafe()
+	before := env.ippSnapshot()
+	_, _, resp = ippDoDoc(t, env, token, ippSendDocumentRequest(2, 1, true, ""), pdf)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 1 {
+		t.Errorf("Send-Document retry job-id = %d, want 1", id)
+	}
+	env.ippAssertSnapshotUnchanged(before, "Send-Document retry")
+
+	// Same request-id with a different document is a conflicting retry.
+	rateSafe()
+	ippExpectDocStatus(t, env, token, ippSendDocumentRequest(2, 1, true, ""), makeTestPDF(1), ipp.StatusClientErrorBadRequest)
+	env.ippAssertSnapshotUnchanged(before, "conflicting Send-Document retry")
+
+	// A new Send-Document request-id for the finished job finds nothing.
+	rateSafe()
+	ippExpectDocStatus(t, env, token, ippSendDocumentRequest(3, 1, true, ""), pdf, ipp.StatusClientErrorNotFound)
+
+	// Retrying Create-Job with the same request-id returns the same job-id
+	// without creating a pending job.
+	rateSafe()
+	before = env.ippSnapshot()
+	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(1, "application/pdf",
+		ippReqInteger("copies", 2),
+		ippReqKeyword("sides", "two-sided-long-edge"),
+	))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 1 {
+		t.Errorf("Create-Job retry job-id = %d, want 1", id)
+	}
+	env.ippAssertSnapshotUnchanged(before, "Create-Job retry")
+	// Same request-id, different options, is a conflicting retry.
+	rateSafe()
+	ippExpectDocStatus(t, env, token, ippCreateJobRequest(1, "application/pdf", ippReqInteger("copies", 5)), nil, ipp.StatusClientErrorBadRequest)
+
+	// Missing or false last-document is refused and drops the pending job.
+	rateSafe()
+	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(10, "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 2 {
+		t.Errorf("Create-Job 10 job-id = %d, want 2", id)
+	}
+	rateSafe()
+	missingLast := ippRequest(ipp.OpSendDocument, 11, ippGroup(ipp.DelimiterOperation,
+		ippOpAttrs(ippReqInteger("job-id", 2))...))
+	ippExpectDocStatus(t, env, token, missingLast, pdf, ipp.StatusClientErrorAttributesOrValuesNotSupported)
+	if snap := env.ippSnapshot(); snap.pending != 0 || snap.jobs != 1 {
+		t.Errorf("after missing last-document snapshot = %+v, want 0 pending and 1 job", snap)
+	}
+	rateSafe()
+	ippExpectDocStatus(t, env, token, ippSendDocumentRequest(12, 2, true, ""), pdf, ipp.StatusClientErrorNotFound)
+
+	rateSafe()
+	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(13, "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 3 {
+		t.Errorf("Create-Job 13 job-id = %d, want 3", id)
+	}
+	rateSafe()
+	ippExpectDocStatus(t, env, token, ippSendDocumentRequest(14, 3, false, ""), pdf, ipp.StatusClientErrorAttributesOrValuesNotSupported)
+	if snap := env.ippSnapshot(); snap.pending != 0 {
+		t.Errorf("after last-document=false pending = %d, want 0", snap.pending)
+	}
+
+	// last-document with the wrong syntax is a bad request and drops pending.
+	rateSafe()
+	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(15, "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 4 {
+		t.Errorf("Create-Job 15 job-id = %d, want 4", id)
+	}
+	rateSafe()
+	badLast := ippRequest(ipp.OpSendDocument, 16, ippGroup(ipp.DelimiterOperation,
+		ippOpAttrs(ippReqInteger("job-id", 4), ippReqKeyword("last-document", "true"))...))
+	ippExpectDocStatus(t, env, token, badLast, pdf, ipp.StatusClientErrorBadRequest)
+	if snap := env.ippSnapshot(); snap.pending != 0 {
+		t.Errorf("after bad last-document pending = %d, want 0", snap.pending)
+	}
+
+	// A failed job attribute check drops the pending job too.
+	rateSafe()
+	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(17, "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 5 {
+		t.Errorf("Create-Job 17 job-id = %d, want 5", id)
+	}
+	rateSafe()
+	ippExpectDocStatus(t, env, token, ippSendDocumentRequest(18, 5, true, "", ippReqInteger("copies", 0)), pdf, ipp.StatusClientErrorAttributesOrValuesNotSupported)
+	if snap := env.ippSnapshot(); snap.pending != 0 {
+		t.Errorf("after invalid job attribute pending = %d, want 0", snap.pending)
+	}
+
+	// A document that cannot be read drops the pending job.
+	rateSafe()
+	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(19, "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 6 {
+		t.Errorf("Create-Job 19 job-id = %d, want 6", id)
+	}
+	rateSafe()
+	ippExpectDocStatus(t, env, token, ippSendDocumentRequest(20, 6, true, ""), []byte("broken"), ipp.StatusClientErrorDocumentFormatError)
+	if snap := env.ippSnapshot(); snap.pending != 0 {
+		t.Errorf("after unreadable document pending = %d, want 0", snap.pending)
+	}
+	env.ippAssertNoTempFiles()
+
+	// Another address cannot finish someone else's pending job, and the
+	// failed attempt leaves the pending job in place.
+	rateSafe()
+	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(21, "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 7 {
+		t.Errorf("Create-Job 21 job-id = %d, want 7", id)
+	}
+	rateSafe()
+	ippExpectDocStatus(t, env, otherToken, ippSendDocumentRequest(1, 7, true, ""), pdf, ipp.StatusClientErrorNotFound)
+	if snap := env.ippSnapshot(); snap.pending != 1 || snap.jobs != 1 {
+		t.Errorf("after other address Send-Document snapshot = %+v, want 1 pending and 1 job", snap)
+	}
+	rateSafe()
+	_, _, resp = ippDoDoc(t, env, token, ippSendDocumentRequest(22, 7, true, ""), pdf)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 7 {
+		t.Errorf("owner Send-Document job-id = %d, want 7", id)
+	}
+	j = env.ippJobByID(7)
+	if j.Person != "member-001" || j.Printer != "harbour-front" {
+		t.Errorf("Send-Document job owner = %q/%q, want member-001/harbour-front", j.Person, j.Printer)
+	}
+	if snap := env.ippSnapshot(); snap.pending != 0 || snap.jobs != 2 {
+		t.Errorf("after owner Send-Document snapshot = %+v, want 0 pending and 2 jobs", snap)
+	}
+	env.ippAssertNoTempFiles()
+}
+
+func TestIPPCreateJobPendingLimit(t *testing.T) {
+	env, _ := newIPPClockEnv(t, nil)
+	token := env.ippNewAddress("member-001", "harbour-front")
+
+	for i := 0; i < ippMaxPendingPerAddress; i++ {
+		_, _, resp := ippDo(t, env, token, ippCreateJobRequest(int32(i+1), "application/pdf"))
+		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+		if id := ippResponseJobID(t, resp); id != int32(i+1) {
+			t.Errorf("Create-Job %d job-id = %d, want %d", i+1, id, i+1)
+		}
+	}
+	if snap := env.ippSnapshot(); snap.pending != ippMaxPendingPerAddress || snap.jobs != 0 {
+		t.Fatalf("after %d Create-Jobs snapshot = %+v, want %d pending and 0 jobs", ippMaxPendingPerAddress, snap, ippMaxPendingPerAddress)
+	}
+	// The next Create-Job is refused with server-error-busy.
+	_, _, resp := ippDo(t, env, token, ippCreateJobRequest(int32(ippMaxPendingPerAddress+1), "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusServerErrorBusy)
+	if snap := env.ippSnapshot(); snap.pending != ippMaxPendingPerAddress || snap.nextID != int32(ippMaxPendingPerAddress+1) {
+		t.Errorf("after pending limit refusal snapshot = %+v", snap)
+	}
+	// Canceling a pending job frees a slot; the next Create-Job takes the
+	// next job id.
+	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(20, 1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if snap := env.ippSnapshot(); snap.pending != ippMaxPendingPerAddress-1 {
+		t.Errorf("after canceling pending job snapshot = %+v", snap)
+	}
+	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(int32(ippMaxPendingPerAddress+2), "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != int32(ippMaxPendingPerAddress+1) {
+		t.Errorf("Create-Job after cancel job-id = %d, want %d", id, ippMaxPendingPerAddress+1)
+	}
+	// The next job request is over the per-minute limit.
+	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(int32(ippMaxPendingPerAddress+3), "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusServerErrorBusy)
+}
+
+func TestIPPCreateJobPendingExpiry(t *testing.T) {
+	env, clock := newIPPClockEnv(t, nil)
+	token := env.ippNewAddress("member-001", "harbour-front")
+	pdf := makeTestPDF(1)
+
+	_, _, resp := ippDo(t, env, token, ippCreateJobRequest(1, "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 1 {
+		t.Errorf("Create-Job job-id = %d, want 1", id)
+	}
+	clock.Tick(ippPendingTTL + time.Minute)
+	ippExpectDocStatus(t, env, token, ippSendDocumentRequest(2, 1, true, ""), pdf, ipp.StatusClientErrorNotFound)
+	if snap := env.ippSnapshot(); snap.pending != 0 || snap.jobs != 0 {
+		t.Errorf("after pending expiry snapshot = %+v, want 0 pending and 0 jobs", snap)
+	}
+	env.ippAssertNoTempFiles()
+
+	// The Create-Job replay record outlives the pending job, so an exact retry
+	// of Create-Job still answers with the same job-id.
+	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(1, "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 1 {
+		t.Errorf("Create-Job retry after expiry job-id = %d, want 1", id)
+	}
+	if snap := env.ippSnapshot(); snap.pending != 0 {
+		t.Errorf("Create-Job retry after expiry created a pending job: %+v", snap)
+	}
+}
+
+func TestIPPPrintJobIdempotency(t *testing.T) {
+	env, clock := newIPPClockEnv(t, nil)
+	token := env.ippNewAddress("member-001", "harbour-front")
+	otherToken := env.ippNewAddress("member-002", "harbour-front")
+	pdfA := makeTestPDF(1)
+	pdfB := makeTestPDF(2)
+
+	_, _, resp := ippDoDoc(t, env, token, ippPrintJobRequest(1, "application/pdf"), pdfA)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 1 {
+		t.Fatalf("first Print-Job job-id = %d, want 1", id)
+	}
+	afterFirst := env.ippSnapshot()
+	if afterFirst.jobs != 1 || afterFirst.files != 1 || afterFirst.replays != 1 {
+		t.Fatalf("after first Print-Job snapshot = %+v", afterFirst)
+	}
+
+	// Same request-id, same document, same options: same job, nothing new.
+	_, _, resp = ippDoDoc(t, env, token, ippPrintJobRequest(1, "application/pdf"), pdfA)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 1 {
+		t.Errorf("replayed Print-Job job-id = %d, want 1", id)
+	}
+	if uri := ippResponseJobURI(t, resp); uri != "https://prints.harbour-house.example/print/"+token+"/1" {
+		t.Errorf("replayed Print-Job job-uri = %q", uri)
+	}
+	env.ippAssertSnapshotUnchanged(afterFirst, "replayed Print-Job")
+
+	// Same request-id, different options or document: bad request, nothing
+	// new.
+	ippExpectDocStatus(t, env, token, ippPrintJobRequest(1, "application/pdf", ippReqInteger("copies", 2)), pdfA, ipp.StatusClientErrorBadRequest)
+	env.ippAssertSnapshotUnchanged(afterFirst, "conflicting options Print-Job")
+	ippExpectDocStatus(t, env, token, ippPrintJobRequest(1, "application/pdf"), pdfB, ipp.StatusClientErrorBadRequest)
+	env.ippAssertSnapshotUnchanged(afterFirst, "conflicting document Print-Job")
+
+	// A new request-id is a new job even with the same document.
+	_, _, resp = ippDoDoc(t, env, token, ippPrintJobRequest(2, "application/pdf"), pdfA)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 2 {
+		t.Errorf("new request-id job-id = %d, want 2", id)
+	}
+	if snap := env.ippSnapshot(); snap.jobs != 2 || snap.replays != 2 {
+		t.Errorf("after new request-id snapshot = %+v, want 2 jobs and 2 replays", snap)
+	}
+
+	// The same request-id from a different address is a different request.
+	_, _, resp = ippDoDoc(t, env, otherToken, ippPrintJobRequest(1, "application/pdf"), pdfA)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 3 {
+		t.Errorf("other address same request-id job-id = %d, want 3", id)
+	}
+	if j := env.ippJobByID(3); j.Person != "member-002" {
+		t.Errorf("other address job owner = %q, want member-002", j.Person)
+	}
+
+	// After the 24-hour replay window the same request-id makes a new job.
+	clock.Tick(ippReplayTTL + time.Hour)
+	_, _, resp = ippDoDoc(t, env, token, ippPrintJobRequest(1, "application/pdf"), pdfA)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 4 {
+		t.Errorf("request after replay expiry job-id = %d, want 4", id)
+	}
+	if snap := env.ippSnapshot(); snap.jobs != 4 {
+		t.Errorf("after replay expiry snapshot = %+v, want 4 jobs", snap)
+	}
+	env.ippAssertNoTempFiles()
+
+	// The replay table is bounded: the oldest entries are dropped.
+	env.svc.ippMu.Lock()
+	base := env.svc.now()
+	for i := 0; i < ippMaxReplays+100; i++ {
+		id := "replay-" + strconv.Itoa(i)
+		env.svc.ippReplays[id] = &ippReplayRecord{
+			Identity: id,
+			Key:      "k",
+			JobID:    int32(i + 1),
+			Exp:      base.Add(time.Duration(i) * time.Second),
+		}
+	}
+	env.svc.trimIPPReplaysLocked(base)
+	n := len(env.svc.ippReplays)
+	oldest := env.svc.ippReplays["replay-0"]
+	env.svc.ippMu.Unlock()
+	if n != ippMaxReplays {
+		t.Errorf("replay table length = %d, want %d", n, ippMaxReplays)
+	}
+	if oldest != nil {
+		t.Error("trimIPPReplaysLocked kept the oldest replay record")
+	}
+}
+
+func TestIPPRateLimit(t *testing.T) {
+	env, clock := newIPPClockEnv(t, nil)
+	tokenA := env.ippNewAddress("member-001", "harbour-front")
+	tokenB := env.ippNewAddress("member-002", "harbour-front")
+	pdf := makeTestPDF(1)
+
+	for i := 0; i < ippRateLimit; i++ {
+		_, _, resp := ippDo(t, env, tokenA, ippValidateJobRequest(int32(i+1), "application/pdf"))
+		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	}
+	before := env.ippSnapshot()
+	// The 11th job request in the minute is refused, whatever it is.
+	_, _, resp := ippDo(t, env, tokenA, ippValidateJobRequest(int32(ippRateLimit+1), "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusServerErrorBusy)
+	ippExpectDocStatus(t, env, tokenA, ippPrintJobRequest(int32(ippRateLimit+2), "application/pdf"), pdf, ipp.StatusServerErrorBusy)
+	ippExpectDocStatus(t, env, tokenA, ippCreateJobRequest(int32(ippRateLimit+3), "application/pdf"), nil, ipp.StatusServerErrorBusy)
+	env.ippAssertSnapshotUnchanged(before, "rate-limited requests")
+
+	// Requests that are not job requests are not limited.
+	_, _, resp = ippDo(t, env, tokenA, ippGetPrinterRequest(int32(ippRateLimit+4)))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	_, _, resp = ippDo(t, env, tokenA, ippGetJobsRequest(int32(ippRateLimit+5), ""))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+
+	// Each address has its own window.
+	for i := 0; i < ippRateLimit; i++ {
+		_, _, resp = ippDo(t, env, tokenB, ippValidateJobRequest(int32(i+1), "application/pdf"))
+		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	}
+	_, _, resp = ippDo(t, env, tokenB, ippValidateJobRequest(int32(ippRateLimit+1), "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusServerErrorBusy)
+
+	// After one minute the window resets.
+	clock.Tick(ippRateWindow + time.Second)
+	_, _, resp = ippDo(t, env, tokenA, ippValidateJobRequest(100, "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	_, _, resp = ippDo(t, env, tokenB, ippValidateJobRequest(100, "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	env.ippAssertNoStoredJob("rate limit test")
+}
+
+func TestIPPGetJobAttributes(t *testing.T) {
+	env, clock := newIPPClockEnv(t, nil)
+	token := env.ippNewAddress("member-001", "harbour-front")
+	otherToken := env.ippNewAddress("member-002", "harbour-front")
+	monoToken := env.ippNewAddress("member-001", "harbour-copy")
+	printerURI := "https://prints.harbour-house.example/print/" + token
+	const (
+		markerDoc  = "Harbour-House-private-document-marker"
+		markerName = "Harbour-House-private-file-name.pdf"
+	)
+
+	// A queued job with explicit options.
+	markerPDF := append(makeTestPDF(2), []byte("\n%"+markerDoc+"\n")...)
+	_, _, resp := ippDoDoc(t, env, token, ippPrintJobRequest(1, "application/pdf",
+		ippReqInteger("copies", 2),
+		ippReqKeyword("sides", "two-sided-long-edge"),
+		ippReqKeyword("print-color-mode", "monochrome"),
+		ippReqKeyword("media", "A3"),
+		ippReqName("job-name", markerName),
+	), markerPDF)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 1 {
+		t.Fatalf("job-id = %d, want 1", id)
+	}
+	stored := env.ippJobByID(1)
+
+	_, body, resp := ippDo(t, env, token, ippGetJobRequest(2, 1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if len(resp.Groups) != 2 || resp.Groups[0].Tag != ipp.DelimiterOperation || resp.Groups[1].Tag != ipp.DelimiterJob {
+		t.Fatalf("Get-Job-Attributes groups = %d, want operation and job", len(resp.Groups))
+	}
+	g := ippJobGroup(t, resp)
+	if v, ok := g.Int("job-id"); !ok || v != 1 {
+		t.Errorf("job-id = (%d, %v), want 1", v, ok)
+	}
+	if v, ok := g.URI("job-uri"); !ok || v != printerURI+"/1" {
+		t.Errorf("job-uri = (%q, %v), want %q", v, ok, printerURI+"/1")
+	}
+	if v, ok := g.URI("job-printer-uri"); !ok || v != printerURI {
+		t.Errorf("job-printer-uri = (%q, %v), want %q", v, ok, printerURI)
+	}
+	if v, ok := g.Enum("job-state"); !ok || v != 3 {
+		t.Errorf("queued job-state = (%d, %v), want 3", v, ok)
+	}
+	if v, ok := g.Keyword("job-state-reasons"); !ok || v != "none" {
+		t.Errorf("job-state-reasons = (%q, %v), want none", v, ok)
+	}
+	if v, ok := g.Int("time-at-creation"); !ok || v != int(stored.CreatedAt.Unix()) {
+		t.Errorf("time-at-creation = (%d, %v), want %d", v, ok, stored.CreatedAt.Unix())
+	}
+	if v, ok := g.Get("job-name").StringValue(); !ok || v != "job" {
+		t.Errorf("job-name = (%q, %v), want job", v, ok)
+	}
+	if g.Get("time-at-processing") != nil {
+		t.Error("queued job has time-at-processing")
+	}
+	if g.Get("job-impressions-completed") != nil {
+		t.Error("queued job has job-impressions-completed")
+	}
+	for _, secret := range []string{markerDoc, markerName, "member-001"} {
+		if bytes.Contains(body, []byte(secret)) {
+			t.Errorf("Get-Job-Attributes response contains private value %q", secret)
+		}
+	}
+
+	// job-uri works as the job selector, alone or matching job-id.
+	_, _, resp = ippDo(t, env, token, ippRequest(ipp.OpGetJobAttributes, 3,
+		ippGroup(ipp.DelimiterOperation, ippOpAttrs(ippReqURI("job-uri", printerURI+"/1"))...)))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 1 {
+		t.Errorf("job-uri selector job-id = %d, want 1", id)
+	}
+	_, _, resp = ippDo(t, env, token, ippRequest(ipp.OpGetJobAttributes, 4,
+		ippGroup(ipp.DelimiterOperation, ippOpAttrs(
+			ippReqInteger("job-id", 1),
+			ippReqURI("job-uri", printerURI+"/1"),
+		)...)))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+
+	// Bad job selectors.
+	badSelectors := []*ipp.Request{
+		ippRequest(ipp.OpGetJobAttributes, 10, ippGroup(ipp.DelimiterOperation, ippOpAttrs()...)),
+		ippGetJobRequest(11, 0),
+		ippGetJobRequest(12, -3),
+		ippRequest(ipp.OpGetJobAttributes, 13, ippGroup(ipp.DelimiterOperation, ippOpAttrs(ippReqKeyword("job-id", "1"))...)),
+		ippRequest(ipp.OpGetJobAttributes, 14, ippGroup(ipp.DelimiterOperation, ippOpAttrs(
+			ippReqInteger("job-id", 1), ippReqURI("job-uri", printerURI+"/2"))...)),
+		ippRequest(ipp.OpGetJobAttributes, 15, ippGroup(ipp.DelimiterOperation, ippOpAttrs(ippReqURI("job-uri", printerURI+"/0"))...)),
+		ippRequest(ipp.OpGetJobAttributes, 16, ippGroup(ipp.DelimiterOperation, ippOpAttrs(ippReqURI("job-uri", printerURI+"/01"))...)),
+		ippRequest(ipp.OpGetJobAttributes, 17, ippGroup(ipp.DelimiterOperation, ippOpAttrs(ippReqURI("job-uri", "https://prints.harbour-house.example/print/other/1"))...)),
+		ippRequest(ipp.OpGetJobAttributes, 18, ippGroup(ipp.DelimiterOperation, ippOpAttrs(ippReqURI("job-uri", printerURI+"/x"))...)),
+	}
+	for i, req := range badSelectors {
+		_, _, resp = ippDo(t, env, token, req)
+		ippExpectStatus(t, resp, ipp.StatusClientErrorBadRequest)
+		if resp.RequestID != req.RequestID {
+			t.Errorf("bad selector %d: response id = %d, want %d", i, resp.RequestID, req.RequestID)
+		}
+	}
+
+	// Unknown jobs and other people's or other printers' jobs are not found.
+	_, _, resp = ippDo(t, env, token, ippGetJobRequest(20, 999))
+	ippExpectStatus(t, resp, ipp.StatusClientErrorNotFound)
+	_, _, resp = ippDo(t, env, otherToken, ippGetJobRequest(21, 1))
+	ippExpectStatus(t, resp, ipp.StatusClientErrorNotFound)
+	_, _, resp = ippDo(t, env, monoToken, ippGetJobRequest(22, 1))
+	ippExpectStatus(t, resp, ipp.StatusClientErrorNotFound)
+
+	// Claiming the job moves it to processing and sets time-at-processing.
+	claimed := env.claimOK(testPCFrontToken, "harbour-front-pc")
+	if claimed.JobID != stored.ID {
+		t.Fatalf("claimed job %q, want %q", claimed.JobID, stored.ID)
+	}
+	stored = env.ippJobByID(1)
+	if stored.State != protocol.StatePrinting || stored.OfferedAt == nil {
+		t.Fatalf("claimed job state = %q offered = %v", stored.State, stored.OfferedAt)
+	}
+	_, _, resp = ippDo(t, env, token, ippGetJobRequest(23, 1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	g = ippJobGroup(t, resp)
+	if v, ok := g.Enum("job-state"); !ok || v != 5 {
+		t.Errorf("printing job-state = (%d, %v), want 5", v, ok)
+	}
+	if v, ok := g.Int("time-at-processing"); !ok || v != int(stored.OfferedAt.Unix()) {
+		t.Errorf("printing time-at-processing = (%d, %v), want %d", v, ok, stored.OfferedAt.Unix())
+	}
+	if g.Get("job-impressions-completed") != nil {
+		t.Error("printing job has job-impressions-completed")
+	}
+	// A printing job cannot be canceled.
+	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(24, 1))
+	ippExpectStatus(t, resp, ipp.StatusClientErrorNotPossible)
+
+	// Reporting printed completes the job and records impressions.
+	httpResp, repBody := env.report(testPCFrontToken, stored.ID, protocol.Report{
+		Result:       protocol.ResultPrinted,
+		PagesPrinted: stored.TotalPages,
+	})
+	if httpResp.StatusCode != http.StatusOK {
+		t.Fatalf("report printed status = %d (body %s)", httpResp.StatusCode, repBody)
+	}
+	_, _, resp = ippDo(t, env, token, ippGetJobRequest(25, 1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	g = ippJobGroup(t, resp)
+	if v, ok := g.Enum("job-state"); !ok || v != 9 {
+		t.Errorf("printed job-state = (%d, %v), want 9", v, ok)
+	}
+	if v, ok := g.Int("job-impressions-completed"); !ok || v != 4 {
+		t.Errorf("printed job-impressions-completed = (%d, %v), want 4", v, ok)
+	}
+	if v, ok := g.Int("time-at-processing"); !ok || v != int(stored.OfferedAt.Unix()) {
+		t.Errorf("printed time-at-processing = (%d, %v), want %d", v, ok, stored.OfferedAt.Unix())
+	}
+	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(26, 1))
+	ippExpectStatus(t, resp, ipp.StatusClientErrorNotPossible)
+
+	// A failed job reports zero impressions and can be canceled idempotently.
+	clock.Tick(2 * time.Minute)
+	_, _, resp = ippDoDoc(t, env, token, ippPrintJobRequest(30, "application/pdf"), makeTestPDF(1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 2 {
+		t.Fatalf("second job-id = %d, want 2", id)
+	}
+	stored = env.ippJobByID(2)
+	claimed = env.claimOK(testPCFrontToken, "harbour-front-pc")
+	if claimed.JobID != stored.ID {
+		t.Fatalf("claimed job %q, want %q", claimed.JobID, stored.ID)
+	}
+	httpResp, repBody = env.report(testPCFrontToken, stored.ID, protocol.Report{Result: protocol.ResultFailed, PagesPrinted: 0})
+	if httpResp.StatusCode != http.StatusOK {
+		t.Fatalf("report failed status = %d (body %s)", httpResp.StatusCode, repBody)
+	}
+	_, _, resp = ippDo(t, env, token, ippGetJobRequest(31, 2))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	g = ippJobGroup(t, resp)
+	if v, ok := g.Enum("job-state"); !ok || v != 8 {
+		t.Errorf("failed job-state = (%d, %v), want 8", v, ok)
+	}
+	if v, ok := g.Int("job-impressions-completed"); !ok || v != 0 {
+		t.Errorf("failed job-impressions-completed = (%d, %v), want 0", v, ok)
+	}
+	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(32, 2))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+
+	// An unknown result leaves the job processing-stopped with no impressions.
+	clock.Tick(2 * time.Minute)
+	_, _, resp = ippDoDoc(t, env, token, ippPrintJobRequest(33, "application/pdf"), makeTestPDF(1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 3 {
+		t.Fatalf("third job-id = %d, want 3", id)
+	}
+	stored = env.ippJobByID(3)
+	claimed = env.claimOK(testPCFrontToken, "harbour-front-pc")
+	if claimed.JobID != stored.ID {
+		t.Fatalf("claimed job %q, want %q", claimed.JobID, stored.ID)
+	}
+	httpResp, repBody = env.report(testPCFrontToken, stored.ID, protocol.Report{Result: protocol.ResultUnknown, PagesPrinted: 0})
+	if httpResp.StatusCode != http.StatusOK {
+		t.Fatalf("report unknown status = %d (body %s)", httpResp.StatusCode, repBody)
+	}
+	_, _, resp = ippDo(t, env, token, ippGetJobRequest(34, 3))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	g = ippJobGroup(t, resp)
+	if v, ok := g.Enum("job-state"); !ok || v != 6 {
+		t.Errorf("unknown-result job-state = (%d, %v), want 6", v, ok)
+	}
+	if g.Get("job-impressions-completed") != nil {
+		t.Error("processing-stopped job has job-impressions-completed")
+	}
+	if g.Get("time-at-processing") == nil {
+		t.Error("processing-stopped job has no time-at-processing")
+	}
+	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(35, 3))
+	ippExpectStatus(t, resp, ipp.StatusClientErrorNotPossible)
+
+	// An expired job is reported canceled with zero impressions.
+	clock.Tick(2 * time.Minute)
+	_, _, resp = ippDoDoc(t, env, token, ippPrintJobRequest(36, "application/pdf"), makeTestPDF(1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 4 {
+		t.Fatalf("fourth job-id = %d, want 4", id)
+	}
+	clock.Tick(25 * time.Hour)
+	env.svc.Sweep()
+	_, _, resp = ippDo(t, env, token, ippGetJobRequest(37, 4))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	g = ippJobGroup(t, resp)
+	if v, ok := g.Enum("job-state"); !ok || v != 7 {
+		t.Errorf("expired job-state = (%d, %v), want 7", v, ok)
+	}
+	if v, ok := g.Int("job-impressions-completed"); !ok || v != 0 {
+		t.Errorf("expired job-impressions-completed = (%d, %v), want 0", v, ok)
+	}
+	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(38, 4))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+
+	// Another address's job is only visible to its owner.
+	_, _, resp = ippDoDoc(t, env, otherToken, ippPrintJobRequest(1, "application/pdf"), makeTestPDF(1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 5 {
+		t.Fatalf("other address job-id = %d, want 5", id)
+	}
+	_, _, resp = ippDo(t, env, otherToken, ippGetJobRequest(2, 5))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	_, _, resp = ippDo(t, env, token, ippGetJobRequest(39, 5))
+	ippExpectStatus(t, resp, ipp.StatusClientErrorNotFound)
+	_, _, resp = ippDo(t, env, monoToken, ippGetJobRequest(40, 5))
+	ippExpectStatus(t, resp, ipp.StatusClientErrorNotFound)
+	env.ippAssertNoTempFiles()
+}
+
+func ippJobIDsInResponse(t *testing.T, resp *ipp.Response) []int32 {
+	t.Helper()
+	groups := ippJobGroups(resp)
+	ids := make([]int32, 0, len(groups))
+	for _, g := range groups {
+		v, ok := g.Int("job-id")
+		if !ok {
+			t.Fatal("job group has no integer job-id")
+		}
+		ids = append(ids, int32(v))
+	}
+	return ids
+}
+
+func ippSameIDs(got, want []int32) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestIPPGetJobs(t *testing.T) {
+	env, clock := newIPPClockEnv(t, nil)
+	token := env.ippNewAddress("member-001", "harbour-front")
+	otherToken := env.ippNewAddress("member-002", "harbour-front")
+	monoToken := env.ippNewAddress("member-001", "harbour-copy")
+	printerURI := "https://prints.harbour-house.example/print/" + token
+
+	// Job 1: printed. Job 2: failed. Jobs 3 and 4: queued.
+	ippPrintJob(t, env, token, 1, makeTestPDF(1))
+	clock.Tick(2 * time.Minute)
+	ippPrintJob(t, env, token, 2, makeTestPDF(1))
+	j1 := env.ippJobByID(1)
+	claimed := env.claimOK(testPCFrontToken, "harbour-front-pc")
+	if claimed.JobID != j1.ID {
+		t.Fatalf("claimed %q, want %q", claimed.JobID, j1.ID)
+	}
+	if resp, body := env.report(testPCFrontToken, j1.ID, protocol.Report{Result: protocol.ResultPrinted, PagesPrinted: j1.TotalPages}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("report printed status = %d (body %s)", resp.StatusCode, body)
+	}
+	clock.Tick(2 * time.Minute)
+	ippPrintJob(t, env, token, 3, makeTestPDF(1))
+	j2 := env.ippJobByID(2)
+	claimed = env.claimOK(testPCFrontToken, "harbour-front-pc")
+	if claimed.JobID != j2.ID {
+		t.Fatalf("claimed %q, want %q", claimed.JobID, j2.ID)
+	}
+	if resp, body := env.report(testPCFrontToken, j2.ID, protocol.Report{Result: protocol.ResultFailed, PagesPrinted: 0}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("report failed status = %d (body %s)", resp.StatusCode, body)
+	}
+	clock.Tick(2 * time.Minute)
+	ippPrintJob(t, env, token, 4, makeTestPDF(1))
+	// Other people's and other printers' jobs.
+	ippPrintJob(t, env, otherToken, 1, makeTestPDF(1))
+	ippPrintJob(t, env, monoToken, 1, makeTestPDF(1))
+
+	// Default lists all of this person's jobs on this printer, newest first.
+	_, _, resp := ippDo(t, env, token, ippGetJobsRequest(10, ""))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if len(resp.Groups) != 1+4 {
+		t.Fatalf("Get-Jobs groups = %d, want operation and 4 jobs", len(resp.Groups))
+	}
+	if got := ippJobIDsInResponse(t, resp); !ippSameIDs(got, []int32{4, 3, 2, 1}) {
+		t.Errorf("Get-Jobs ids = %v, want [4 3 2 1]", got)
+	}
+	g := ippJobGroups(resp)[0]
+	if v, ok := g.URI("job-uri"); !ok || v != printerURI+"/4" {
+		t.Errorf("Get-Jobs job-uri = (%q, %v), want %q", v, ok, printerURI+"/4")
+	}
+	if v, ok := g.URI("job-printer-uri"); !ok || v != printerURI {
+		t.Errorf("Get-Jobs job-printer-uri = (%q, %v), want %q", v, ok, printerURI)
+	}
+	if v, ok := g.Enum("job-state"); !ok || v != 3 {
+		t.Errorf("Get-Jobs job-state = (%d, %v), want 3", v, ok)
+	}
+	if v, ok := g.Keyword("job-state-reasons"); !ok || v != "none" {
+		t.Errorf("Get-Jobs job-state-reasons = (%q, %v), want none", v, ok)
+	}
+	if _, ok := g.Int("time-at-creation"); !ok {
+		t.Error("Get-Jobs entry has no time-at-creation")
+	}
+	if v, ok := g.Get("job-name").StringValue(); !ok || v != "job" {
+		t.Errorf("Get-Jobs job-name = (%q, %v), want job", v, ok)
+	}
+	if g.Get("time-at-processing") != nil || g.Get("job-impressions-completed") != nil {
+		t.Error("Get-Jobs entry carries detailed-only attributes")
+	}
+
+	// which-jobs filters by completion.
+	_, _, resp = ippDo(t, env, token, ippGetJobsRequest(11, "not-completed"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if got := ippJobIDsInResponse(t, resp); !ippSameIDs(got, []int32{4, 3}) {
+		t.Errorf("Get-Jobs not-completed ids = %v, want [4 3]", got)
+	}
+	_, _, resp = ippDo(t, env, token, ippGetJobsRequest(12, "completed"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if got := ippJobIDsInResponse(t, resp); !ippSameIDs(got, []int32{2, 1}) {
+		t.Errorf("Get-Jobs completed ids = %v, want [2 1]", got)
+	}
+	_, _, resp = ippDo(t, env, token, ippGetJobsRequest(13, "all"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if got := ippJobIDsInResponse(t, resp); !ippSameIDs(got, []int32{4, 3, 2, 1}) {
+		t.Errorf("Get-Jobs all ids = %v, want [4 3 2 1]", got)
+	}
+
+	// Bad which-jobs values.
+	_, _, resp = ippDo(t, env, token, ippRequest(ipp.OpGetJobs, 14, ippGroup(ipp.DelimiterOperation,
+		ippOpAttrs(ippReqInteger("which-jobs", 1))...)))
+	ippExpectStatus(t, resp, ipp.StatusClientErrorBadRequest)
+	_, _, resp = ippDo(t, env, token, ippGetJobsRequest(15, "pending"))
+	ippExpectStatus(t, resp, ipp.StatusClientErrorAttributesOrValuesNotSupported)
+
+	// Ownership: each address sees only its own jobs.
+	_, _, resp = ippDo(t, env, otherToken, ippGetJobsRequest(2, ""))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if got := ippJobIDsInResponse(t, resp); !ippSameIDs(got, []int32{5}) {
+		t.Errorf("other person Get-Jobs ids = %v, want [5]", got)
+	}
+	_, _, resp = ippDo(t, env, monoToken, ippGetJobsRequest(2, ""))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if got := ippJobIDsInResponse(t, resp); !ippSameIDs(got, []int32{6}) {
+		t.Errorf("other printer Get-Jobs ids = %v, want [6]", got)
+	}
+
+	// A pending Create-Job job is not a job yet and does not appear.
+	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(20, "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 7 {
+		t.Errorf("pending Create-Job job-id = %d, want 7", id)
+	}
+	_, _, resp = ippDo(t, env, token, ippGetJobsRequest(21, ""))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if got := ippJobIDsInResponse(t, resp); !ippSameIDs(got, []int32{4, 3, 2, 1}) {
+		t.Errorf("Get-Jobs with a pending job ids = %v, want [4 3 2 1]", got)
+	}
+	env.ippAssertNoTempFiles()
+}
+
+func TestIPPCancelJob(t *testing.T) {
+	env, clock := newIPPClockEnv(t, nil)
+	token := env.ippNewAddress("member-001", "harbour-front")
+	otherToken := env.ippNewAddress("member-002", "harbour-front")
+	monoToken := env.ippNewAddress("member-001", "harbour-copy")
+	pdf := makeTestPDF(2)
+
+	// Cancel a queued job: it becomes failed with detail "canceled", the
+	// stored document is deleted, and a repeat cancel succeeds.
+	ippPrintJob(t, env, token, 1, pdf, ippReqInteger("copies", 2))
+	j := env.ippJobByID(1)
+	if j.State != protocol.StateQueued || len(env.jobFiles()) != 1 {
+		t.Fatalf("job 1 before cancel = %q with files %v", j.State, env.jobFiles())
+	}
+	_, _, resp := ippDo(t, env, token, ippCancelJobRequest(2, 1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if len(resp.Groups) != 1 || resp.Groups[0].Tag != ipp.DelimiterOperation {
+		t.Errorf("Cancel-Job groups = %d, want only the operation group", len(resp.Groups))
+	}
+	j = env.ippJobByID(1)
+	if j.State != protocol.StateFailed || j.Detail != "canceled" {
+		t.Errorf("canceled job state/detail = %q/%q, want failed/canceled", j.State, j.Detail)
+	}
+	if j.FileID != "" {
+		t.Errorf("canceled job still has file id %q", j.FileID)
+	}
+	if j.Pages != 2 || j.TotalPages != 4 || j.Person != "member-001" || j.Printer != "harbour-front" {
+		t.Errorf("canceled job lost fields: %+v", j)
+	}
+	if files := env.jobFiles(); len(files) != 0 {
+		t.Errorf("files after cancel = %v, want none", files)
+	}
+	if !strings.Contains(env.logs.String(), "job "+j.ID+" canceled") {
+		t.Error("logs have no canceled entry for the job")
+	}
+	if strings.Contains(env.logs.String(), token) {
+		t.Error("logs contain the address token")
+	}
+	before := env.ippSnapshot()
+	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(3, 1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	env.ippAssertSnapshotUnchanged(before, "repeat Cancel-Job")
+	_, _, resp = ippDo(t, env, token, ippGetJobRequest(4, 1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	g := ippJobGroup(t, resp)
+	if v, ok := g.Enum("job-state"); !ok || v != 8 {
+		t.Errorf("canceled job-state = (%d, %v), want 8", v, ok)
+	}
+	if v, ok := g.Int("job-impressions-completed"); !ok || v != 0 {
+		t.Errorf("canceled job-impressions-completed = (%d, %v), want 0", v, ok)
+	}
+
+	// A printing job cannot be canceled; a printed one cannot either.
+	clock.Tick(2 * time.Minute)
+	ippPrintJob(t, env, token, 5, makeTestPDF(1))
+	j = env.ippJobByID(2)
+	claimed := env.claimOK(testPCFrontToken, "harbour-front-pc")
+	if claimed.JobID != j.ID {
+		t.Fatalf("claimed %q, want %q", claimed.JobID, j.ID)
+	}
+	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(6, 2))
+	ippExpectStatus(t, resp, ipp.StatusClientErrorNotPossible)
+	if env.ippJobByID(2).State != protocol.StatePrinting {
+		t.Errorf("printing job changed state after refused cancel")
+	}
+	if r, b := env.report(testPCFrontToken, j.ID, protocol.Report{Result: protocol.ResultPrinted, PagesPrinted: 1}); r.StatusCode != http.StatusOK {
+		t.Fatalf("report printed status = %d (body %s)", r.StatusCode, b)
+	}
+	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(7, 2))
+	ippExpectStatus(t, resp, ipp.StatusClientErrorNotPossible)
+	if env.ippJobByID(2).State != protocol.StatePrinted {
+		t.Errorf("printed job changed state after refused cancel")
+	}
+
+	// A failed job cancel is idempotent; an unknown-result job is not
+	// cancelable.
+	clock.Tick(2 * time.Minute)
+	ippPrintJob(t, env, token, 8, makeTestPDF(1))
+	j = env.ippJobByID(3)
+	claimed = env.claimOK(testPCFrontToken, "harbour-front-pc")
+	if claimed.JobID != j.ID {
+		t.Fatalf("claimed %q, want %q", claimed.JobID, j.ID)
+	}
+	if r, b := env.report(testPCFrontToken, j.ID, protocol.Report{Result: protocol.ResultFailed, PagesPrinted: 0}); r.StatusCode != http.StatusOK {
+		t.Fatalf("report failed status = %d (body %s)", r.StatusCode, b)
+	}
+	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(9, 3))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+
+	clock.Tick(2 * time.Minute)
+	ippPrintJob(t, env, token, 10, makeTestPDF(1))
+	j = env.ippJobByID(4)
+	claimed = env.claimOK(testPCFrontToken, "harbour-front-pc")
+	if claimed.JobID != j.ID {
+		t.Fatalf("claimed %q, want %q", claimed.JobID, j.ID)
+	}
+	if r, b := env.report(testPCFrontToken, j.ID, protocol.Report{Result: protocol.ResultUnknown, PagesPrinted: 0}); r.StatusCode != http.StatusOK {
+		t.Fatalf("report unknown status = %d (body %s)", r.StatusCode, b)
+	}
+	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(11, 4))
+	ippExpectStatus(t, resp, ipp.StatusClientErrorNotPossible)
+	if env.ippJobByID(4).State != protocol.StateUnknown {
+		t.Errorf("unknown-result job changed state after refused cancel")
+	}
+
+	// An expired job cancel is idempotent.
+	clock.Tick(2 * time.Minute)
+	ippPrintJob(t, env, token, 12, makeTestPDF(1))
+	j = env.ippJobByID(5)
+	clock.Tick(25 * time.Hour)
+	env.svc.Sweep()
+	if env.ippJobByID(5).State != protocol.StateExpired {
+		t.Fatalf("job 5 state = %q, want expired", env.ippJobByID(5).State)
+	}
+	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(13, 5))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+
+	// Other people's and other printers' jobs are not found and stay queued.
+	ippPrintJob(t, env, token, 14, makeTestPDF(1))
+	j = env.ippJobByID(6)
+	if j.State != protocol.StateQueued {
+		t.Fatalf("job 6 state = %q, want queued", j.State)
+	}
+	_, _, resp = ippDo(t, env, otherToken, ippCancelJobRequest(1, 6))
+	ippExpectStatus(t, resp, ipp.StatusClientErrorNotFound)
+	_, _, resp = ippDo(t, env, monoToken, ippCancelJobRequest(2, 6))
+	ippExpectStatus(t, resp, ipp.StatusClientErrorNotFound)
+	if env.ippJobByID(6).State != protocol.StateQueued {
+		t.Errorf("job 6 state = %q after refused cancels, want queued", env.ippJobByID(6).State)
+	}
+	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(15, 6))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+
+	// Bad or unknown job selectors.
+	badSelectors := []*ipp.Request{
+		ippRequest(ipp.OpCancelJob, 20, ippGroup(ipp.DelimiterOperation, ippOpAttrs()...)),
+		ippCancelJobRequest(21, 0),
+		ippRequest(ipp.OpCancelJob, 22, ippGroup(ipp.DelimiterOperation, ippOpAttrs(ippReqKeyword("job-id", "1"))...)),
+		ippRequest(ipp.OpCancelJob, 23, ippGroup(ipp.DelimiterOperation, ippOpAttrs(ippReqURI("job-uri", "https://prints.harbour-house.example/print/other/1"))...)),
+	}
+	for i, req := range badSelectors {
+		_, _, resp = ippDo(t, env, token, req)
+		ippExpectStatus(t, resp, ipp.StatusClientErrorBadRequest)
+		if resp.RequestID != req.RequestID {
+			t.Errorf("bad selector %d: response id = %d, want %d", i, resp.RequestID, req.RequestID)
+		}
+	}
+	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(24, 999))
+	ippExpectStatus(t, resp, ipp.StatusClientErrorNotFound)
+
+	// Canceling a pending Create-Job job removes it; another address cannot
+	// cancel it and the owner's next cancel finds nothing.
+	_, _, resp = ippDo(t, env, token, ippCreateJobRequest(30, "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 7 {
+		t.Fatalf("pending Create-Job job-id = %d, want 7", id)
+	}
+	_, _, resp = ippDo(t, env, otherToken, ippCancelJobRequest(3, 7))
+	ippExpectStatus(t, resp, ipp.StatusClientErrorNotFound)
+	if snap := env.ippSnapshot(); snap.pending != 1 {
+		t.Errorf("pending after other address cancel = %d, want 1", snap.pending)
+	}
+	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(31, 7))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if snap := env.ippSnapshot(); snap.pending != 0 {
+		t.Errorf("pending after owner cancel = %d, want 0", snap.pending)
+	}
+	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(32, 7))
+	ippExpectStatus(t, resp, ipp.StatusClientErrorNotFound)
+	env.ippAssertNoTempFiles()
+}
+
+func ippRawHeader(major, minor byte, code uint16, requestID int32) []byte {
+	b := make([]byte, 8)
+	b[0] = major
+	b[1] = minor
+	binary.BigEndian.PutUint16(b[2:4], code)
+	binary.BigEndian.PutUint32(b[4:8], uint32(requestID))
+	return b
+}
+
+func TestIPPProtocolErrors(t *testing.T) {
+	env, _ := newIPPClockEnv(t, nil)
+	token := env.ippNewAddress("member-001", "harbour-front")
+	printerURI := "https://prints.harbour-house.example/print/" + token
+	validBody := ippEncodeRequest(t, ippGetPrinterRequest(1))[8:]
+
+	// Unsupported operations are refused with server-error-operation-not-supported.
+	unsupported := []ipp.OperationID{0x0001, 0x0003, 0x0007, 0x0010, 0x0039, 0xFFFF}
+	for i, op := range unsupported {
+		req := ippRequest(op, int32(i+1), ippGroup(ipp.DelimiterOperation, ippOpAttrs()...))
+		_, _, resp := ippDo(t, env, token, req)
+		ippExpectStatus(t, resp, ipp.StatusServerErrorOperationNotSupported)
+		if resp.RequestID != int32(i+1) || resp.Version != (ipp.Version{Major: 1, Minor: 1}) {
+			t.Errorf("op 0x%04X: response version %d.%d id %d", uint16(op), resp.Version.Major, resp.Version.Minor, resp.RequestID)
+		}
+	}
+
+	// IPP/1.0 and IPP/2.1+ are refused with server-error-version-not-supported
+	// and answered with version 1.1 and the caller's request-id.
+	for i, ver := range []ipp.Version{{Major: 1, Minor: 0}, {Major: 2, Minor: 1}, {Major: 3, Minor: 0}} {
+		req := ippGetPrinterRequest(int32(10 + i))
+		req.Version = ver
+		_, body, resp := ippDo(t, env, token, req)
+		ippExpectStatus(t, resp, ipp.StatusServerErrorVersionNotSupported)
+		if resp.Version != (ipp.Version{Major: 1, Minor: 1}) {
+			t.Errorf("version %d.%d: response version = %d.%d, want 1.1", ver.Major, ver.Minor, resp.Version.Major, resp.Version.Minor)
+		}
+		if resp.RequestID != int32(10+i) {
+			t.Errorf("version %d.%d: response id = %d, want %d", ver.Major, ver.Minor, resp.RequestID, 10+i)
+		}
+		if bytes.Contains(body, []byte(token)) {
+			t.Errorf("version %d.%d: response echoes the token", ver.Major, ver.Minor)
+		}
+	}
+
+	// Version 0.0 is refused by the codec with the same status, version 1.1
+	// and the request-id from the header.
+	wire := append(ippRawHeader(0, 0, uint16(ipp.OpGetPrinterAttributes), 17), validBody...)
+	_, body := ippPostWire(t, env, token, wire)
+	resp := ippReadResponse(t, body)
+	ippExpectStatus(t, resp, ipp.StatusServerErrorVersionNotSupported)
+	if resp.Version != (ipp.Version{Major: 1, Minor: 1}) || resp.RequestID != 17 {
+		t.Errorf("version 0.0 response version %d.%d id %d, want 1.1 id 17", resp.Version.Major, resp.Version.Minor, resp.RequestID)
+	}
+
+	// IPP/2.0 is accepted and echoed.
+	req20 := ippGetPrinterRequest(18)
+	req20.Version = ipp.Version{Major: 2, Minor: 0}
+	_, _, resp = ippDo(t, env, token, req20)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if resp.Version != (ipp.Version{Major: 2, Minor: 0}) || resp.RequestID != 18 {
+		t.Errorf("version 2.0 response version %d.%d id %d, want 2.0 id 18", resp.Version.Major, resp.Version.Minor, resp.RequestID)
+	}
+	ippPrinterGroup(t, resp)
+
+	// A request-id of 0 or negative is refused with bad-request, answered
+	// with version 1.1 and request-id 1.
+	for _, id := range []int32{0, -1} {
+		wire := append(ippRawHeader(1, 1, uint16(ipp.OpGetPrinterAttributes), id), validBody...)
+		_, body := ippPostWire(t, env, token, wire)
+		resp := ippReadResponse(t, body)
+		ippExpectStatus(t, resp, ipp.StatusClientErrorBadRequest)
+		if resp.Version != (ipp.Version{Major: 1, Minor: 1}) || resp.RequestID != 1 {
+			t.Errorf("request-id %d: response version %d.%d id %d, want 1.1 id 1", id, resp.Version.Major, resp.Version.Minor, resp.RequestID)
+		}
+	}
+
+	// A truncated header, an empty body and a truncated attribute section are
+	// bad requests answered with version 1.1 and request-id 1 (or the header
+	// request-id when the header was complete).
+	for _, tc := range []struct {
+		name string
+		wire []byte
+		id   int32
+	}{
+		{"empty", nil, 1},
+		{"short header", []byte{1, 1, 0, 0x0B}, 1},
+		{"header only", ippRawHeader(1, 1, uint16(ipp.OpGetPrinterAttributes), 5), 5},
+		{"truncated section", append(ippRawHeader(1, 1, uint16(ipp.OpGetPrinterAttributes), 5), 0x01), 5},
+		{"reserved delimiter", append(ippRawHeader(1, 1, uint16(ipp.OpGetPrinterAttributes), 5), 0x00, 0x03), 5},
+	} {
+		_, body := ippPostWire(t, env, token, tc.wire)
+		resp := ippReadResponse(t, body)
+		ippExpectStatus(t, resp, ipp.StatusClientErrorBadRequest)
+		if resp.Version != (ipp.Version{Major: 1, Minor: 1}) || resp.RequestID != tc.id {
+			t.Errorf("%s: response version %d.%d id %d, want 1.1 id %d", tc.name, resp.Version.Major, resp.Version.Minor, resp.RequestID, tc.id)
+		}
+		if bytes.Contains(body, []byte(token)) {
+			t.Errorf("%s: response echoes the token", tc.name)
+		}
+	}
+
+	// An attribute section over the codec's 1 MiB limit is refused with
+	// request-entity-too-large.
+	bigAttrs := make([]ipp.Attribute, 0, 33)
+	for i := 0; i < 33; i++ {
+		bigAttrs = append(bigAttrs, ipp.Attribute{
+			Tag:    ipp.TagOctetString,
+			Name:   "a" + strconv.Itoa(i),
+			Values: [][]byte{make([]byte, 32767)},
+		})
+	}
+	bigReq := ippRequest(ipp.OpGetPrinterAttributes, 5, ippGroup(ipp.DelimiterOperation, bigAttrs...))
+	_, body = ippPostWire(t, env, token, ippEncodeRequest(t, bigReq))
+	resp = ippReadResponse(t, body)
+	ippExpectStatus(t, resp, ipp.StatusClientErrorRequestEntityTooLarge)
+	if resp.RequestID != 5 {
+		t.Errorf("oversized section response id = %d, want 5", resp.RequestID)
+	}
+
+	// Unknown group delimiters (0x06 through 0x0F) are skipped whole, not
+	// refused: a request that carries one still works.
+	for tag := byte(0x06); tag <= 0x0F; tag++ {
+		wire := append(ippRawHeader(1, 1, uint16(ipp.OpGetPrinterAttributes), int32(40+tag)), tag, 0x03)
+		_, body := ippPostWire(t, env, token, wire)
+		resp := ippReadResponse(t, body)
+		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+		if resp.RequestID != int32(40+tag) {
+			t.Errorf("unknown delimiter 0x%02X: response id = %d", tag, resp.RequestID)
+		}
+		ippPrinterGroup(t, resp)
+	}
+
+	// Hostile byte strings never crash the handler and always get a
+	// well-formed IPP response that does not echo the token.
+	hostile := [][]byte{
+		make([]byte, 64),
+		bytes.Repeat([]byte{0xFF}, 64),
+		bytes.Repeat([]byte{0x01}, 64),
+		{0x01},
+		{0x00, 0x00},
+		append(ippRawHeader(1, 1, uint16(ipp.OpGetPrinterAttributes), 7), bytes.Repeat([]byte{0x34}, 200)...),
+	}
+	lcg := make([]byte, 256)
+	x := uint32(0x12345678)
+	for i := range lcg {
+		x = x*1664525 + 1013904223
+		lcg[i] = byte(x >> 24)
+	}
+	hostile = append(hostile, lcg)
+	for i, wire := range hostile {
+		httpResp, body := ippPostWire(t, env, token, wire)
+		if httpResp.StatusCode != http.StatusOK {
+			t.Errorf("hostile %d: HTTP status = %d, want 200", i, httpResp.StatusCode)
+			continue
+		}
+		if ct := httpResp.Header.Get("Content-Type"); ct != "application/ipp" {
+			t.Errorf("hostile %d: Content-Type = %q, want application/ipp", i, ct)
+		}
+		resp := ippReadResponse(t, body)
+		if resp.Status == ipp.StatusSuccessfulOK {
+			t.Errorf("hostile %d: status = 0x0000, want an error", i)
+		}
+		if bytes.Contains(body, []byte(token)) {
+			t.Errorf("hostile %d: response echoes the token", i)
+		}
+	}
+
+	// HTTP-level handling: only POST with application/ipp (parameters
+	// allowed) reaches the IPP handler.
+	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete, http.MethodHead} {
+		httpResp, body := env.do(method, "/print/"+token, "", nil, nil, "")
+		if httpResp.StatusCode != http.StatusMethodNotAllowed {
+			t.Errorf("%s /print/<token> status = %d, want 405", method, httpResp.StatusCode)
+		}
+		if ct := httpResp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+			t.Errorf("%s /print/<token> Content-Type = %q, want text/plain", method, ct)
+		}
+		if bytes.Contains(body, []byte(token)) {
+			t.Errorf("%s /print/<token> body echoes the token", method)
+		}
+	}
+	for _, ct := range []string{"", "text/plain", "application/json", "application/ipp2"} {
+		httpResp, body := env.do(http.MethodPost, "/print/"+token, "", nil, strings.NewReader(string(ippEncodeRequest(t, ippGetPrinterRequest(1)))), ct)
+		if httpResp.StatusCode != http.StatusBadRequest {
+			t.Errorf("Content-Type %q status = %d, want 400", ct, httpResp.StatusCode)
+		}
+		if got := httpResp.Header.Get("Content-Type"); !strings.HasPrefix(got, "text/plain") {
+			t.Errorf("Content-Type %q response Content-Type = %q, want text/plain", ct, got)
+		}
+		if bytes.Contains(body, []byte(token)) {
+			t.Errorf("Content-Type %q response echoes the token", ct)
+		}
+	}
+	// A Content-Type with parameters is accepted.
+	wire = ippEncodeRequest(t, ippGetPrinterRequest(50))
+	httpResp, body := env.do(http.MethodPost, "/print/"+token, "", nil, bytes.NewReader(wire), "application/ipp; charset=utf-8")
+	if httpResp.StatusCode != http.StatusOK {
+		t.Fatalf("Content-Type with parameters status = %d, want 200", httpResp.StatusCode)
+	}
+	ippExpectStatus(t, ippReadResponse(t, body), ipp.StatusSuccessfulOK)
+
+	// The empty token path is just an unknown address.
+	_, _, resp = ippDo(t, env, "", ippGetPrinterRequest(51))
+	ippExpectStatus(t, resp, ipp.StatusClientErrorNotAuthorized)
+
+	// Nothing in all of this created a job, a file or a replay record.
+	env.ippAssertNoStoredJob("protocol error requests")
+	if snap := env.ippSnapshot(); snap.replays != 0 || snap.pending != 0 || snap.nextID != 1 {
+		t.Errorf("protocol error requests changed IPP state: %+v", snap)
+	}
+	env.ippAssertNoTempFiles()
+}
+
+func TestIPPStatePersistsAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	env := newIPPEnvInDir(t, dir, nil)
+	token := env.ippNewAddress("member-001", "harbour-front")
+	printerURI := "https://prints.harbour-house.example/print/" + token
+	const (
+		markerDoc  = "Harbour-House-private-document-marker"
+		markerName = "Harbour-House-private-file-name.pdf"
+	)
+	pdf := append(makeTestPDF(1), []byte("\n%"+markerDoc+"\n")...)
+
+	jobID := ippPrintJob(t, env, token, 5, pdf, ippReqName("job-name", markerName))
+	if jobID != 1 {
+		t.Fatalf("first Print-Job job-id = %d, want 1", jobID)
+	}
+	_, _, resp := ippDo(t, env, token, ippCreateJobRequest(6, "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 2 {
+		t.Fatalf("Create-Job job-id = %d, want 2", id)
+	}
+	snap := env.ippSnapshot()
+	if snap.jobs != 1 || snap.files != 1 || snap.replays != 2 || snap.pending != 1 || snap.nextID != 3 {
+		t.Fatalf("before restart snapshot = %+v", snap)
+	}
+
+	// The stored IPP state holds no token, person id, document name or
+	// document content.
+	stateData, err := os.ReadFile(filepath.Join(dir, "ipp_state.json"))
+	if err != nil {
+		t.Fatalf("read ipp_state.json error = %v", err)
+	}
+	for _, secret := range []string{token, "member-001", markerDoc, markerName} {
+		if bytes.Contains(stateData, []byte(secret)) {
+			t.Errorf("ipp_state.json contains private value %q", secret)
+		}
+	}
+
+	// Restart the service on the same data folder.
+	env2 := newIPPEnvInDir(t, dir, nil)
+	// The address token still works.
+	_, _, resp = ippDo(t, env2, token, ippGetPrinterRequest(1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	ippPrinterGroup(t, resp)
+
+	// A retry of the first Print-Job returns the same job and stores nothing.
+	before := env2.ippSnapshot()
+	_, _, resp = ippDoDoc(t, env2, token, ippPrintJobRequest(5, "application/pdf", ippReqName("job-name", markerName)), pdf)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 1 {
+		t.Errorf("Print-Job retry after restart job-id = %d, want 1", id)
+	}
+	if uri := ippResponseJobURI(t, resp); uri != printerURI+"/1" {
+		t.Errorf("Print-Job retry after restart job-uri = %q, want %q", uri, printerURI+"/1")
+	}
+	env2.ippAssertSnapshotUnchanged(before, "Print-Job retry after restart")
+	if before.jobs != 1 || before.files != 1 || before.replays != 2 || before.pending != 0 || before.nextID != 3 {
+		t.Errorf("after restart snapshot = %+v, want 1 job, 1 file, 2 replays, 0 pending, next id 3", before)
+	}
+
+	// The job-id mapping survived: Get-Job-Attributes works for job 1.
+	_, _, resp = ippDo(t, env2, token, ippGetJobRequest(2, 1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	g := ippJobGroup(t, resp)
+	if v, ok := g.URI("job-uri"); !ok || v != printerURI+"/1" {
+		t.Errorf("job-uri after restart = (%q, %v), want %q", v, ok, printerURI+"/1")
+	}
+	if v, ok := g.Enum("job-state"); !ok || v != 3 {
+		t.Errorf("job-state after restart = (%d, %v), want 3", v, ok)
+	}
+
+	// New jobs continue from the persisted counter.
+	jobID = ippPrintJob(t, env2, token, 7, makeTestPDF(1))
+	if jobID != 3 {
+		t.Errorf("Print-Job after restart job-id = %d, want 3", jobID)
+	}
+	_, _, resp = ippDo(t, env2, token, ippGetJobsRequest(3, ""))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if got := ippJobIDsInResponse(t, resp); !ippSameIDs(got, []int32{3, 1}) {
+		t.Errorf("Get-Jobs after restart ids = %v, want [3 1]", got)
+	}
+
+	// The Create-Job replay record survived, but the pending job did not:
+	// its retry answers with the same job-id and Send-Document finds nothing.
+	_, _, resp = ippDo(t, env2, token, ippCreateJobRequest(6, "application/pdf"))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if id := ippResponseJobID(t, resp); id != 2 {
+		t.Errorf("Create-Job retry after restart job-id = %d, want 2", id)
+	}
+	if snap := env2.ippSnapshot(); snap.pending != 0 {
+		t.Errorf("pending after restart = %d, want 0", snap.pending)
+	}
+	ippExpectDocStatus(t, env2, token, ippSendDocumentRequest(8, 2, true, ""), pdf, ipp.StatusClientErrorNotFound)
+	env2.ippAssertNoTempFiles()
+	env.ippAssertNoTempFiles()
+}

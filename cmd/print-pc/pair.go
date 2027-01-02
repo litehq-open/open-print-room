@@ -48,19 +48,75 @@ var pairTransport = func(tlsConfig *tls.Config) *http.Transport {
 	return &http.Transport{TLSClientConfig: tlsConfig}
 }
 
+type pairServiceError struct {
+	status int
+	err    error
+}
+
+func (e *pairServiceError) Error() string {
+	return e.err.Error()
+}
+
+func (e *pairServiceError) Unwrap() error {
+	return e.err
+}
+
+type setupPairResult struct {
+	config   Config
+	response pairExchangeResponse
+	codeSent bool
+}
+
 func pairPrintPC(ctx context.Context, service, code, configPath, queue, name string, color bool) error {
+	cfg, u, err := preparePairConfig(configPath, service)
+	if err != nil {
+		return err
+	}
+	result, err := exchangePairCode(ctx, u, cfg, code, queue, name, color)
+	if err != nil {
+		return err
+	}
+	cfg = applyPairResult(cfg, service, queue, result, filepath.Dir(configPath))
+	if err := writeConfigFile(configPath, cfg); err != nil {
+		return err
+	}
+	fmt.Println("Print computer paired. Config saved.")
+	return nil
+}
+
+// pairForSetup runs the same pairing step as -pair for the setup page. It
+// returns the trusted config and the pairing response without writing the
+// config file, so the page can write it with the setup system and show the
+// pairing errors itself. codeSent is false when the pairing code was never
+// sent to the service (a folder rule or trusted config failure).
+func pairForSetup(ctx context.Context, configPath, service, code, queue, name string, color bool) (setupPairResult, error) {
+	cfg, u, err := preparePairConfig(configPath, service)
+	if err != nil {
+		return setupPairResult{codeSent: false}, err
+	}
+	result, err := exchangePairCode(ctx, u, cfg, code, queue, name, color)
+	if err != nil {
+		return setupPairResult{codeSent: true}, err
+	}
+	return setupPairResult{config: cfg, response: result, codeSent: true}, nil
+}
+
+// preparePairConfig checks the config folder and its rule, locks it, checks
+// the rule again, probes that it is writable and loads a trusted existing
+// config, all before the pairing code is sent.
+func preparePairConfig(configPath, service string) (Config, *url.URL, error) {
 	configDir := filepath.Dir(configPath)
 	if err := checkConfigFolderRoot(configDir); err != nil {
-		return err
+		return Config{}, nil, err
 	}
 	u, err := url.Parse(service)
 	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return errors.New("service must be an https URL")
+		return Config{}, nil, errors.New("service must be an https URL")
 	}
 	u.Path = strings.TrimRight(u.Path, "/")
 
 	if err := checkConfigFolder(configDir); err != nil {
-		return err
+		return Config{}, nil, err
 	}
 	folderExisted := true
 	if _, statErr := os.Lstat(configDir); os.IsNotExist(statErr) {
@@ -70,31 +126,35 @@ func pairPrintPC(ctx context.Context, service, code, configPath, queue, name str
 		if !folderExisted {
 			removeConfigFolderIfEmpty(configDir)
 		}
-		return err
+		return Config{}, nil, err
 	}
 	// Re-check after locking so a swap between the first check and the lock is
 	// caught before the pairing code is sent.
 	if err := checkConfigFolder(configDir); err != nil {
-		return err
+		return Config{}, nil, err
 	}
 	if err := probeConfigFolder(configDir); err != nil {
-		return err
+		return Config{}, nil, err
 	}
 
 	cfg, err := loadTrustedConfig(configPath, configDir)
 	if err != nil {
-		return err
+		return Config{}, nil, err
 	}
+	return cfg, u, nil
+}
 
+// exchangePairCode sends the pairing exchange request to the service.
+func exchangePairCode(ctx context.Context, u *url.URL, cfg Config, code, queue, name string, color bool) (pairExchangeResponse, error) {
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
 	if cfg.CAFile != "" {
 		pem, err := os.ReadFile(cfg.CAFile)
 		if err != nil {
-			return errors.New("CA file could not be read")
+			return pairExchangeResponse{}, errors.New("CA file could not be read")
 		}
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(pem) {
-			return errors.New("CA file has no valid certificates")
+			return pairExchangeResponse{}, errors.New("CA file has no valid certificates")
 		}
 		tlsConfig.RootCAs = pool
 	}
@@ -114,14 +174,28 @@ func pairPrintPC(ctx context.Context, service, code, configPath, queue, name str
 	body, _ := json.Marshal(pairExchangeRequest{Code: code, Version: programVersion, Queue: queue, PrinterName: name, Color: color})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String()+"/print-pc/v1/pair", bytes.NewReader(body))
 	if err != nil {
-		return errors.New("pair request could not be made")
+		return pairExchangeResponse{}, errors.New("pair request could not be made")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return errors.New("pair request failed")
+		return pairExchangeResponse{}, errors.New("pair request failed")
 	}
 	defer resp.Body.Close()
+	if err := pairExchangeError(resp); err != nil {
+		return pairExchangeResponse{}, err
+	}
+	var result pairExchangeResponse
+	if json.NewDecoder(resp.Body).Decode(&result) != nil || result.Token == "" || result.PrintPCID == "" || result.PrinterID == "" {
+		return pairExchangeResponse{}, errors.New("pair response could not be read")
+	}
+	return result, nil
+}
+
+// pairExchangeError turns a refused pairing exchange into the plain message
+// -pair shows. A 400 answer carries the service's own message; the pairing
+// code was not used in that case and is still good.
+func pairExchangeError(resp *http.Response) error {
 	if resp.StatusCode == http.StatusBadRequest {
 		var apiErr struct {
 			Error struct {
@@ -131,20 +205,21 @@ func pairPrintPC(ctx context.Context, service, code, configPath, queue, name str
 		_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&apiErr)
 		message := strings.TrimSpace(apiErr.Error.Message)
 		if strings.Contains(strings.ToLower(message), "printer name") {
-			return errors.New("the printer name was refused; use only letters, digits, space and -_.()/& (at most 60 characters), and pass a simple name with -name. The pairing code was not used and is still good.")
+			return &pairServiceError{status: resp.StatusCode, err: errors.New("the printer name was refused; use only letters, digits, space and -_.()/& (at most 60 characters), and pass a simple name with -name. The pairing code was not used and is still good.")}
 		}
 		if message != "" {
-			return errors.New("pairing was refused: " + message + " The pairing code was not used and is still good.")
+			return &pairServiceError{status: resp.StatusCode, err: errors.New("pairing was refused: " + message + " The pairing code was not used and is still good.")}
 		}
-		return errors.New("pairing was refused. The pairing code was not used and is still good.")
+		return &pairServiceError{status: resp.StatusCode, err: errors.New("pairing was refused. The pairing code was not used and is still good.")}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return errors.New("pairing code is not valid or could not be used")
+		return &pairServiceError{status: resp.StatusCode, err: errors.New("pairing code is not valid or could not be used")}
 	}
-	var result pairExchangeResponse
-	if json.NewDecoder(resp.Body).Decode(&result) != nil || result.Token == "" || result.PrintPCID == "" || result.PrinterID == "" {
-		return errors.New("pair response could not be read")
-	}
+	return nil
+}
+
+// applyPairResult fills the config fields from a successful pairing response.
+func applyPairResult(cfg Config, service, queue string, result pairExchangeResponse, configDir string) Config {
 	if queue != "" {
 		cfg.Queue = queue
 	}
@@ -164,6 +239,12 @@ func pairPrintPC(ctx context.Context, service, code, configPath, queue, name str
 	if cfg.PollSeconds == 0 {
 		cfg.PollSeconds = 25
 	}
+	return cfg
+}
+
+// writeConfigFile writes the config atomically with mode 0600 in its folder.
+func writeConfigFile(configPath string, cfg Config) error {
+	configDir := filepath.Dir(configPath)
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return errors.New("config could not be written")
@@ -188,7 +269,6 @@ func pairPrintPC(ctx context.Context, service, code, configPath, queue, name str
 	if err != nil {
 		return errors.New("config could not be written")
 	}
-	fmt.Println("Print computer paired. Config saved.")
 	return nil
 }
 

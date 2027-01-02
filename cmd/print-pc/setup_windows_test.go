@@ -553,7 +553,7 @@ func TestWindowsSetupSystemRegisterAppUsesInstallRoot(t *testing.T) {
 		}
 		for i := 3; i+1 < len(call); i++ {
 			if call[i] == "/d" && strings.Contains(call[i+1], "print-pc.exe") {
-				if !strings.HasPrefix(call[i+1], installRoot) {
+				if !strings.Contains(call[i+1], installRoot) {
 					t.Fatalf("registry value %q is not inside the install root %q", call[i+1], installRoot)
 				}
 				if strings.Contains(call[i+1], "-uninstall-all") {

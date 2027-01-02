@@ -602,6 +602,20 @@ Its HTTP client refuses redirects to another host or to a non-HTTPS address.
 Paired computers can be withdrawn in the admin page; config-file computers are
 listed as read-only.
 
+`OpenPrintRoom-Setup.exe` (or `print-pc.exe -setup`) runs the same pairing
+exchange with the same request shape from a local setup page on `127.0.0.1`.
+The page opens through a one-time secret in its opening address, swapped on
+first arrival for an `HttpOnly` `SameSite=Strict` cookie that every later
+request needs; requests without the cookie get a plain `403`. The page checks
+and locks the config folder and applies the folder and config file rules
+before it sends the pairing code, and shows the same `400` refusal messages as
+`-pair`. It prints one test page by sending a one-page PDF straight to the
+chosen queue through the spooler, with the same driver-version data type rule
+as a normal job, and a second request after it succeeded does not print again.
+The Installed apps entry is registered only after the installed `print-pc.exe`
+is checked for the administrator rights manifest. Uninstall on the page asks
+for confirmation and then runs the same steps as `print-pc -uninstall-all`.
+
 On the print PC, install and uninstall only touch `C:\Program Files\Open Print
 Room` and `%ProgramData%\Open Print Room`. Before reading the config, changing
 rights or removing anything, they refuse a link (junction, symlink or mount

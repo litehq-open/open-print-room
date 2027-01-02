@@ -37,6 +37,7 @@ type winspoolAPI struct {
 	openPrinterW      *syscall.LazyProc
 	closePrinter      *syscall.LazyProc
 	getPrinterDriverW *syscall.LazyProc
+	enumPrintersW     *syscall.LazyProc
 	startDocPrinterW  *syscall.LazyProc
 	startPagePrinter  *syscall.LazyProc
 	writePrinter      *syscall.LazyProc
@@ -104,6 +105,7 @@ func loadWinspool() (*winspoolAPI, error) {
 		openPrinterW:      dll.NewProc("OpenPrinterW"),
 		closePrinter:      dll.NewProc("ClosePrinter"),
 		getPrinterDriverW: dll.NewProc("GetPrinterDriverW"),
+		enumPrintersW:     dll.NewProc("EnumPrintersW"),
 		startDocPrinterW:  dll.NewProc("StartDocPrinterW"),
 		startPagePrinter:  dll.NewProc("StartPagePrinter"),
 		writePrinter:      dll.NewProc("WritePrinter"),

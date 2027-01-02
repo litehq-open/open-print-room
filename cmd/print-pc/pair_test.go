@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,7 +21,7 @@ func TestPairPrintPCExchange(t *testing.T) {
 		configPath:=filepath.Join(dir,"nested","config.json");initial:=Config{CAFile:caPath,TimeoutMinutes:8,PollSeconds:12};data,_:=json.Marshal(initial);if err:=os.WriteFile(configPath,data,0600);err!=nil{t.Fatal(err)}
 		old:=os.Stdout;r,w,err:=os.Pipe();if err!=nil{t.Fatal(err)};os.Stdout=w
 		callErr:=pairPrintPC(context.Background(),server.URL,"23456-789AB",configPath,"Local queue","Desk",true)
-		_ = w.Close();os.Stdout=old;out,_:=os.ReadAll(r);_ = r.Close()
+		_ = w.Close();os.Stdout=old;out,_:=io.ReadAll(r);_ = r.Close()
 		if callErr!=nil{t.Fatal(callErr)};if strings.Contains(string(out),token){t.Fatalf("stdout revealed token: %s",out)}
 		cfg,err:=LoadConfig(configPath);if err!=nil{t.Fatal(err)};if cfg.Token!=token||cfg.PrintPCID!="pc-test"||cfg.PrinterID!="printer-test"||cfg.Queue!="Local queue"{t.Fatalf("saved config = %+v",cfg)}
 	})

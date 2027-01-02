@@ -3,6 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -57,6 +61,8 @@ const setupPageEnd = `</body>
 </html>
 `
 
+const setupRefusedMessage = "Open Print Room setup refused this request."
+
 // setupFlow is the state machine behind the local setup page. It holds the
 // pairing code and the token only while they are needed, and never writes
 // them into a page or a log line.
@@ -64,6 +70,8 @@ type setupFlow struct {
 	mu          sync.Mutex
 	system      setupSystem
 	configPath  string
+	csrfToken   string
+	origin      string
 	step        setupStep
 	detected    bool
 	existing    bool
@@ -75,17 +83,31 @@ type setupFlow struct {
 	color       bool
 	paired      pairExchangeResponse
 	installOK   bool
+	printing    bool
 	message     string
 	closed      bool
 	onClose     func()
 	closeOnce   sync.Once
 }
 
-func newSetupFlow(system setupSystem, configPath string) *setupFlow {
+func newSetupFlow(system setupSystem, configPath string) (*setupFlow, error) {
+	token, err := newSetupToken()
+	if err != nil {
+		return nil, errors.New("cannot start the setup page")
+	}
 	return &setupFlow{
 		system:     system,
 		configPath: configPath,
+		csrfToken:  token,
+	}, nil
+}
+
+func newSetupToken() (string, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
 	}
+	return hex.EncodeToString(raw), nil
 }
 
 func (f *setupFlow) notifyClosed() {
@@ -99,17 +121,62 @@ func (f *setupFlow) notifyClosed() {
 func (f *setupFlow) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", f.handleIndex)
-	mux.HandleFunc("/step1", f.handleStep1)
-	mux.HandleFunc("/step2", f.handleStep2)
-	mux.HandleFunc("/step3", f.handleStep3)
-	mux.HandleFunc("/step4", f.handleStep4)
-	mux.HandleFunc("/rescan", f.handleRescan)
-	mux.HandleFunc("/repair", f.handleRepair)
-	mux.HandleFunc("/uninstall", f.handleUninstallConfirm)
-	mux.HandleFunc("/uninstall/confirm", f.handleUninstall)
-	mux.HandleFunc("/cancel", f.handleCancel)
-	mux.HandleFunc("/close", f.handleClose)
-	return mux
+	mux.HandleFunc("/step1", f.guardPost(f.handleStep1))
+	mux.HandleFunc("/step2", f.guardPost(f.handleStep2))
+	mux.HandleFunc("/step3", f.guardPost(f.handleStep3))
+	mux.HandleFunc("/step4", f.guardPost(f.handleStep4))
+	mux.HandleFunc("/rescan", f.guardPost(f.handleRescan))
+	mux.HandleFunc("/repair", f.guardPost(f.handleRepair))
+	mux.HandleFunc("/uninstall", f.guardPost(f.handleUninstallConfirm))
+	mux.HandleFunc("/uninstall/confirm", f.guardPost(f.handleUninstall))
+	mux.HandleFunc("/cancel", f.guardPost(f.handleCancel))
+	mux.HandleFunc("/close", f.guardPost(f.handleClose))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !f.sameOrigin(r, r.Method == http.MethodPost) {
+			writeSetupPlain(w, http.StatusForbidden, setupRefusedMessage)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+// sameOrigin accepts only requests addressed to the loopback address and
+// port this setup run listens on. POST requests must also carry that exact
+// Origin; a missing or foreign Origin is refused.
+func (f *setupFlow) sameOrigin(r *http.Request, requireOrigin bool) bool {
+	if f.origin == "" {
+		return false
+	}
+	wantHost := strings.TrimPrefix(f.origin, "http://")
+	if !strings.EqualFold(r.Host, wantHost) {
+		return false
+	}
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return !requireOrigin
+	}
+	return strings.EqualFold(origin, f.origin)
+}
+
+// guardPost requires the per-run token in the form body of every POST. The
+// token is compared in constant time and never logged.
+func (f *setupFlow) guardPost(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			next(w, r)
+			return
+		}
+		if err := r.ParseForm(); err != nil {
+			writeSetupPlain(w, http.StatusBadRequest, "The form could not be read.")
+			return
+		}
+		token := r.PostForm.Get("csrf")
+		if f.csrfToken == "" || subtle.ConstantTimeCompare([]byte(token), []byte(f.csrfToken)) != 1 {
+			writeSetupPlain(w, http.StatusForbidden, setupRefusedMessage)
+			return
+		}
+		next(w, r)
+	}
 }
 
 func (f *setupFlow) ensureDetectedLocked(ctx context.Context) error {
@@ -157,7 +224,11 @@ func (f *setupFlow) handleIndex(w http.ResponseWriter, r *http.Request) {
 			writeSetupPage(w, f.renderStepInstallError())
 		}
 	case stepTest:
-		writeSetupPage(w, f.renderStepTestError())
+		if f.installOK && f.message == "" {
+			writeSetupPage(w, f.renderStepInstallOK())
+		} else {
+			writeSetupPage(w, f.renderStepTestError())
+		}
 	case stepDone:
 		writeSetupPage(w, f.renderStepDone())
 	case stepExisting:
@@ -178,10 +249,6 @@ func (f *setupFlow) handleIndex(w http.ResponseWriter, r *http.Request) {
 func (f *setupFlow) handleStep1(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeSetupPlain(w, http.StatusMethodNotAllowed, "That method is not allowed here.")
-		return
-	}
-	if r.ParseForm() != nil {
-		writeSetupPlain(w, http.StatusBadRequest, "The form could not be read.")
 		return
 	}
 	f.mu.Lock()
@@ -254,10 +321,6 @@ func (f *setupFlow) handleRescan(w http.ResponseWriter, r *http.Request) {
 func (f *setupFlow) handleStep2(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeSetupPlain(w, http.StatusMethodNotAllowed, "That method is not allowed here.")
-		return
-	}
-	if r.ParseForm() != nil {
-		writeSetupPlain(w, http.StatusBadRequest, "The form could not be read.")
 		return
 	}
 	f.mu.Lock()
@@ -358,6 +421,7 @@ func (f *setupFlow) runInstallLocked(ctx context.Context) {
 	f.installOK = true
 	f.message = ""
 	f.paired.Token = ""
+	f.step = stepTest
 }
 
 func (f *setupFlow) handleStep3(w http.ResponseWriter, r *http.Request) {
@@ -400,28 +464,65 @@ func (f *setupFlow) handleStep4(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	ctx := context.Background()
 	if err := f.ensureDetectedLocked(ctx); err != nil {
+		f.mu.Unlock()
 		writeSetupPlain(w, http.StatusInternalServerError, "Open Print Room setup could not check this computer.")
 		return
 	}
 	if f.existing {
-		writeSetupPage(w, f.renderExisting())
+		body := f.renderExisting()
+		f.mu.Unlock()
+		writeSetupPage(w, body)
+		return
+	}
+	if f.step == stepDone {
+		body := f.renderStepDone()
+		f.mu.Unlock()
+		writeSetupPage(w, body)
+		return
+	}
+	if f.step == stepClosed {
+		body := f.renderClosed()
+		f.mu.Unlock()
+		writeSetupPage(w, body)
 		return
 	}
 	if !f.installOK {
 		if f.paired.Token != "" {
 			f.step = stepInstall
-			writeSetupPage(w, f.renderStepInstallError())
+			body := f.renderStepInstallError()
+			f.mu.Unlock()
+			writeSetupPage(w, body)
 		} else {
 			f.step = stepPair
-			writeSetupPage(w, f.renderStepPair())
+			body := f.renderStepPair()
+			f.mu.Unlock()
+			writeSetupPage(w, body)
 		}
 		return
 	}
+	if f.step != stepTest {
+		body := f.renderStepInstallOK()
+		f.mu.Unlock()
+		writeSetupPage(w, body)
+		return
+	}
+	if f.printing {
+		f.mu.Unlock()
+		writeSetupPlain(w, http.StatusConflict, "The test page is already being printed.")
+		return
+	}
+	f.printing = true
+	queue := f.queue
+	printerName := f.printerName
+	f.mu.Unlock()
 	f.system.Log("step 4: test page requested")
-	if err := f.system.PrintTestPage(f.queue, f.printerName); err != nil {
+	err := f.system.PrintTestPage(queue, printerName)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.printing = false
+	if err != nil {
 		f.system.Log("step 4: test page failed")
 		f.message = "The test page could not be printed. Check that the printer is on and has paper, then try again."
 		f.step = stepTest
@@ -492,6 +593,10 @@ func (f *setupFlow) handleUninstallConfirm(w http.ResponseWriter, r *http.Reques
 }
 
 func (f *setupFlow) handleCancel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeSetupPlain(w, http.StatusMethodNotAllowed, "That method is not allowed here.")
+		return
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.existing {
@@ -547,6 +652,10 @@ func (f *setupFlow) handleClose(w http.ResponseWriter, r *http.Request) {
 	f.notifyClosed()
 }
 
+func (f *setupFlow) csrfField() string {
+	return "<input type=\"hidden\" name=\"csrf\" value=\"" + html.EscapeString(f.csrfToken) + "\">\n"
+}
+
 func (f *setupFlow) renderStepPair() string {
 	var b strings.Builder
 	b.WriteString("<h2>Step 1 of 5: Service and pairing code</h2>\n")
@@ -555,6 +664,7 @@ func (f *setupFlow) renderStepPair() string {
 		b.WriteString("<p role=\"alert\">" + html.EscapeString(f.message) + "</p>\n")
 	}
 	b.WriteString("<form method=\"post\" action=\"/step1\">\n")
+	b.WriteString(f.csrfField())
 	b.WriteString("<p><label>Service address <input type=\"url\" name=\"service\" value=\"" + html.EscapeString(f.serviceURL) + "\" required></label></p>\n")
 	b.WriteString("<p><label>Pairing code <input type=\"text\" name=\"code\" autocomplete=\"off\" required></label></p>\n")
 	b.WriteString("<p><button type=\"submit\">Continue</button></p>\n")
@@ -571,10 +681,13 @@ func (f *setupFlow) renderStepPrinter() string {
 	}
 	if len(f.printers) == 0 {
 		b.WriteString("<p>No printers are installed on this computer.</p>\n")
-		b.WriteString("<form method=\"post\" action=\"/rescan\"><button type=\"submit\">Check again</button></form>\n")
+		b.WriteString("<form method=\"post\" action=\"/rescan\">\n")
+		b.WriteString(f.csrfField())
+		b.WriteString("<button type=\"submit\">Check again</button></form>\n")
 		return b.String()
 	}
 	b.WriteString("<form method=\"post\" action=\"/step2\">\n")
+	b.WriteString(f.csrfField())
 	b.WriteString("<p><label>Printer on this computer <select name=\"queue\">\n")
 	for _, printer := range f.printers {
 		b.WriteString("<option value=\"" + html.EscapeString(printer) + "\">" + html.EscapeString(printer) + "</option>\n")
@@ -595,7 +708,9 @@ func (f *setupFlow) renderStepInstallOK() string {
 	var b strings.Builder
 	b.WriteString("<h2>Step 3 of 5: Installed</h2>\n")
 	b.WriteString("<p>Open Print Room is installed and the print-pc service is running for " + html.EscapeString(f.printerName) + ".</p>\n")
-	b.WriteString("<form method=\"post\" action=\"/step4\"><button type=\"submit\">Print a test page</button></form>\n")
+	b.WriteString("<form method=\"post\" action=\"/step4\">\n")
+	b.WriteString(f.csrfField())
+	b.WriteString("<button type=\"submit\">Print a test page</button></form>\n")
 	return b.String()
 }
 
@@ -603,7 +718,9 @@ func (f *setupFlow) renderStepInstallError() string {
 	var b strings.Builder
 	b.WriteString("<h2>Step 3 of 5: Install</h2>\n")
 	b.WriteString("<p role=\"alert\">" + html.EscapeString(f.message) + "</p>\n")
-	b.WriteString("<form method=\"post\" action=\"/step3\"><button type=\"submit\">Try again</button></form>\n")
+	b.WriteString("<form method=\"post\" action=\"/step3\">\n")
+	b.WriteString(f.csrfField())
+	b.WriteString("<button type=\"submit\">Try again</button></form>\n")
 	return b.String()
 }
 
@@ -611,7 +728,9 @@ func (f *setupFlow) renderStepTestError() string {
 	var b strings.Builder
 	b.WriteString("<h2>Step 4 of 5: Test page</h2>\n")
 	b.WriteString("<p role=\"alert\">" + html.EscapeString(f.message) + "</p>\n")
-	b.WriteString("<form method=\"post\" action=\"/step4\"><button type=\"submit\">Try the test page again</button></form>\n")
+	b.WriteString("<form method=\"post\" action=\"/step4\">\n")
+	b.WriteString(f.csrfField())
+	b.WriteString("<button type=\"submit\">Try the test page again</button></form>\n")
 	return b.String()
 }
 
@@ -620,7 +739,9 @@ func (f *setupFlow) renderStepDone() string {
 	b.WriteString("<h2>Step 5 of 5: Done</h2>\n")
 	b.WriteString("<p>The printer <strong>" + html.EscapeString(f.printerName) + "</strong> is ready.</p>\n")
 	b.WriteString("<p>To add the printer on a phone or PC, open the service at <a href=\"" + html.EscapeString(f.serviceURL) + "\">" + html.EscapeString(f.serviceURL) + "</a> and use the personal printer address from the admin page with the IPP printer settings.</p>\n")
-	b.WriteString("<form method=\"post\" action=\"/close\"><button type=\"submit\">Close</button></form>\n")
+	b.WriteString("<form method=\"post\" action=\"/close\">\n")
+	b.WriteString(f.csrfField())
+	b.WriteString("<button type=\"submit\">Close</button></form>\n")
 	return b.String()
 }
 
@@ -631,8 +752,12 @@ func (f *setupFlow) renderExisting() string {
 	if f.message != "" {
 		b.WriteString("<p role=\"alert\">" + html.EscapeString(f.message) + "</p>\n")
 	}
-	b.WriteString("<form method=\"post\" action=\"/repair\"><button type=\"submit\">Repair</button></form>\n")
-	b.WriteString("<form method=\"post\" action=\"/uninstall\"><button type=\"submit\">Uninstall</button></form>\n")
+	b.WriteString("<form method=\"post\" action=\"/repair\">\n")
+	b.WriteString(f.csrfField())
+	b.WriteString("<button type=\"submit\">Repair</button></form>\n")
+	b.WriteString("<form method=\"post\" action=\"/uninstall\">\n")
+	b.WriteString(f.csrfField())
+	b.WriteString("<button type=\"submit\">Uninstall</button></form>\n")
 	return b.String()
 }
 
@@ -640,7 +765,9 @@ func (f *setupFlow) renderRepaired() string {
 	var b strings.Builder
 	b.WriteString("<h2>Repair finished</h2>\n")
 	b.WriteString("<p>Installed and running.</p>\n")
-	b.WriteString("<form method=\"post\" action=\"/close\"><button type=\"submit\">Close</button></form>\n")
+	b.WriteString("<form method=\"post\" action=\"/close\">\n")
+	b.WriteString(f.csrfField())
+	b.WriteString("<button type=\"submit\">Close</button></form>\n")
 	return b.String()
 }
 
@@ -648,8 +775,12 @@ func (f *setupFlow) renderUninstallConfirm() string {
 	var b strings.Builder
 	b.WriteString("<h2>Remove Open Print Room?</h2>\n")
 	b.WriteString("<p>This removes the print-pc service, the program and all settings and logs in the data folder.</p>\n")
-	b.WriteString("<form method=\"post\" action=\"/uninstall/confirm\"><button type=\"submit\">Remove Open Print Room</button></form>\n")
-	b.WriteString("<form method=\"post\" action=\"/cancel\"><button type=\"submit\">Cancel</button></form>\n")
+	b.WriteString("<form method=\"post\" action=\"/uninstall/confirm\">\n")
+	b.WriteString(f.csrfField())
+	b.WriteString("<button type=\"submit\">Remove Open Print Room</button></form>\n")
+	b.WriteString("<form method=\"post\" action=\"/cancel\">\n")
+	b.WriteString(f.csrfField())
+	b.WriteString("<button type=\"submit\">Cancel</button></form>\n")
 	return b.String()
 }
 
@@ -657,7 +788,9 @@ func (f *setupFlow) renderRemoved() string {
 	var b strings.Builder
 	b.WriteString("<h2>Open Print Room was removed</h2>\n")
 	b.WriteString("<p>The print-pc service, program, settings and logs were removed.</p>\n")
-	b.WriteString("<form method=\"post\" action=\"/close\"><button type=\"submit\">Close</button></form>\n")
+	b.WriteString("<form method=\"post\" action=\"/close\">\n")
+	b.WriteString(f.csrfField())
+	b.WriteString("<button type=\"submit\">Close</button></form>\n")
 	return b.String()
 }
 

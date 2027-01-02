@@ -43,6 +43,7 @@ type fakeSetupSystem struct {
 	installErr     error
 	printCalls     []fakePrintCall
 	printErr       error
+	printFn        func(queue, name string) error
 	registerCalls  int
 	registerErr    error
 	uninstallCalls []bool
@@ -111,9 +112,14 @@ func (f *fakeSetupSystem) Install(ctx context.Context, configPath string) error 
 
 func (f *fakeSetupSystem) PrintTestPage(queue, name string) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.printCalls = append(f.printCalls, fakePrintCall{queue: queue, name: name})
-	return f.printErr
+	fn := f.printFn
+	err := f.printErr
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(queue, name)
+	}
+	return err
 }
 
 func (f *fakeSetupSystem) RegisterApp(ctx context.Context, version string) error {
@@ -152,30 +158,62 @@ func (f *fakeSetupSystem) logText() string {
 type setupPageClient struct {
 	t      *testing.T
 	h      http.Handler
+	mu     sync.Mutex
 	bodies []string
+	token  string
+	origin string
+	host   string
 }
 
 func (c *setupPageClient) do(method, path string, form url.Values) *httptest.ResponseRecorder {
 	c.t.Helper()
+	return c.doWith(method, path, form, c.token, c.origin, c.host)
+}
+
+func (c *setupPageClient) doWith(method, path string, form url.Values, token, origin, host string) *httptest.ResponseRecorder {
+	c.t.Helper()
+	values := url.Values{}
+	for key, list := range form {
+		values[key] = append([]string(nil), list...)
+	}
+	if method == http.MethodPost && token != "" {
+		values.Set("csrf", token)
+	}
 	var body io.Reader
-	if form != nil {
-		body = strings.NewReader(form.Encode())
+	if len(values) > 0 {
+		body = strings.NewReader(values.Encode())
 	}
 	req := httptest.NewRequest(method, path, body)
-	if form != nil {
+	if len(values) > 0 {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	req.Host = host
+	if origin != "" {
+		req.Header.Set("Origin", origin)
 	}
 	w := httptest.NewRecorder()
 	c.h.ServeHTTP(w, req)
+	c.mu.Lock()
 	c.bodies = append(c.bodies, w.Body.String())
+	c.mu.Unlock()
 	return w
 }
 
 func newSetupTestClient(t *testing.T, system *fakeSetupSystem) (*setupFlow, *setupPageClient) {
 	t.Helper()
 	configPath := filepath.Join(t.TempDir(), "Open Print Room", "print-pc.json")
-	flow := newSetupFlow(system, configPath)
-	return flow, &setupPageClient{t: t, h: flow.handler()}
+	flow, err := newSetupFlow(system, configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flow.origin = "http://127.0.0.1:54321"
+	return flow, &setupPageClient{
+		t:      t,
+		h:      flow.handler(),
+		token:  flow.csrfToken,
+		origin: flow.origin,
+		host:   "127.0.0.1:54321",
+	}
 }
 
 func assertSetupContains(t *testing.T, body string, wants ...string) {
@@ -448,8 +486,18 @@ func TestSetupFlowSecondRunDetectsInstallAndDoesNotDuplicate(t *testing.T) {
 	}
 
 	system.existing = true
-	secondFlow := newSetupFlow(system, flow.configPath)
-	secondClient := &setupPageClient{t: t, h: secondFlow.handler()}
+	secondFlow, err := newSetupFlow(system, flow.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondFlow.origin = flow.origin
+	secondClient := &setupPageClient{
+		t:      t,
+		h:      secondFlow.handler(),
+		token:  secondFlow.csrfToken,
+		origin: secondFlow.origin,
+		host:   "127.0.0.1:54321",
+	}
 	w := secondClient.do(http.MethodGet, "/", nil)
 	assertSetupContains(t, w.Body.String(), "already installed", "Repair", "Uninstall")
 	if len(system.pairCalls) != 1 || system.installCalls != 1 || len(system.writeConfigs) != 1 {
@@ -621,6 +669,183 @@ func TestSetupFlowTestPageFailureAllowsRetry(t *testing.T) {
 	assertSetupContains(t, w.Body.String(), "Step 5 of 5", "Done")
 	if len(system.printCalls) != 2 {
 		t.Errorf("test page calls = %d, want 2", len(system.printCalls))
+	}
+}
+
+func TestSetupFlowRefusesPostWithoutCSRFToken(t *testing.T) {
+	system := &fakeSetupSystem{printers: []string{"Harbour Front"}}
+	_, client := newSetupTestClient(t, system)
+	client.do(http.MethodGet, "/", nil)
+	w := client.doWith(http.MethodPost, "/step1", url.Values{
+		"service": {"https://prints.harbour-house.example"},
+		"code":    {"23456-789AB"},
+	}, "", client.origin, client.host)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("POST /step1 without token status = %d, want %d", w.Code, http.StatusForbidden)
+	}
+	if system.listCalls != 0 {
+		t.Errorf("printers listed after a refused step 1: %d", system.listCalls)
+	}
+	client.do(http.MethodPost, "/step1", url.Values{
+		"service": {"https://prints.harbour-house.example"},
+		"code":    {"23456-789AB"},
+	})
+	w = client.doWith(http.MethodPost, "/step2", url.Values{
+		"queue": {"Harbour Front"},
+		"name":  {"Front office"},
+	}, "", client.origin, client.host)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("POST /step2 without token status = %d, want %d", w.Code, http.StatusForbidden)
+	}
+	if len(system.pairCalls) != 0 || len(system.writeConfigs) != 0 || system.installCalls != 0 {
+		t.Fatalf("state changed after a refused step 2: pair=%d config=%d install=%d", len(system.pairCalls), len(system.writeConfigs), system.installCalls)
+	}
+	client.do(http.MethodPost, "/step2", url.Values{
+		"queue": {"Harbour Front"},
+		"name":  {"Front office"},
+	})
+	w = client.doWith(http.MethodPost, "/step4", nil, "", client.origin, client.host)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("POST /step4 without token status = %d, want %d", w.Code, http.StatusForbidden)
+	}
+	if len(system.printCalls) != 0 {
+		t.Fatalf("test page printed after a refused step 4: %d calls", len(system.printCalls))
+	}
+	w = client.do(http.MethodPost, "/step4", nil)
+	assertSetupContains(t, w.Body.String(), "Step 5 of 5", "Done")
+	if len(system.printCalls) != 1 {
+		t.Fatalf("test page calls = %d, want 1", len(system.printCalls))
+	}
+}
+
+func TestSetupFlowRefusesUninstallWithoutCSRFToken(t *testing.T) {
+	system := &fakeSetupSystem{existing: true}
+	flow, client := newSetupTestClient(t, system)
+	client.do(http.MethodGet, "/", nil)
+	w := client.doWith(http.MethodPost, "/uninstall/confirm", nil, "", client.origin, client.host)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("POST /uninstall/confirm without token status = %d, want %d", w.Code, http.StatusForbidden)
+	}
+	if len(system.uninstallCalls) != 0 {
+		t.Fatalf("uninstall ran after a refused request: %v", system.uninstallCalls)
+	}
+	if flow.step == stepRemoved {
+		t.Fatal("flow moved to removed after a refused request")
+	}
+	w = client.do(http.MethodPost, "/uninstall/confirm", nil)
+	assertSetupContains(t, w.Body.String(), "was removed")
+	if len(system.uninstallCalls) != 1 {
+		t.Fatalf("uninstall calls = %d, want 1", len(system.uninstallCalls))
+	}
+}
+
+func TestSetupFlowRefusesForeignOriginAndHost(t *testing.T) {
+	system := &fakeSetupSystem{existing: true}
+	_, client := newSetupTestClient(t, system)
+	client.do(http.MethodGet, "/", nil)
+	cases := []struct {
+		name   string
+		token  string
+		origin string
+		host   string
+	}{
+		{name: "foreign origin", token: client.token, origin: "http://evil.example", host: client.host},
+		{name: "missing origin", token: client.token, origin: "", host: client.host},
+		{name: "foreign host", token: client.token, origin: client.origin, host: "evil.example:54321"},
+		{name: "wrong token", token: "not-the-token", origin: client.origin, host: client.host},
+	}
+	for _, tc := range cases {
+		w := client.doWith(http.MethodPost, "/uninstall/confirm", nil, tc.token, tc.origin, tc.host)
+		if w.Code != http.StatusForbidden {
+			t.Errorf("%s status = %d, want %d", tc.name, w.Code, http.StatusForbidden)
+		}
+	}
+	w := client.doWith(http.MethodGet, "/", nil, "", "", "evil.example:54321")
+	if w.Code != http.StatusForbidden {
+		t.Errorf("GET / with foreign host status = %d, want %d", w.Code, http.StatusForbidden)
+	}
+	if len(system.uninstallCalls) != 0 {
+		t.Fatalf("uninstall ran after refused requests: %v", system.uninstallCalls)
+	}
+	w = client.do(http.MethodPost, "/uninstall/confirm", nil)
+	assertSetupContains(t, w.Body.String(), "was removed")
+	if len(system.uninstallCalls) != 1 {
+		t.Fatalf("uninstall calls = %d, want 1", len(system.uninstallCalls))
+	}
+}
+
+func TestSetupFlowTestPagePrintsOnlyOnce(t *testing.T) {
+	system := &fakeSetupSystem{printers: []string{"Harbour Front"}}
+	flow, client := newSetupTestClient(t, system)
+	client.do(http.MethodGet, "/", nil)
+	client.do(http.MethodPost, "/step1", url.Values{
+		"service": {"https://prints.harbour-house.example"},
+		"code":    {"23456-789AB"},
+	})
+	client.do(http.MethodPost, "/step2", url.Values{
+		"queue": {"Harbour Front"},
+		"name":  {"Front office"},
+	})
+	w := client.do(http.MethodPost, "/step4", nil)
+	assertSetupContains(t, w.Body.String(), "Step 5 of 5", "Done")
+	if len(system.printCalls) != 1 {
+		t.Fatalf("test page calls = %d, want 1", len(system.printCalls))
+	}
+	if flow.step != stepDone {
+		t.Fatalf("step after test page = %v, want stepDone", flow.step)
+	}
+	w = client.do(http.MethodPost, "/step4", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("second POST /step4 status = %d", w.Code)
+	}
+	assertSetupContains(t, w.Body.String(), "Step 5 of 5", "Done")
+	if len(system.printCalls) != 1 {
+		t.Fatalf("second POST /step4 printed again: %d calls", len(system.printCalls))
+	}
+	w = client.do(http.MethodGet, "/", nil)
+	assertSetupContains(t, w.Body.String(), "Step 5 of 5", "Done")
+	if len(system.printCalls) != 1 {
+		t.Fatalf("GET / after done printed again: %d calls", len(system.printCalls))
+	}
+}
+
+func TestSetupFlowRefusesTestPageWhilePrinting(t *testing.T) {
+	system := &fakeSetupSystem{printers: []string{"Harbour Front"}}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	system.printFn = func(queue, name string) error {
+		close(entered)
+		<-release
+		return nil
+	}
+	_, client := newSetupTestClient(t, system)
+	client.do(http.MethodGet, "/", nil)
+	client.do(http.MethodPost, "/step1", url.Values{
+		"service": {"https://prints.harbour-house.example"},
+		"code":    {"23456-789AB"},
+	})
+	client.do(http.MethodPost, "/step2", url.Values{
+		"queue": {"Harbour Front"},
+		"name":  {"Front office"},
+	})
+	first := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		first <- client.do(http.MethodPost, "/step4", nil)
+	}()
+	select {
+	case <-entered:
+	case w := <-first:
+		t.Fatalf("first test page request ended before printing: status %d", w.Code)
+	}
+	second := client.do(http.MethodPost, "/step4", nil)
+	if second.Code != http.StatusConflict {
+		t.Fatalf("POST /step4 while printing status = %d, want %d", second.Code, http.StatusConflict)
+	}
+	close(release)
+	w := <-first
+	assertSetupContains(t, w.Body.String(), "Step 5 of 5", "Done")
+	if len(system.printCalls) != 1 {
+		t.Fatalf("test page calls = %d, want 1", len(system.printCalls))
 	}
 }
 

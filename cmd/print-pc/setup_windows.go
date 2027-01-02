@@ -30,7 +30,10 @@ const (
 	mbIconQuestion         = 0x00000020
 	mbDefaultButton2       = 0x00000100
 	idYes                  = 6
+	selfDeleteAttempts     = 30
 )
+
+const errorInsufficientBuffer syscall.Errno = 122
 
 var (
 	setupUser32DLL           = syscall.NewLazyDLL("user32.dll")
@@ -40,7 +43,11 @@ var (
 	logSetupWriter io.Writer = os.Stderr
 
 	startSelfDelete = func(exe, dir string) error {
-		cmd := exec.Command("cmd.exe", "/c", "ping", "127.0.0.1", "-n", "3", ">nul", "&", "del", "/f", "/q", exe, "&", "rmdir", dir)
+		script := selfDeleteScript(exe, dir)
+		cmd := exec.Command("cmd.exe")
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			CmdLine: `cmd.exe /s /c "` + script + `"`,
+		}
 		return cmd.Start()
 	}
 
@@ -49,6 +56,19 @@ var (
 	setupDriver  driverVersion = winDriverVersion{}
 	setupSpooler spooler       = winSpooler{}
 )
+
+// selfDeleteScript builds a bounded command that deletes the installed
+// program after this process exits and removes the program folder. It retries
+// because the service or the process itself can still hold the file briefly.
+func selfDeleteScript(exe, dir string) string {
+	return fmt.Sprintf(
+		`for /l %%i in (1,1,%d) do @(del /f /q "%s" >nul 2>&1 & if exist "%s" ping -n 2 127.0.0.1 >nul) & rmdir /q "%s"`,
+		selfDeleteAttempts,
+		exe,
+		exe,
+		dir,
+	)
+}
 
 // windowsSetupSystem connects the setup flow to the real Windows service,
 // spooler, filesystem and registry.
@@ -151,13 +171,23 @@ type printerInfo4 struct {
 	Attributes  uint32
 }
 
+// enumPrintersFirstCallError reports whether the first EnumPrintersW call
+// failed. Only ERROR_INSUFFICIENT_BUFFER means the caller should retry with
+// the reported buffer size; any other failure is a real error.
+func enumPrintersFirstCallError(r1 uintptr, e1 error) error {
+	if r1 == 0 && e1 != errorInsufficientBuffer {
+		return winspoolError("list printers", e1)
+	}
+	return nil
+}
+
 // enumerateInstalledPrinters lists local and connected print queues with
 // EnumPrintersW level 4, the same spooler API the rest of print-pc uses.
 func enumerateInstalledPrinters() ([]string, error) {
 	flags := uint32(printerEnumLocal | printerEnumConnections)
 	var needed uint32
 	var count uint32
-	procWinspoolEnumPrinters.Call(
+	r1, _, e1 := procWinspoolEnumPrinters.Call(
 		uintptr(flags),
 		0,
 		4,
@@ -166,11 +196,14 @@ func enumerateInstalledPrinters() ([]string, error) {
 		uintptr(unsafe.Pointer(&needed)),
 		uintptr(unsafe.Pointer(&count)),
 	)
+	if err := enumPrintersFirstCallError(r1, e1); err != nil {
+		return nil, err
+	}
 	if needed == 0 {
 		return []string{}, nil
 	}
 	buf := make([]byte, needed)
-	r1, _, e1 := procWinspoolEnumPrinters.Call(
+	r1, _, e1 = procWinspoolEnumPrinters.Call(
 		uintptr(flags),
 		0,
 		4,
@@ -250,12 +283,12 @@ func registerAppWith(ctx context.Context, runner commandRunner, version, directo
 }
 
 func removeAppRegistration(ctx context.Context, runner commandRunner) error {
-	out, err := runner(ctx, "reg.exe", "delete", uninstallRegistryKey, "/f")
-	if err != nil {
-		text := strings.ToLower(string(out) + " " + err.Error())
-		if strings.Contains(text, "unable to find") || strings.Contains(text, "not found") || strings.Contains(text, "cannot find") {
-			return nil
-		}
+	if _, err := runner(ctx, "reg.exe", "query", uninstallRegistryKey); err != nil {
+		// reg.exe exits non-zero when the key is absent, and its message text
+		// is translated on non-English Windows, so trust the exit status.
+		return nil
+	}
+	if _, err := runner(ctx, "reg.exe", "delete", uninstallRegistryKey, "/f"); err != nil {
 		return errors.New("cannot remove Open Print Room from Installed apps")
 	}
 	return nil
@@ -324,11 +357,38 @@ func uninstallAllWith(ctx context.Context, confirmed bool) error {
 		return errors.New("cannot remove the Open Print Room program files")
 	}
 	if currentInInstall {
+		if err := onlyRunningProgramRemains(installRoot, exe); err != nil {
+			return err
+		}
 		if err := startSelfDelete(exe, installRoot); err != nil {
 			return errors.New("cannot finish removing the Open Print Room program files")
 		}
-	} else if err := os.RemoveAll(installRoot); err != nil && !os.IsNotExist(err) {
+	} else {
+		if err := os.RemoveAll(installRoot); err != nil && !os.IsNotExist(err) {
+			return errors.New("cannot remove the Open Print Room program files")
+		}
+		if _, err := os.Stat(installRoot); err == nil {
+			return errors.New("cannot remove the Open Print Room program files")
+		} else if !os.IsNotExist(err) {
+			return errors.New("cannot remove the Open Print Room program files")
+		}
+	}
+	return nil
+}
+
+func onlyRunningProgramRemains(installRoot, exe string) error {
+	entries, err := os.ReadDir(installRoot)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
 		return errors.New("cannot remove the Open Print Room program files")
+	}
+	for _, entry := range entries {
+		path := filepath.Join(installRoot, entry.Name())
+		if !samePath(path, exe) {
+			return errors.New("cannot remove the Open Print Room program files")
+		}
 	}
 	return nil
 }
@@ -337,12 +397,20 @@ func uninstallAllWith(ctx context.Context, confirmed bool) error {
 // serves the setup steps until the person closes it.
 func runSetup(ctx context.Context) error {
 	system := windowsSetupSystem{}
-	flow := newSetupFlow(system, defaultConfigPath())
+	flow, err := newSetupFlow(system, defaultConfigPath())
+	if err != nil {
+		return errors.New("cannot open the setup page")
+	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return errors.New("cannot open the setup page")
 	}
-	server := &http.Server{Handler: flow.handler()}
+	flow.origin = "http://" + listener.Addr().String()
+	server := &http.Server{
+		Handler:           flow.handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       30 * time.Second,
+	}
 	closed := make(chan struct{})
 	flow.onClose = func() {
 		close(closed)

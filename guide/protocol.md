@@ -568,6 +568,15 @@ another host or to a non-HTTPS address. The setup program uses the same
 exchange with the same request shape. Paired computers can be withdrawn in
 the admin page; config-file computers are listed as read-only.
 
+`OpenPrintRoom-Setup.exe` serves its setup page only on `127.0.0.1` with a
+random per-run token. Every form post must carry that token in a hidden `csrf`
+field, be addressed to the setup page's host and port and come from its exact
+`Origin`; a missing or foreign `Origin` or token is refused without changing
+state. The test page is printed once: after it succeeds, another request shows
+the done page without printing again. Uninstall waits for the print-pc service
+to reach `STOPPED` before removing files, retries the program's self-delete a
+bounded number of times, and reports a plain error if program files remain.
+
 Heartbeats carry the program `version`. The admin page shows each computer's
 printer name, its label when set, its version and last-seen time in the
 building time zone. A computer is `behind`

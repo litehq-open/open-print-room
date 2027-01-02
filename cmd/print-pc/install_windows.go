@@ -24,6 +24,7 @@ const (
 	installTimeout      = 30 * time.Second
 	rollbackTimeout     = 30 * time.Second
 	startWaitTimeout    = 20 * time.Second
+	stopWaitTimeout     = 20 * time.Second
 	servicePollInterval = 250 * time.Millisecond
 )
 
@@ -300,11 +301,7 @@ func queryServiceConfig(ctx context.Context, runner commandRunner) (*serviceConf
 	return config, nil
 }
 
-func queryServiceState(ctx context.Context, runner commandRunner) (string, error) {
-	out, err := runner(ctx, "sc.exe", "query", serviceName)
-	if err != nil {
-		return "", err
-	}
+func parseServiceState(out []byte) string {
 	for _, line := range strings.Split(string(out), "\n") {
 		key, value, ok := strings.Cut(strings.TrimSpace(line), ":")
 		if !ok {
@@ -315,10 +312,22 @@ func queryServiceState(ctx context.Context, runner commandRunner) (string, error
 		}
 		fields := strings.Fields(strings.TrimSpace(value))
 		if len(fields) >= 2 {
-			return strings.ToLower(fields[1]), nil
+			return strings.ToLower(fields[1])
 		}
 	}
-	return "", errors.New("service state is not readable")
+	return ""
+}
+
+func queryServiceState(ctx context.Context, runner commandRunner) (string, error) {
+	out, err := runner(ctx, "sc.exe", "query", serviceName)
+	if err != nil {
+		return "", err
+	}
+	state := parseServiceState(out)
+	if state == "" {
+		return "", errors.New("service state is not readable")
+	}
+	return state, nil
 }
 
 func serviceIsRunning(ctx context.Context, runner commandRunner) (bool, error) {
@@ -348,6 +357,35 @@ func stopService(ctx context.Context, runner commandRunner) error {
 		}
 		if !sleepContext(ctx, servicePollInterval) {
 			return ctx.Err()
+		}
+	}
+}
+
+// waitServiceStopped polls the service until it reaches STOPPED or is already
+// absent, with its own time limit so uninstall cannot remove files while the
+// service is still shutting down.
+func waitServiceStopped(ctx context.Context, runner commandRunner) error {
+	waitCtx, cancel := context.WithTimeout(ctx, stopWaitTimeout)
+	defer cancel()
+	for {
+		out, err := runner(waitCtx, "sc.exe", "query", serviceName)
+		if err != nil {
+			if strings.Contains(strings.ToLower(string(out)), "1060") {
+				return nil
+			}
+			return errors.New("cannot read print-pc service state")
+		}
+		state := parseServiceState(out)
+		switch state {
+		case "stopped":
+			return nil
+		case "running", "stop_pending", "start_pending", "continue_pending", "pause_pending":
+			// The service is still running or shutting down.
+		default:
+			return errors.New("cannot read print-pc service state")
+		}
+		if !sleepContext(waitCtx, servicePollInterval) {
+			return errors.New("print-pc service did not stop")
 		}
 	}
 }
@@ -484,6 +522,9 @@ func uninstallPlatform() error {
 
 func uninstallServiceWithContext(ctx context.Context) error {
 	_, _ = runWindowsCommand(ctx, "sc.exe", "stop", serviceName)
+	if err := waitServiceStopped(ctx, runWindowsCommand); err != nil {
+		return errors.New("cannot stop print-pc service")
+	}
 	if _, err := runWindowsCommand(ctx, "sc.exe", "delete", serviceName); err != nil {
 		out, _ := runWindowsCommand(ctx, "sc.exe", "query", serviceName)
 		if !strings.Contains(strings.ToLower(string(out)), "1060") {

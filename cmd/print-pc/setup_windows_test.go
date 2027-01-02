@@ -6,11 +6,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -66,26 +68,66 @@ func TestRegisterAppWritesInstalledAppsEntry(t *testing.T) {
 }
 
 func TestRemoveAppRegistration(t *testing.T) {
+	var calls []string
 	runner := func(_ context.Context, name string, args ...string) ([]byte, error) {
-		if name != "reg.exe" || len(args) != 3 || args[0] != "delete" || args[1] != uninstallRegistryKey || args[2] != "/f" {
-			t.Fatalf("unexpected registry delete %s %v", name, args)
+		calls = append(calls, name+" "+strings.Join(args, " "))
+		switch {
+		case name == "reg.exe" && len(args) == 2 && args[0] == "query" && args[1] == uninstallRegistryKey:
+			return []byte("DisplayName    REG_SZ    Open Print Room"), nil
+		case name == "reg.exe" && len(args) == 3 && args[0] == "delete" && args[1] == uninstallRegistryKey && args[2] == "/f":
+			return nil, nil
+		default:
+			t.Fatalf("unexpected registry call %s %v", name, args)
+			return nil, nil
 		}
-		return nil, nil
 	}
 	if err := removeAppRegistration(context.Background(), runner); err != nil {
 		t.Fatal(err)
 	}
+	wantCalls := []string{
+		"reg.exe query " + uninstallRegistryKey,
+		"reg.exe delete " + uninstallRegistryKey + " /f",
+	}
+	if len(calls) != len(wantCalls) || calls[0] != wantCalls[0] || calls[1] != wantCalls[1] {
+		t.Errorf("registry calls = %v, want %v", calls, wantCalls)
+	}
+
+	missingCalls := 0
 	missing := func(_ context.Context, name string, args ...string) ([]byte, error) {
-		return []byte("ERROR: The system was unable to find the specified registry key or value."), errors.New("exit status 1")
+		missingCalls++
+		if name != "reg.exe" || len(args) != 2 || args[0] != "query" || args[1] != uninstallRegistryKey {
+			t.Fatalf("unexpected registry call for a missing key: %s %v", name, args)
+		}
+		// Localised text, as on a non-English Windows.
+		return []byte("ERROR: Der angegebene Registrierungsschlüssel wurde nicht gefunden."), errors.New("exit status 1")
 	}
 	if err := removeAppRegistration(context.Background(), missing); err != nil {
 		t.Fatalf("missing registry key should be treated as removed: %v", err)
 	}
+	if missingCalls != 1 {
+		t.Errorf("missing key calls = %d, want 1 query and no delete", missingCalls)
+	}
+
 	denied := func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "reg.exe" && len(args) > 0 && args[0] == "query" {
+			return []byte("DisplayName    REG_SZ    Open Print Room"), nil
+		}
 		return []byte("ERROR: Access is denied."), errors.New("exit status 5")
 	}
 	if err := removeAppRegistration(context.Background(), denied); err == nil {
 		t.Fatal("access denied registry delete returned no error")
+	}
+}
+
+func TestEnumPrintersFirstCallErrorIsReported(t *testing.T) {
+	if err := enumPrintersFirstCallError(0, syscall.Errno(1722)); err == nil {
+		t.Fatal("spooler failure was not reported")
+	}
+	if err := enumPrintersFirstCallError(0, errorInsufficientBuffer); err != nil {
+		t.Fatalf("insufficient buffer should continue listing: %v", err)
+	}
+	if err := enumPrintersFirstCallError(1, nil); err != nil {
+		t.Fatalf("successful first call returned an error: %v", err)
 	}
 }
 
@@ -312,6 +354,270 @@ func TestUninstallAllStopsWhenServiceRemovalFails(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dataRoot, "print-pc.json")); err != nil {
 		t.Fatalf("data was removed although the service removal failed: %v", err)
+	}
+}
+
+func TestUninstallAllWaitsForServiceStoppedBeforeRemovingFiles(t *testing.T) {
+	programData := t.TempDir()
+	t.Setenv("ProgramData", programData)
+	oldInstallDir := installDir
+	t.Cleanup(func() { installDir = oldInstallDir })
+	installRoot := filepath.Join(t.TempDir(), "Program Files", "Open Print Room")
+	installDir = installRoot
+	if err := os.MkdirAll(installRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(installRoot, "print-pc.exe")
+	oldExe := filepath.Join(installRoot, "print-pc.old.exe")
+	for _, path := range []string{exe, oldExe} {
+		if err := os.WriteFile(path, []byte("program"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dataRoot := filepath.Join(programData, "Open Print Room")
+	if err := os.MkdirAll(dataRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dataFile := filepath.Join(dataRoot, "print-pc.json")
+	if err := os.WriteFile(dataFile, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	oldRunner := runWindowsCommand
+	t.Cleanup(func() { runWindowsCommand = oldRunner })
+	queries := 0
+	stopped := false
+	filesPresent := true
+	deleteBeforeStopped := false
+	runWindowsCommand = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "sc.exe" && len(args) > 0 {
+			switch args[0] {
+			case "stop":
+				return nil, nil
+			case "query":
+				queries++
+				for _, path := range []string{exe, oldExe, dataFile} {
+					if _, err := os.Stat(path); err != nil {
+						filesPresent = false
+					}
+				}
+				if queries == 1 {
+					return []byte("STATE              : 3  STOP_PENDING"), nil
+				}
+				stopped = true
+				return []byte("STATE              : 1  STOPPED"), nil
+			case "delete":
+				if !stopped {
+					deleteBeforeStopped = true
+				}
+				return nil, nil
+			}
+		}
+		return nil, nil
+	}
+	oldExecutable := executablePath
+	t.Cleanup(func() { executablePath = oldExecutable })
+	executablePath = func() (string, error) { return exe, nil }
+	oldSelfDelete := startSelfDelete
+	t.Cleanup(func() { startSelfDelete = oldSelfDelete })
+	selfDeleteCalled := false
+	startSelfDelete = func(exePath, dir string) error {
+		selfDeleteCalled = true
+		return nil
+	}
+
+	if err := uninstallAllWith(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if queries != 2 {
+		t.Errorf("service state queries = %d, want 2", queries)
+	}
+	if !filesPresent {
+		t.Error("program or data files were removed before the service reached STOPPED")
+	}
+	if deleteBeforeStopped {
+		t.Error("sc delete ran before the service reached STOPPED")
+	}
+	if _, err := os.Stat(dataRoot); !os.IsNotExist(err) {
+		t.Fatalf("data folder remains after uninstall: %v", err)
+	}
+	if _, err := os.Stat(oldExe); !os.IsNotExist(err) {
+		t.Fatalf("old program file remains after uninstall: %v", err)
+	}
+	if _, err := os.Stat(exe); err != nil {
+		t.Fatalf("running program was removed before self-delete: %v", err)
+	}
+	if !selfDeleteCalled {
+		t.Error("self delete was not scheduled")
+	}
+}
+
+func TestSelfDeleteScriptRetriesAndIsBounded(t *testing.T) {
+	exe := `C:\Program Files\Open Print Room\print-pc.exe`
+	dir := `C:\Program Files\Open Print Room`
+	script := selfDeleteScript(exe, dir)
+	if selfDeleteAttempts < 2 {
+		t.Fatalf("self-delete attempts = %d, want retries", selfDeleteAttempts)
+	}
+	for _, want := range []string{
+		fmt.Sprintf("for /l %%i in (1,1,%d)", selfDeleteAttempts),
+		`del /f /q "` + exe + `"`,
+		`if exist "` + exe + `"`,
+		`ping -n 2 127.0.0.1`,
+		`rmdir /q "` + dir + `"`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("self-delete script does not contain %q:\n%s", want, script)
+		}
+	}
+}
+
+func TestSelfDeleteRemovesUnlockedFile(t *testing.T) {
+	root := t.TempDir()
+	exe := filepath.Join(root, "print-pc.exe")
+	if err := os.WriteFile(exe, []byte("program"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := startSelfDelete(exe, root); err != nil {
+		t.Fatalf("startSelfDelete() = %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		_, err := os.Stat(exe)
+		if os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("self-delete did not remove %s", exe)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		_, err := os.Stat(root)
+		if os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("self-delete did not remove %s", root)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestUninstallAllReportsSelfDeleteFailure(t *testing.T) {
+	programData := t.TempDir()
+	t.Setenv("ProgramData", programData)
+	oldInstallDir := installDir
+	t.Cleanup(func() { installDir = oldInstallDir })
+	installRoot := filepath.Join(t.TempDir(), "Program Files", "Open Print Room")
+	installDir = installRoot
+	if err := os.MkdirAll(installRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(installRoot, "print-pc.exe")
+	if err := os.WriteFile(exe, []byte("program"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldRunner := runWindowsCommand
+	t.Cleanup(func() { runWindowsCommand = oldRunner })
+	runWindowsCommand = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "sc.exe" && len(args) > 0 && args[0] == "query" {
+			return []byte("STATE              : 1  STOPPED"), nil
+		}
+		return nil, nil
+	}
+	oldExecutable := executablePath
+	t.Cleanup(func() { executablePath = oldExecutable })
+	executablePath = func() (string, error) { return exe, nil }
+	oldSelfDelete := startSelfDelete
+	t.Cleanup(func() { startSelfDelete = oldSelfDelete })
+	startSelfDelete = func(exePath, dir string) error {
+		return errors.New("cannot start cmd")
+	}
+
+	err := uninstallAllWith(context.Background(), true)
+	if err == nil {
+		t.Fatal("uninstall succeeded although self-delete could not start")
+	}
+	if !strings.Contains(err.Error(), "cannot finish removing the Open Print Room program files") {
+		t.Errorf("uninstall error = %v", err)
+	}
+	if _, statErr := os.Stat(exe); statErr != nil {
+		t.Fatalf("running program was removed before self-delete: %v", statErr)
+	}
+}
+
+func TestUninstallAllReportsProgramFilesThatRemain(t *testing.T) {
+	programData := t.TempDir()
+	t.Setenv("ProgramData", programData)
+	oldInstallDir := installDir
+	t.Cleanup(func() { installDir = oldInstallDir })
+	installRoot := filepath.Join(t.TempDir(), "Program Files", "Open Print Room")
+	installDir = installRoot
+	if err := os.MkdirAll(installRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(installRoot, "print-pc.exe")
+	locked := filepath.Join(installRoot, "print-pc.old.exe")
+	for _, path := range []string{exe, locked} {
+		if err := os.WriteFile(path, []byte("program"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldRunner := runWindowsCommand
+	t.Cleanup(func() { runWindowsCommand = oldRunner })
+	runWindowsCommand = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "sc.exe" && len(args) > 0 && args[0] == "query" {
+			return []byte("STATE              : 1  STOPPED"), nil
+		}
+		return nil, nil
+	}
+	oldExecutable := executablePath
+	t.Cleanup(func() { executablePath = oldExecutable })
+	executablePath = func() (string, error) { return exe, nil }
+	oldSelfDelete := startSelfDelete
+	t.Cleanup(func() { startSelfDelete = oldSelfDelete })
+	startSelfDelete = func(exePath, dir string) error {
+		return nil
+	}
+	lockedName, err := syscall.UTF16PtrFromString(locked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle, err := syscall.CreateFile(lockedName, syscall.GENERIC_READ, 0, nil, syscall.OPEN_EXISTING, syscall.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatalf("cannot lock program file: %v", err)
+	}
+	defer syscall.CloseHandle(handle)
+
+	err = uninstallAllWith(context.Background(), true)
+	if err == nil {
+		t.Fatal("uninstall succeeded although a program file was locked")
+	}
+	if !strings.Contains(err.Error(), "cannot remove the Open Print Room program files") {
+		t.Errorf("uninstall error = %v", err)
+	}
+}
+
+func TestOnlyRunningProgramRemains(t *testing.T) {
+	root := t.TempDir()
+	exe := filepath.Join(root, "print-pc.exe")
+	if err := os.WriteFile(exe, []byte("program"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := onlyRunningProgramRemains(root, exe); err != nil {
+		t.Fatalf("only the running program should be accepted: %v", err)
+	}
+	extra := filepath.Join(root, "print-pc.old.exe")
+	if err := os.WriteFile(extra, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := onlyRunningProgramRemains(root, exe); err == nil {
+		t.Fatal("a remaining program file was not reported")
+	}
+	if err := onlyRunningProgramRemains(filepath.Join(root, "missing"), exe); err != nil {
+		t.Fatalf("missing install folder should not report remaining files: %v", err)
 	}
 }
 

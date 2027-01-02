@@ -1169,10 +1169,6 @@ func TestInstallSucceedsWhenOldExecutableCannotBeRemoved(t *testing.T) {
 	if err := os.WriteFile(target, []byte("old-binary"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		_ = os.Chmod(oldPath, 0o600)
-		_ = os.Chmod(target, 0o600)
-	})
 	prior := `"C:\old\print-pc.exe" -config "C:\old\print-pc.json"`
 	var calls []string
 	fake := installTestRunner(&calls, true, false, false, false, prior)
@@ -1182,8 +1178,13 @@ func TestInstallSucceedsWhenOldExecutableCannotBeRemoved(t *testing.T) {
 		if name == "sc.exe" && len(args) > 0 && args[0] == "qc" && started && !locked {
 			out, err := fake(ctx, name, args...)
 			if err == nil {
-				if chmodErr := os.Chmod(oldPath, 0o444); chmodErr != nil {
-					t.Errorf("make old executable read-only: %v", chmodErr)
+				if removeErr := os.Remove(oldPath); removeErr != nil {
+					t.Errorf("remove old executable before locking it: %v", removeErr)
+				}
+				// A non-empty folder cannot be removed on any system, so the
+				// final cleanup of the old executable fails.
+				if mkdirErr := os.MkdirAll(filepath.Join(oldPath, "locked"), 0o700); mkdirErr != nil {
+					t.Errorf("make old executable undeletable: %v", mkdirErr)
 				}
 				locked = true
 			}

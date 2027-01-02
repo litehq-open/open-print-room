@@ -415,8 +415,8 @@ func TestPageCountsSplitByColorAndPaper(t *testing.T) {
 		}
 		wantSplit := []pageSplitEntry{
 			{Printer: "harbour-front", Paper: "A4", Color: true, Sides: "one-sided", Pages: 8, Jobs: 2, OneSidedSheets: 8},
-			{Printer: "harbour-front", Paper: "A3", Color: true, Sides: "one-sided", Pages: 1, Jobs: 1, OneSidedSheets: 1},
 			{Printer: "harbour-front", Paper: "A4", Color: false, Sides: "one-sided", Pages: 3, Jobs: 1, OneSidedSheets: 3},
+			{Printer: "harbour-front", Paper: "A3", Color: true, Sides: "one-sided", Pages: 1, Jobs: 1, OneSidedSheets: 1},
 			{Printer: "harbour-front", Paper: "A3", Color: false, Sides: "one-sided", Pages: 4, Jobs: 1, OneSidedSheets: 4},
 		}
 		if len(one.Split) != len(wantSplit) {

@@ -136,7 +136,8 @@ func TestIPPJobsSnapshotCurrentCompany(t *testing.T) {
 		j.PrintedAt = &printed
 	}
 	env.svc.mu.Unlock()
-	counts, message := env.svc.pageCountsForPeriod(printed.Format("2006-01-02"), printed.Format("2006-01-02"), time.UTC)
+	date := printed.UTC().Format("2006-01-02")
+	counts, message := env.svc.pageCountsForPeriod(date, date, time.UTC)
 	if message != "" || len(counts) != 1 || len(counts[0].Split) != 2 ||
 		counts[0].Split[0].Company != "Harbour House A" || counts[0].Split[1].Company != "Harbour House B" {
 		t.Fatalf("company page counts = %+v, message %q", counts, message)

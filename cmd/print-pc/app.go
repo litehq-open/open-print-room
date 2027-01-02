@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -41,11 +42,19 @@ func runApp(ctx context.Context, configPath string) error {
 	logger.Info(fmt.Sprintf("starting print-pc %s print_pc=%s printer=%s", programVersion, cfg.PrintPCID, cfg.PrinterID))
 
 	events := winEventLog{}
-	enablePrintLog(ctx, events, logger)
 
 	journalPath := strings.TrimSpace(cfg.JournalPath)
 	if journalPath == "" {
 		journalPath = filepath.Join(filepath.Dir(configPath), "journal.json")
+	}
+	for _, path := range []string{filepath.Dir(os.Args[0]), cfg.TempDir, filepath.Dir(journalPath), filepath.Join(filepath.Dir(configPath), "logs"), logPath, journalPath} {
+		if _, statErr := os.Stat(path); os.IsNotExist(statErr) {
+			continue
+		}
+		if err := CheckTokenFileACL(path); err != nil {
+			logger.Close()
+			return err
+		}
 	}
 	journal := NewJournal(journalPath)
 
@@ -75,9 +84,8 @@ func runApp(ctx context.Context, configPath string) error {
 	return err
 }
 
-// enablePrintLog switches on the print service event log at service start.
-// A failure is logged and does not stop printing; event_pages then stays null.
-// When the log was actually switched on, one plain line records that fact.
+// enablePrintLog is retained for focused event log tests. Service startup
+// does not call it; the install command owns event log state.
 func enablePrintLog(ctx context.Context, events eventLog, logger *Logger) {
 	if events == nil {
 		return

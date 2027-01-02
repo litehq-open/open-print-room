@@ -526,14 +526,14 @@ func TestTimeoutDeletesFileAndReports(t *testing.T) {
 			t.Fatalf("reports = %d, want 1", len(svc.reports))
 		}
 		rep := svc.reports[0]
-		if rep.Result != protocol.ResultUnknown {
-			t.Errorf("result = %q, want unknown", rep.Result)
+		if rep.Result != protocol.ResultPrinted {
+			t.Errorf("result = %q, want printed because event page lookup is not used", rep.Result)
 		}
 		if rep.PagesPrinted != 1 {
 			t.Errorf("pages_printed = %d, want 1", rep.PagesPrinted)
 		}
-		if !strings.Contains(strings.ToLower(rep.Detail), "time") {
-			t.Errorf("detail = %q, want it to say the job ran out of time", rep.Detail)
+		if strings.Contains(strings.ToLower(rep.Detail), "time") {
+			t.Errorf("detail = %q, event page lookup should not affect result detail", rep.Detail)
 		}
 		assertNoTempFiles(t, dir)
 		if _, ok := printer.Journal.Lookup(job.JobID); ok {
@@ -710,7 +710,7 @@ func TestRecoveryReportedJournalResendsReport(t *testing.T) {
 	dir := t.TempDir()
 	job := makeTestJob(pdf, "job-4f2a", opts)
 	eventPages := 2
-	const detail = "Printed, but the printer reported a different page count."
+	const detail = "Printed on the configured printer."
 	j := NewJournal(filepath.Join(dir, "journal.json"))
 	if err := j.Put(journalEntry{
 		JobID:        job.JobID,
@@ -744,8 +744,8 @@ func TestRecoveryReportedJournalResendsReport(t *testing.T) {
 	if rep.Result != protocol.ResultPrinted || rep.PagesPrinted != 2 || rep.Detail != detail {
 		t.Errorf("resent report = %+v, want the stored printed report", rep)
 	}
-	if rep.EventPages == nil || *rep.EventPages != eventPages {
-		t.Errorf("resent report event_pages = %v, want %d", rep.EventPages, eventPages)
+	if rep.EventPages != nil {
+		t.Errorf("resent report event_pages = %v, want nil", rep.EventPages)
 	}
 	assertNoTempFiles(t, dir)
 	if _, ok := printer.Journal.Lookup(job.JobID); ok {

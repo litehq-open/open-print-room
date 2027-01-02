@@ -210,7 +210,7 @@ func TestDefaultConfigPath(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("ProgramData", dir)
 	got := defaultConfigPath()
-	want := filepath.Join(dir, "OpenPrintRoom", "print-pc.json")
+	want := filepath.Join(dir, "Open Print Room", "print-pc.json")
 	if got != want {
 		t.Errorf("defaultConfigPath() = %q, want %q", got, want)
 	}

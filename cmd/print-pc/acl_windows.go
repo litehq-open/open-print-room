@@ -36,12 +36,20 @@ const (
 	aceObjectTypePresent                = 0x00000001
 	aceInheritedObjectTypePresent       = 0x00000002
 	fileReadData                        = 0x00000001
+	fileWriteData                       = 0x00000002
 	fileReadEA                          = 0x00000008
+	fileWriteEA                         = 0x00000010
+	fileAppendData                      = 0x00000004
 	fileReadAttributes                  = 0x00000080
+	fileWriteAttributes                 = 0x00000100
+	deleteAccess                        = 0x00010000
 	readControl                         = 0x00020000
+	writeDACL                           = 0x00040000
+	writeOwner                          = 0x00080000
 	genericRead                         = 0x80000000
+	genericWrite                        = 0x40000000
 	genericAll                          = 0x10000000
-	readAccessMask                      = fileReadData | fileReadEA | fileReadAttributes | readControl | genericRead | genericAll
+	readAccessMask                      = fileReadData | fileReadEA | fileReadAttributes | readControl | genericRead | fileWriteData | fileWriteEA | fileAppendData | fileWriteAttributes | deleteAccess | writeDACL | writeOwner | genericWrite | genericAll
 	allowedSIDRevision                  = 1
 	maxSIDSubAuthorities                = 15
 	ntAuthority                         = 5
@@ -189,7 +197,7 @@ func aceDisallowedRead(raw []byte) (disallowed bool, ok bool) {
 
 func aclRefusal(path string) error {
 	return fmt.Errorf(
-		"the config file is readable by an account other than SYSTEM or Administrators; fix it with: icacls \"%s\" /reset && icacls \"%s\" /inheritance:r /grant:r \"*S-1-5-18:(R)\" \"*S-1-5-32-544:(R)\"",
+		"the protected path is readable or writable by an account other than SYSTEM or Administrators; fix it with: icacls \"%s\" /reset && icacls \"%s\" /inheritance:r /grant:r \"*S-1-5-18:(F)\" \"*S-1-5-32-544:(F)\"",
 		path, path,
 	)
 }

@@ -57,6 +57,12 @@ An IPP client sends jobs directly to its personal printer address. The supported
 4. The print PC downloads the PDF at `GET /print-pc/v1/jobs/{job_id}/file`, prints it, and reports at `POST /print-pc/v1/jobs/{job_id}/report`.
 5. If the connection is lost, the print PC asks `GET /print-pc/v1/jobs/{job_id}/state` before doing anything else. If it cannot tell whether the page came out, it reports `unknown` and never prints again by itself. The member sees "We are not sure this printed. Please look at the printer." and may press print again, which makes a new job id.
 
+## Installing the print PC
+
+Place the executable in `C:\Program Files\Open Print Room` and run `print-pc.exe -install -config <path>` from an elevated prompt. The command registers and starts the Windows service, protects the program and data folders for SYSTEM and Administrators, and enables the PrintService operational event log while recording whether it was already enabled. The default config and data folder is `%ProgramData%\Open Print Room`; `-config` selects an existing configuration elsewhere. Run `print-pc.exe -uninstall` to stop and remove the service and restore the event log to its prior enabled state. Startup does not change the event log.
+
+On this route `event_pages` is always `null`: Windows reports one page for every job passed through the print PC. The reported count is PDF pages multiplied by copies and event data is never used for a check.
+
 ## Files in this folder
 
 - `README.md` (this file): who talks to whom, the rules in short, and the sample names.

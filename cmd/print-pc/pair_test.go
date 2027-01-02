@@ -90,7 +90,7 @@ func TestPairPrintPCExchange(t *testing.T) {
 			if err := os.WriteFile(configPath, original, 0600); err != nil {
 				t.Fatal(err)
 			}
-			err := pairPrintPC(context.Background(), server.URL, "bad", configPath, "", "", false)
+			err = pairPrintPC(context.Background(), server.URL, "bad", configPath, "", "", false)
 			if err == nil {
 				t.Fatal("pairing failure returned nil")
 			}

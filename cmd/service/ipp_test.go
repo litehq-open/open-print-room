@@ -2826,11 +2826,28 @@ func TestIPPFinishedJobsLeaveOnlyTheIPPView(t *testing.T) {
 	if before.jobs != 4 {
 		t.Fatalf("stored job count = %d, want 4 durable records", before.jobs)
 	}
+	adminCookie, _ := env.adminLogin()
+	adminResp, adminBody := env.do(http.MethodGet, "/admin", adminCookie, nil, nil, "")
+	if adminResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /admin before late cancels status = %d", adminResp.StatusCode)
+	}
+	adminJobsBefore := adminJobsSection(t, adminBody)
+	adminCountsBefore := adminPageCountsSection(t, adminBody)
 	for _, id := range []int32{printedID, failedID, canceledID} {
 		_, _, resp = ippDo(t, env, token, ippCancelJobRequest(60+id, id))
 		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 	}
 	env.ippAssertSnapshotUnchanged(before, "late Cancel-Job on finished jobs")
+	adminResp, adminBody = env.do(http.MethodGet, "/admin", adminCookie, nil, nil, "")
+	if adminResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /admin after late cancels status = %d", adminResp.StatusCode)
+	}
+	if got := adminJobsSection(t, adminBody); got != adminJobsBefore {
+		t.Errorf("admin queue changed after late cancels")
+	}
+	if got := adminPageCountsSection(t, adminBody); got != adminCountsBefore {
+		t.Errorf("admin page counts changed after late cancels")
+	}
 	for _, id := range []int32{printedID, failedID, canceledID} {
 		j := env.ippJobByID(id)
 		if j.ID == "" {

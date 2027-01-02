@@ -80,7 +80,65 @@ type Config struct {
 	BuildingTimeZone           string             `json:"building_time_zone"`
 	PrintPCs                   []PrintPCConfig    `json:"print_pcs"`
 	People                     []string           `json:"people"`
+	Companies                  map[string]string  `json:"-"`
 	Printers                   []protocol.Printer `json:"printers"`
+}
+
+// UnmarshalJSON accepts both the original person-number strings and the
+// current object form without changing callers that construct Config values.
+func (c *Config) UnmarshalJSON(data []byte) error {
+	type plain Config
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	peopleRaw := fields["people"]
+	delete(fields, "people")
+	rest, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	var decoded plain
+	if err := json.Unmarshal(rest, &decoded); err != nil {
+		return err
+	}
+	*c = Config(decoded)
+	c.Companies = make(map[string]string)
+	var items []json.RawMessage
+	if len(peopleRaw) != 0 {
+		if err := json.Unmarshal(peopleRaw, &items); err != nil {
+			return err
+		}
+	}
+	for _, item := range items {
+		var person string
+		if err := json.Unmarshal(item, &person); err == nil {
+			c.People = append(c.People, person)
+			continue
+		}
+		var entry struct {
+			Person  string `json:"person"`
+			Company string `json:"company"`
+		}
+		if err := json.Unmarshal(item, &entry); err != nil {
+			return err
+		}
+		c.People = append(c.People, entry.Person)
+		c.Companies[entry.Person] = entry.Company
+	}
+	return nil
+}
+
+func validCompany(value string) bool {
+	if len(value) > 200 {
+		return false
+	}
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // PrintPCConfig is one print PC machine: its id, the one printer it serves

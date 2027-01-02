@@ -1422,6 +1422,126 @@ func TestInstallAcceptsSystemOrAdministratorsOwner(t *testing.T) {
 	}
 }
 
+func TestInstallRemovesLeftoverOldExecutables(t *testing.T) {
+	configPath := setupInstallTest(t)
+	if err := os.MkdirAll(installDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	leftovers := []string{
+		filepath.Join(installDir, "old-0123456789abcdef.exe"),
+		filepath.Join(installDir, "old-FEDCBA9876543210.exe"),
+	}
+	for _, path := range leftovers {
+		if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dirNamedOld := filepath.Join(installDir, "old-2222222222222222.exe")
+	if err := os.Mkdir(dirNamedOld, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	kept := []string{
+		filepath.Join(installDir, "old-xyz.exe"),
+		filepath.Join(installDir, "old-0123456789abcde.exe"),
+		filepath.Join(installDir, "old-0123456789abcdeg.exe"),
+		filepath.Join(installDir, "keep.txt"),
+	}
+	for _, path := range kept {
+		if err := os.WriteFile(path, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var calls []string
+	runWindowsCommand = installTestRunner(&calls, false, false, false, false, "")
+	if err := installWithContext(context.Background(), configPath); err != nil {
+		t.Fatalf("installWithContext() = %v, want nil", err)
+	}
+	for _, path := range leftovers {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("leftover %q remains after install: %v", filepath.Base(path), err)
+		}
+	}
+	if info, err := os.Stat(dirNamedOld); err != nil || !info.IsDir() {
+		t.Errorf("directory named like an old executable was removed: info=%v err=%v", info, err)
+	}
+	for _, path := range kept {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("unrelated file %q was removed: %v", filepath.Base(path), err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(installDir, "print-pc.exe")); err != nil {
+		t.Errorf("installed executable missing: %v", err)
+	}
+}
+
+func TestRemoveOldExecutablesSkipsLinksAndNestedFiles(t *testing.T) {
+	allowTestProtectedPaths(t)
+	root := t.TempDir()
+	oldLink := filepath.Join(root, "old-0123456789abcdef.exe")
+	oldRegular := filepath.Join(root, "old-1111111111111111.exe")
+	nestedDir := filepath.Join(root, "sub")
+	if err := os.Mkdir(nestedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	nested := filepath.Join(nestedDir, "old-0123456789abcdef.exe")
+	for path, content := range map[string]string{
+		oldLink:    "link target",
+		oldRegular: "old",
+		nested:     "nested",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pathIsReparsePoint = func(path string) (bool, error) {
+		if samePath(path, oldLink) {
+			return true, nil
+		}
+		return false, nil
+	}
+	removeOldExecutables(root)
+	if _, err := os.Stat(oldLink); err != nil {
+		t.Errorf("link named like an old executable was removed: %v", err)
+	}
+	if _, err := os.Stat(oldRegular); !os.IsNotExist(err) {
+		t.Errorf("regular old executable remains: %v", err)
+	}
+	if _, err := os.Stat(nested); err != nil {
+		t.Errorf("nested old executable was touched: %v", err)
+	}
+}
+
+func TestInstallSucceedsWhenOldExecutableCleanupFails(t *testing.T) {
+	configPath := setupInstallTest(t)
+	if err := os.MkdirAll(installDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	leftover := filepath.Join(installDir, "old-0123456789abcdef.exe")
+	if err := os.WriteFile(leftover, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldRemove := removeOldExecutable
+	t.Cleanup(func() { removeOldExecutable = oldRemove })
+	removeOldExecutable = func(path string) error {
+		return errors.New("file is in use")
+	}
+	var calls []string
+	runWindowsCommand = installTestRunner(&calls, false, false, false, false, "")
+	if err := installWithContext(context.Background(), configPath); err != nil {
+		t.Fatalf("installWithContext() = %v, want nil", err)
+	}
+	if _, err := os.Stat(leftover); err != nil {
+		t.Errorf("leftover should stay for the next install: %v", err)
+	}
+	joined := strings.Join(calls, "\n")
+	if strings.Contains(joined, "sc.exe stop "+serviceName) || strings.Contains(joined, "sc.exe delete "+serviceName) {
+		t.Errorf("install rolled back when only an old file could not be removed: %q", calls)
+	}
+	if _, err := os.Stat(filepath.Join(installDir, "print-pc.exe")); err != nil {
+		t.Errorf("installed executable missing: %v", err)
+	}
+}
+
 func TestUninstallRefusesLinkedOrForeignDataFolder(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

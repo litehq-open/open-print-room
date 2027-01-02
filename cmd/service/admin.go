@@ -147,6 +147,11 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	for _, j := range s.jobs {
 		jobs = append(jobs, *j)
 	}
+	addresses := make([]PrintAddressRecord, 0, len(s.printAddresses))
+	for _, a := range s.printAddresses {
+		addresses = append(addresses, *a)
+	}
+	}
 	zoneName := s.timeZoneName
 	loc := s.location
 	s.mu.Unlock()
@@ -187,6 +192,12 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 		writePlain(w, http.StatusBadRequest, message)
 		return
 	}
+	sort.Slice(addresses, func(i, j int) bool {
+		if addresses[i].CreatedAt.Equal(addresses[j].CreatedAt) {
+			return addresses[i].ID < addresses[j].ID
+		}
+		return addresses[i].CreatedAt.Before(addresses[j].CreatedAt)
+	})
 
 	var b strings.Builder
 	b.WriteString(`<!doctype html>
@@ -316,6 +327,51 @@ func (s *Service) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 		}
 		b.WriteString("</ul>\n")
 	}
+	b.WriteString("<h2>Personal printer addresses</h2>\n<ul>\n")
+	activeAddress := make(map[string]bool)
+	for _, a := range addresses {
+		if !a.Withdrawn {
+			activeAddress[a.Person+"\x00"+a.Printer] = true
+		}
+	}
+	if len(addresses) == 0 {
+		b.WriteString("<li>No addresses yet.</li>\n")
+	}
+	for _, a := range addresses {
+		b.WriteString("<li>" + html.EscapeString(a.ID) + " for " + html.EscapeString(a.Person) +
+			", printer " + html.EscapeString(a.Printer))
+		if p, ok := s.printersByID[a.Printer]; ok {
+			b.WriteString(" (" + html.EscapeString(p.Name) + ")")
+		}
+		b.WriteString(", created " + html.EscapeString(a.CreatedAt.UTC().Format(time.RFC3339)) + ", ")
+		if a.Withdrawn {
+			b.WriteString("withdrawn</li>\n")
+			continue
+		}
+		b.WriteString("active\n")
+		b.WriteString("<form method=\"post\" action=\"/admin/people/" + html.EscapeString(a.Person) +
+			"/addresses/" + html.EscapeString(a.ID) + "/withdraw\">")
+		b.WriteString("<input type=\"hidden\" name=\"csrf\" value=\"" + csrf + "\">")
+		b.WriteString("<button type=\"submit\">Withdraw</button></form>")
+		b.WriteString("<form method=\"post\" action=\"/admin/people/" + html.EscapeString(a.Person) +
+			"/addresses/" + html.EscapeString(a.ID) + "/replace\">")
+		b.WriteString("<input type=\"hidden\" name=\"csrf\" value=\"" + csrf + "\">")
+		b.WriteString("<button type=\"submit\">Replace</button></form></li>\n")
+	}
+	b.WriteString("</ul>\n")
+	for _, person := range s.peopleOrder {
+		for _, p := range s.printers {
+			if activeAddress[person+"\x00"+p.ID] {
+				continue
+			}
+			b.WriteString("<form method=\"post\" action=\"/admin/people/" + html.EscapeString(person) + "/addresses\">")
+			b.WriteString("<input type=\"hidden\" name=\"csrf\" value=\"" + csrf + "\">")
+			b.WriteString("<input type=\"hidden\" name=\"printer\" value=\"" + html.EscapeString(p.ID) + "\">")
+			b.WriteString("<p>Make an address for " + html.EscapeString(person) + " on " + html.EscapeString(p.ID) +
+				" (" + html.EscapeString(p.Name) + ") ")
+			b.WriteString("<button type=\"submit\">Make address</button></p></form>\n")
+		}
+	}
 	b.WriteString("</body>\n</html>\n")
 	writeHTML(w, http.StatusOK, b.String())
 }
@@ -386,9 +442,12 @@ func (s *Service) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
 func (s *Service) handleAdminPeoplePath(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/admin/people/")
 	parts := strings.Split(rest, "/")
-	create := len(parts) == 2 && parts[0] != "" && parts[1] == "links"
-	withdraw := len(parts) == 4 && parts[0] != "" && parts[1] == "links" && parts[2] != "" && parts[3] == "withdraw"
-	if !create && !withdraw {
+	createLink := len(parts) == 2 && parts[0] != "" && parts[1] == "links"
+	withdrawLink := len(parts) == 4 && parts[0] != "" && parts[1] == "links" && parts[2] != "" && parts[3] == "withdraw"
+	createAddr := len(parts) == 2 && parts[0] != "" && parts[1] == "addresses"
+	withdrawAddr := len(parts) == 4 && parts[0] != "" && parts[1] == "addresses" && parts[2] != "" && parts[3] == "withdraw"
+	replaceAddr := len(parts) == 4 && parts[0] != "" && parts[1] == "addresses" && parts[2] != "" && parts[3] == "replace"
+	if !createLink && !withdrawLink && !createAddr && !withdrawAddr && !replaceAddr {
 		writePlain(w, http.StatusNotFound, "Not found.")
 		return
 	}
@@ -404,7 +463,19 @@ func (s *Service) handleAdminPeoplePath(w http.ResponseWriter, r *http.Request) 
 		writePlain(w, http.StatusNotFound, "That person was not found.")
 		return
 	}
-	if create {
+	if createAddr {
+		s.handleCreateAddress(w, r, person)
+		return
+	}
+	if withdrawAddr {
+		s.handleWithdrawAddress(w, person, parts[2])
+		return
+	}
+	if replaceAddr {
+		s.handleReplaceAddress(w, person, parts[2])
+		return
+	}
+	if createLink {
 		chosen := make([]string, 0, len(r.PostForm["printers"]))
 		seen := make(map[string]bool)
 		for _, id := range r.PostForm["printers"] {
@@ -496,4 +567,142 @@ func (s *Service) handleAdminPeoplePath(w http.ResponseWriter, r *http.Request) 
 	s.mu.Unlock()
 	w.Header().Set("Location", "/admin")
 	w.WriteHeader(http.StatusSeeOther)
+}
+
+func (s *Service) showPrintAddress(w http.ResponseWriter, person string, rec *PrintAddressRecord, token string) {
+	printerName := ""
+	if p, ok := s.printersByID[rec.Printer]; ok {
+		printerName = p.Name
+	}
+	address := s.publicURL + "/print/" + token
+	page := `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Personal printer address</title></head>
+<body>
+<h1>Personal printer address for ` + html.EscapeString(person) + `</h1>
+<p>This address is shown once. Copy it now.</p>
+<p>` + html.EscapeString(address) + `</p>
+<p>Printer: ` + html.EscapeString(rec.Printer) + ` (` + html.EscapeString(printerName) + `)</p>
+</body>
+</html>
+`
+	writeHTML(w, http.StatusCreated, page)
+}
+
+func (s *Service) handleCreateAddress(w http.ResponseWriter, r *http.Request, person string) {
+	printerID := r.PostForm.Get("printer")
+	if _, ok := s.printersByID[printerID]; !ok {
+		writePlain(w, http.StatusBadRequest, "Choose a known printer.")
+		return
+	}
+	token, err := randomHex(16)
+	if err != nil {
+		writePlain(w, http.StatusInternalServerError, "Something went wrong.")
+		return
+	}
+	s.mu.Lock()
+	for _, a := range s.printAddresses {
+		if a.Person == person && a.Printer == printerID && !a.Withdrawn {
+			s.mu.Unlock()
+			writePlain(w, http.StatusBadRequest, "That person already has an active address for that printer.")
+			return
+		}
+	}
+	id, err := s.makeAddressIDLocked()
+	if err != nil {
+		s.mu.Unlock()
+		writePlain(w, http.StatusInternalServerError, "Something went wrong.")
+		return
+	}
+	rec := &PrintAddressRecord{
+		ID:        id,
+		Person:    person,
+		Printer:   printerID,
+		TokenHash: protocol.HashToken(token),
+		CreatedAt: s.now(),
+	}
+	s.printAddresses[id] = rec
+	s.addrByHash[rec.TokenHash] = rec
+	if err := s.savePrintAddressesLocked(); err != nil {
+		delete(s.printAddresses, id)
+		delete(s.addrByHash, rec.TokenHash)
+		s.mu.Unlock()
+		writePlain(w, http.StatusInternalServerError, "Something went wrong.")
+		return
+	}
+	saved := *rec
+	s.mu.Unlock()
+	s.showPrintAddress(w, person, &saved, token)
+}
+
+func (s *Service) handleWithdrawAddress(w http.ResponseWriter, person, addrID string) {
+	s.mu.Lock()
+	rec := s.printAddresses[addrID]
+	if rec == nil || rec.Person != person {
+		s.mu.Unlock()
+		writePlain(w, http.StatusNotFound, "That address was not found.")
+		return
+	}
+	if !rec.Withdrawn {
+		rec.Withdrawn = true
+		if err := s.savePrintAddressesLocked(); err != nil {
+			rec.Withdrawn = false
+			s.mu.Unlock()
+			writePlain(w, http.StatusInternalServerError, "Something went wrong.")
+			return
+		}
+	}
+	s.mu.Unlock()
+	w.Header().Set("Location", "/admin")
+	w.WriteHeader(http.StatusSeeOther)
+}
+
+func (s *Service) handleReplaceAddress(w http.ResponseWriter, person, addrID string) {
+	token, err := randomHex(16)
+	if err != nil {
+		writePlain(w, http.StatusInternalServerError, "Something went wrong.")
+		return
+	}
+	s.mu.Lock()
+	old := s.printAddresses[addrID]
+	if old == nil || old.Person != person {
+		s.mu.Unlock()
+		writePlain(w, http.StatusNotFound, "That address was not found.")
+		return
+	}
+	for _, a := range s.printAddresses {
+		if a.ID != old.ID && a.Person == old.Person && a.Printer == old.Printer && !a.Withdrawn {
+			s.mu.Unlock()
+			writePlain(w, http.StatusBadRequest, "That person already has an active address for that printer.")
+			return
+		}
+	}
+	id, err := s.makeAddressIDLocked()
+	if err != nil {
+		s.mu.Unlock()
+		writePlain(w, http.StatusInternalServerError, "Something went wrong.")
+		return
+	}
+	rec := &PrintAddressRecord{
+		ID:        id,
+		Person:    old.Person,
+		Printer:   old.Printer,
+		TokenHash: protocol.HashToken(token),
+		CreatedAt: s.now(),
+	}
+	wasWithdrawn := old.Withdrawn
+	old.Withdrawn = true
+	s.printAddresses[id] = rec
+	s.addrByHash[rec.TokenHash] = rec
+	if err := s.savePrintAddressesLocked(); err != nil {
+		delete(s.printAddresses, id)
+		delete(s.addrByHash, rec.TokenHash)
+		old.Withdrawn = wasWithdrawn
+		s.mu.Unlock()
+		writePlain(w, http.StatusInternalServerError, "Something went wrong.")
+		return
+	}
+	saved := *rec
+	s.mu.Unlock()
+	s.showPrintAddress(w, person, &saved, token)
 }

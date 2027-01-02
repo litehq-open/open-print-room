@@ -24,15 +24,18 @@ func main() {
 	install := flag.Bool("install", false, "install and start the Windows service")
 	uninstall := flag.Bool("uninstall", false, "stop and remove the Windows service")
 	uninstallAll := flag.Bool("uninstall-all", false, "confirm and remove the service, program, settings and logs")
+	setup := flag.Bool("setup", false, "open the Open Print Room setup page (Windows)")
 	flag.Parse()
+	exePath, _ := os.Executable()
+	setupMode := setupModeSelected(*setup, *install, *uninstall, *uninstallAll, *pairMode, exePath)
 	modes := 0
-	for _, enabled := range []bool{*install, *uninstall, *uninstallAll, *pairMode} {
+	for _, enabled := range []bool{*install, *uninstall, *uninstallAll, *pairMode, setupMode} {
 		if enabled {
 			modes++
 		}
 	}
 	if modes > 1 {
-		fmt.Fprintln(os.Stderr, "print-pc: choose only one of -install, -uninstall, -uninstall-all or -pair")
+		fmt.Fprintln(os.Stderr, "print-pc: choose only one of -install, -uninstall, -uninstall-all, -pair or -setup")
 		os.Exit(1)
 	}
 	if *uninstallAll {
@@ -64,13 +67,16 @@ func main() {
 	defer stop()
 
 	var err error
-	if *pairMode {
+	switch {
+	case setupMode:
+		err = runSetup(ctx)
+	case *pairMode:
 		if *serviceURL == "" || *pairCode == "" {
 			err = fmt.Errorf("-pair requires -service and -code")
 		} else {
 			err = pairPrintPC(ctx, *serviceURL, *pairCode, *configPath, *queue, *name, *color)
 		}
-	} else {
+	default:
 		err = runPlatform(ctx, *configPath)
 	}
 	if err != nil {

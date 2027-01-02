@@ -27,6 +27,22 @@ var (
 		}
 		return uint32(n), nil
 	}
+)
+
+var (
+	procGetWindowsDirectoryW = winspoolKernel32DLL.NewProc("GetWindowsDirectoryW")
+
+	// callGetWindowsDirectoryW is a variable so tests can inject the API result.
+	callGetWindowsDirectoryW = func(buffer *uint16, size uint32) (uint32, error) {
+		n, _, e1 := procGetWindowsDirectoryW.Call(
+			uintptr(unsafe.Pointer(buffer)),
+			uintptr(size),
+		)
+		if errno, ok := e1.(syscall.Errno); ok && errno != 0 {
+			return uint32(n), errno
+		}
+		return uint32(n), nil
+	}
 
 	winspoolMu    sync.Mutex
 	winspoolProcs *winspoolAPI
@@ -37,6 +53,7 @@ type winspoolAPI struct {
 	openPrinterW      *syscall.LazyProc
 	closePrinter      *syscall.LazyProc
 	getPrinterDriverW *syscall.LazyProc
+	enumPrintersW     *syscall.LazyProc
 	startDocPrinterW  *syscall.LazyProc
 	startPagePrinter  *syscall.LazyProc
 	writePrinter      *syscall.LazyProc
@@ -57,6 +74,23 @@ func realGetSystemDirectory() (string, error) {
 	}
 	if int(n) >= len(buf) {
 		return "", errors.New("the Windows system folder path is too long")
+	}
+	return syscall.UTF16ToString(buf[:int(n)]), nil
+}
+
+// realGetWindowsDirectory asks Windows for the Windows folder. It never reads
+// the environment, so a caller-controlled SystemRoot cannot choose the path.
+func realGetWindowsDirectory() (string, error) {
+	buf := make([]uint16, 260)
+	n, e1 := callGetWindowsDirectoryW(&buf[0], uint32(len(buf)))
+	if n == 0 {
+		if errno, ok := e1.(syscall.Errno); ok && errno != 0 {
+			return "", fmt.Errorf("cannot locate the Windows folder: %w", errno)
+		}
+		return "", errors.New("cannot locate the Windows folder")
+	}
+	if int(n) >= len(buf) {
+		return "", errors.New("the Windows folder path is too long")
 	}
 	return syscall.UTF16ToString(buf[:int(n)]), nil
 }
@@ -104,6 +138,7 @@ func loadWinspool() (*winspoolAPI, error) {
 		openPrinterW:      dll.NewProc("OpenPrinterW"),
 		closePrinter:      dll.NewProc("ClosePrinter"),
 		getPrinterDriverW: dll.NewProc("GetPrinterDriverW"),
+		enumPrintersW:     dll.NewProc("EnumPrintersW"),
 		startDocPrinterW:  dll.NewProc("StartDocPrinterW"),
 		startPagePrinter:  dll.NewProc("StartPagePrinter"),
 		writePrinter:      dll.NewProc("WritePrinter"),

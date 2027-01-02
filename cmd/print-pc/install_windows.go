@@ -226,12 +226,12 @@ func applyACL(ctx context.Context, path string, directory bool) error {
 	if directory {
 		permissions = "(OI)(CI)(F)"
 	}
-	if _, err := runWindowsCommand(ctx, "icacls.exe", path, "/reset"); err != nil {
-		return fmt.Errorf("cannot reset print-pc permissions")
+	if out, err := runWindowsCommand(ctx, "icacls.exe", path, "/reset"); err != nil {
+		return fmt.Errorf("cannot reset print-pc permissions: %s", strings.ReplaceAll(strings.TrimSpace(string(out)), path, "<protected path>"))
 	}
 	args := []string{path, "/inheritance:r", "/grant:r", "*S-1-5-18:" + permissions, "*S-1-5-32-544:" + permissions}
 	args = append(args, "/setowner", "*S-1-5-32-544")
-	if _, err := runWindowsCommand(ctx, "icacls.exe", args...); err != nil { return fmt.Errorf("cannot set print-pc permissions") }
+	if out, err := runWindowsCommand(ctx, "icacls.exe", args...); err != nil { return fmt.Errorf("cannot set print-pc permissions: %s", strings.ReplaceAll(strings.TrimSpace(string(out)), path, "<protected path>")) }
 	return nil
 }
 

@@ -1607,9 +1607,8 @@ func TestAddPrinterPageMatchesGuide(t *testing.T) {
 	}
 	guideWords := strings.Join(strings.Fields(guide), " ")
 	for _, want := range []string{
-		"the built-in Microsoft IPP Class Driver did not check the server certificate in our real test",
-		"A self-signed or untrusted certificate therefore does not protect the personal address against someone in the middle on Windows",
-		"Use a publicly trusted certificate and a trusted network",
+		"In our test Windows 11 added the printer although it had no reason to trust the certificate. Do not rely on Windows to warn you.",
+		"Use a publicly trusted certificate and a trusted network.",
 	} {
 		if !strings.Contains(guideWords, want) {
 			t.Errorf("guide/add-printer.md is missing the certificate note %q", want)
@@ -1621,9 +1620,8 @@ func TestAddPrinterPageMatchesGuide(t *testing.T) {
 	}
 	readmeWords := strings.Join(strings.Fields(string(readmeData)), " ")
 	for _, want := range []string{
-		"the built-in Microsoft IPP Class Driver did not check the server certificate in our real test",
-		"A self-signed or untrusted certificate therefore does not protect the personal address against someone in the middle on Windows",
-		"Use a publicly trusted certificate and a trusted network",
+		"In our test Windows 11 added the printer although it had no reason to trust the certificate. Do not rely on Windows to warn you.",
+		"Use a publicly trusted certificate and a trusted network.",
 	} {
 		if !strings.Contains(readmeWords, want) {
 			t.Errorf("guide/README.md is missing the certificate note %q", want)

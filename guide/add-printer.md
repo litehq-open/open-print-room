@@ -99,11 +99,9 @@ be removed in Settings and the script run again, adds the printer inside
 try/catch, prints the result and waits for a key before closing. The Settings
 route and the print dialog options follow the Windows built-in IPP support.
 
-On Windows, the built-in Microsoft IPP Class Driver did not check the server
-certificate in our real test: a self-signed certificate that was not trusted
-on that PC was accepted and printed to. A self-signed or untrusted certificate
-therefore does not protect the personal address against someone in the middle
-on Windows. Use a publicly trusted certificate and a trusted network.
+In our test Windows 11 added the printer although it had no reason to
+trust the certificate. Do not rely on Windows to warn you. Use a publicly
+trusted certificate and a trusted network.
 
 ## Mac
 

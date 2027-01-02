@@ -100,8 +100,39 @@ func TestClearedCompanyOverrideSurvivesRestart(t *testing.T) {
 	if peopleRec.Code != http.StatusOK || !strings.Contains(peopleRec.Body.String(), `"person":"member-001","company":""`) || !strings.Contains(peopleRec.Body.String(), `"person":"member-002","company":"Harbour House C"`) {
 		t.Errorf("connected people after restart = %d %s", peopleRec.Code, peopleRec.Body.String())
 	}
+	loginReq := httptest.NewRequest(http.MethodGet, "/admin/login", nil)
+	loginRec := httptest.NewRecorder()
+	restarted.Handler().ServeHTTP(loginRec, loginReq)
+	var pending *http.Cookie
+	for _, candidate := range loginRec.Result().Cookies() {
+		if candidate.Name == cookieAdminLogin {
+			pending = candidate
+		}
+	}
+	if pending == nil {
+		t.Fatal("admin login did not issue a pending cookie after restart")
+	}
+	loginBody := loginRec.Body.String()
+	csrf := restarted.loginCSRF(pending.Value)
+	if !strings.Contains(loginBody, csrf) {
+		t.Fatal("admin login page did not contain its CSRF value")
+	}
+	signInReq := httptest.NewRequest(http.MethodPost, "/admin/login", strings.NewReader(url.Values{"password": {testAdminPassword}, "csrf": {csrf}}.Encode()))
+	signInReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	signInReq.AddCookie(pending)
+	signInRec := httptest.NewRecorder()
+	restarted.Handler().ServeHTTP(signInRec, signInReq)
+	var adminSessionCookie *http.Cookie
+	for _, candidate := range signInRec.Result().Cookies() {
+		if candidate.Name == cookieAdmin {
+			adminSessionCookie = candidate
+		}
+	}
+	if signInRec.Code != http.StatusSeeOther || adminSessionCookie == nil {
+		t.Fatalf("admin sign-in after restart = %d, cookie %v", signInRec.Code, adminSessionCookie)
+	}
 	adminReq := httptest.NewRequest(http.MethodGet, "/admin", nil)
-	adminReq.Header.Set("Cookie", cookie)
+	adminReq.AddCookie(adminSessionCookie)
 	adminRec := httptest.NewRecorder()
 	restarted.Handler().ServeHTTP(adminRec, adminReq)
 	if adminRec.Code != http.StatusOK || !strings.Contains(adminRec.Body.String(), `member-001 (company: )`) {

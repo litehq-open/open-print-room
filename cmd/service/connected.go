@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"net/http"
 	"sort"
 	"time"
@@ -94,6 +95,28 @@ func paperOrder(paper string) int {
 	return 2
 }
 
+// localDayStart returns the first instant whose local date in loc is dateStr.
+// For a zone whose clock change falls at local midnight (for example
+// America/Santiago) a parsed midnight can resolve to the previous day, such
+// as 23:00 the day before. When the local date does not match the input date
+// the result is walked forward in small steps, bounded to two hours, until
+// the first instant of that date is reached.
+func localDayStart(dateStr string, loc *time.Location) (time.Time, error) {
+	t, err := time.ParseInLocation("2006-01-02", dateStr, loc)
+	if err != nil {
+		return time.Time{}, err
+	}
+	const step = time.Minute
+	const maxSteps = 120
+	for i := 0; i < maxSteps && t.Format("2006-01-02") != dateStr; i++ {
+		t = t.Add(step)
+	}
+	if t.Format("2006-01-02") != dateStr {
+		return time.Time{}, errors.New("the local date could not be found")
+	}
+	return t, nil
+}
+
 func (s *Service) handlePageCounts(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	fromStr := q.Get("from")
@@ -109,13 +132,14 @@ func (s *Service) handlePageCounts(w http.ResponseWriter, r *http.Request) {
 		loc = time.UTC
 	}
 	// from and to are local calendar dates in the building's time zone, both
-	// inclusive. The end of the period is the next local midnight, exclusive.
-	from, err := time.ParseInLocation("2006-01-02", fromStr, loc)
+	// inclusive. The end of the period is the first instant of the next local
+	// date, exclusive.
+	from, err := localDayStart(fromStr, loc)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, protocol.CodeBadRequest, "The from date is not a valid date.")
 		return
 	}
-	to, err := time.ParseInLocation("2006-01-02", toStr, loc)
+	to, err := localDayStart(toStr, loc)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, protocol.CodeBadRequest, "The to date is not a valid date.")
 		return
@@ -124,7 +148,13 @@ func (s *Service) handlePageCounts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, protocol.CodeBadRequest, "The from date must not be after the to date.")
 		return
 	}
-	toExclusive := to.AddDate(0, 0, 1)
+	// toExclusive is the first instant of the local date after to.
+	nextDate := to.AddDate(0, 0, 1).Format("2006-01-02")
+	toExclusive, err := localDayStart(nextDate, loc)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, protocol.CodeBadRequest, "The to date is not a valid date.")
+		return
+	}
 
 	counts := make(map[string]*pageCountEntry)
 	s.mu.Lock()

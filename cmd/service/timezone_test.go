@@ -180,6 +180,132 @@ func TestBuildingTimeZoneDST(t *testing.T) {
 	}
 }
 
+func TestBuildingTimeZoneOnlyDocumentedFormField(t *testing.T) {
+	env := newTestEnv(t, nil)
+	zoneName := func() string {
+		env.svc.mu.Lock()
+		defer env.svc.mu.Unlock()
+		return env.svc.timeZoneName
+	}
+	adminCookie, csrf := env.adminLogin()
+
+	// Undocumented alias fields are not read: the request is refused with a
+	// plain message and the setting is unchanged.
+	for _, field := range []string{"timezone", "building_time_zone"} {
+		resp, body := env.doForm(http.MethodPost, "/admin/settings/timezone", adminCookie, url.Values{
+			"csrf": {csrf}, field: {"Pacific/Auckland"},
+		})
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("alias field %q status = %d, want 400 (body %s)", field, resp.StatusCode, body)
+		}
+		if strings.TrimSpace(string(body)) == "" {
+			t.Errorf("alias field %q refusal has no plain message", field)
+		}
+		if got := zoneName(); got != "UTC" {
+			t.Errorf("time zone after alias field %q = %q, want unchanged UTC", field, got)
+		}
+	}
+
+	// The undocumented route /admin/settings is not served.
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		resp, body := env.doForm(method, "/admin/settings", adminCookie, url.Values{
+			"csrf": {csrf}, "time_zone": {"Pacific/Auckland"},
+		})
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("%s /admin/settings status = %d, want 404 (body %s)", method, resp.StatusCode, body)
+		}
+		if got := zoneName(); got != "UTC" {
+			t.Errorf("time zone after %s /admin/settings = %q, want unchanged UTC", method, got)
+		}
+	}
+}
+
+func TestBuildingTimeZoneMidnightTransition(t *testing.T) {
+	loc, err := time.LoadLocation("America/Santiago")
+	if err != nil {
+		t.Fatalf("LoadLocation(America/Santiago) error = %v; zone data is not carried", err)
+	}
+	cases := []struct {
+		name string
+		// before and after are just outside the local day; start and end are
+		// the first and last instants of that day.
+		before, start, end, after time.Time
+		prev, day, next         string
+	}{
+		{
+			name: "spring forward at midnight",
+			// On 2027-09-05 the clock moves from 00:00 to 01:00, so local
+			// midnight does not exist.
+			before: time.Date(2027, 9, 5, 3, 59, 59, 0, time.UTC),
+			start:  time.Date(2027, 9, 5, 4, 0, 0, 0, time.UTC),
+			end:    time.Date(2027, 9, 6, 2, 59, 59, 0, time.UTC),
+			after:  time.Date(2027, 9, 6, 3, 0, 0, 0, time.UTC),
+			prev:   "2027-09-04",
+			day:    "2027-09-05",
+			next:   "2027-09-06",
+		},
+		{
+			name: "fall back at midnight",
+			// On 2027-04-04 the clock moves from 00:00 back to 23:00 on the
+			// day before.
+			before: time.Date(2027, 4, 4, 3, 59, 59, 0, time.UTC),
+			start:  time.Date(2027, 4, 4, 4, 0, 0, 0, time.UTC),
+			end:    time.Date(2027, 4, 5, 3, 59, 59, 0, time.UTC),
+			after:  time.Date(2027, 4, 5, 4, 0, 0, 0, time.UTC),
+			prev:   "2027-04-03",
+			day:    "2027-04-04",
+			next:   "2027-04-05",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			checks := []struct {
+				when     time.Time
+				wantDate string
+			}{
+				{tc.before, tc.prev},
+				{tc.start, tc.day},
+				{tc.end, tc.day},
+				{tc.after, tc.next},
+			}
+			for _, c := range checks {
+				if got := c.when.In(loc).Format("2006-01-02"); got != c.wantDate {
+					t.Fatalf("test vector %s local date = %q, want %q", c.when, got, c.wantDate)
+				}
+			}
+			env := newTestEnv(t, func(cfg *Config) {
+				cfg.BuildingTimeZone = "America/Santiago"
+			})
+			for _, c := range checks {
+				env.printAt(t, "member-001", c.when, 1, 1, "false", "A4")
+			}
+			countJobs := func(from, to string) int {
+				t.Helper()
+				counts := env.pageCounts(t, "?from="+from+"&to="+to)
+				if len(counts) == 0 {
+					return 0
+				}
+				if len(counts) != 1 || counts[0].Person != "member-001" {
+					t.Fatalf("page-counts %s..%s = %+v, want only member-001", from, to, counts)
+				}
+				return counts[0].Jobs
+			}
+			if got := countJobs(tc.day, tc.day); got != 2 {
+				t.Errorf("jobs on %s = %d, want 2 (first instant through last instant)", tc.day, got)
+			}
+			if got := countJobs(tc.prev, tc.prev); got != 1 {
+				t.Errorf("jobs on %s = %d, want 1", tc.prev, got)
+			}
+			if got := countJobs(tc.next, tc.next); got != 1 {
+				t.Errorf("jobs on %s = %d, want 1", tc.next, got)
+			}
+			if got := countJobs(tc.prev, tc.next); got != 4 {
+				t.Errorf("jobs from %s to %s = %d, want 4", tc.prev, tc.next, got)
+			}
+		})
+	}
+}
+
 func TestPageCountsBuildingTimeZoneExample(t *testing.T) {
 	env := newTestEnv(t, func(cfg *Config) {
 		cfg.BuildingTimeZone = "Pacific/Auckland"

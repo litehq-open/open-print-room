@@ -13,6 +13,7 @@ var errWindowsOnly = errors.New("install and uninstall are only available on Win
 
 func installPlatform(configPath string) error { return errWindowsOnly }
 func uninstallPlatform() error { return errWindowsOnly }
+func uninstallAllPlatform() (bool, error) { return false, errWindowsOnly }
 
 func secureProtectedDirectory(path string) error {
 	return os.MkdirAll(filepath.Clean(path), 0o700)

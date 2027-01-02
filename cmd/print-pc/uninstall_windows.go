@@ -1,0 +1,212 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"unsafe"
+)
+
+const (
+	uninstallRegistryKey = `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\OpenPrintRoom`
+	appDisplayName       = "Open Print Room"
+	appPublisherName     = "Open Print Room"
+	mbYesNo              = 0x00000004
+	mbIconError          = 0x00000010
+	mbIconQuestion       = 0x00000020
+	mbDefaultButton2     = 0x00000100
+	idYes                = 6
+	selfDeleteAttempts   = 30
+)
+
+var (
+	uninstallUser32DLL       = syscall.NewLazyDLL("user32.dll")
+	procUninstallMessageBoxW = uninstallUser32DLL.NewProc("MessageBoxW")
+
+	startSelfDelete = func(exe, dir string) error {
+		cmdPath := filepath.Join(system32Path(), "cmd.exe")
+		cmd := exec.Command(cmdPath)
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			CmdLine: `"` + cmdPath + `" /s /c "` + selfDeleteScript(exe, dir) + `"`,
+		}
+		return cmd.Start()
+	}
+
+	confirmUninstallFunc   = confirmUninstallDialog
+	showUninstallErrorFunc = showUninstallErrorDialog
+)
+
+// selfDeleteScript builds a bounded command that deletes the installed program
+// after this process exits, retrying while the service or process holds it.
+func selfDeleteScript(exe, dir string) string {
+	script := `for /l %%i in (1,1,%d) do @(del /f /q "%s" >nul 2>&1 & if exist "%s" ping -n 2 127.0.0.1 >nul) & rmdir /q "%s"`
+	return fmt.Sprintf(script, selfDeleteAttempts, exe, exe, dir)
+}
+
+func messageBox(text, title string, flags uintptr) bool {
+	textPtr, _ := syscall.UTF16PtrFromString(text)
+	titlePtr, _ := syscall.UTF16PtrFromString(title)
+	if textPtr == nil || titlePtr == nil {
+		return false
+	}
+	result, _, _ := procUninstallMessageBoxW.Call(
+		0,
+		uintptr(unsafe.Pointer(textPtr)),
+		uintptr(unsafe.Pointer(titlePtr)),
+		flags,
+	)
+	runtime.KeepAlive(textPtr)
+	runtime.KeepAlive(titlePtr)
+	return result == idYes
+}
+
+func confirmUninstallDialog() bool {
+	return messageBox(
+		"Remove Open Print Room?\n\nThis removes the print-pc service, the program and all settings and logs in the data folder.",
+		appDisplayName,
+		mbYesNo|mbIconQuestion|mbDefaultButton2,
+	)
+}
+
+// showUninstallErrorDialog shows fixed text and paths, never settings or file contents.
+func showUninstallErrorDialog(message string) {
+	messageBox("Open Print Room could not finish removing itself:\n\n"+message, appDisplayName, mbIconError)
+}
+
+// registerAppWith writes the Installed apps entry with name, version and publisher.
+func registerAppWith(ctx context.Context, runner commandRunner, version, directory string) error {
+	exe := filepath.Join(directory, "print-pc.exe")
+	values := [][3]string{
+		{"DisplayName", "REG_SZ", appDisplayName},
+		{"DisplayVersion", "REG_SZ", version},
+		{"Publisher", "REG_SZ", appPublisherName},
+		{"InstallLocation", "REG_SZ", directory},
+		{"DisplayIcon", "REG_SZ", exe},
+		{"UninstallString", "REG_SZ", `"` + exe + `" -uninstall-all`},
+		{"NoModify", "REG_DWORD", "1"},
+		{"NoRepair", "REG_DWORD", "1"},
+	}
+	for _, value := range values {
+		if _, err := runner(ctx, "reg.exe", "add", uninstallRegistryKey, "/v", value[0], "/t", value[1], "/d", value[2], "/f"); err != nil {
+			return errors.New("cannot add Open Print Room to Installed apps")
+		}
+	}
+	return nil
+}
+
+// exitCodeError lets a missing registry key be told apart from a real failure.
+type exitCodeError interface {
+	ExitCode() int
+}
+
+// registryKeyMissing reports whether a reg.exe query failed only because the
+// key is absent: reg.exe exits 1 for that, and any other code is a real error.
+func registryKeyMissing(err error) bool {
+	var exitErr exitCodeError
+	return errors.As(err, &exitErr) && exitErr.ExitCode() == 1
+}
+
+func removeAppRegistration(ctx context.Context, runner commandRunner) error {
+	if _, err := runner(ctx, "reg.exe", "query", uninstallRegistryKey); err != nil {
+		if registryKeyMissing(err) {
+			return nil
+		}
+		return errors.New("cannot check Open Print Room in Installed apps")
+	}
+	if _, err := runner(ctx, "reg.exe", "delete", uninstallRegistryKey, "/f"); err != nil {
+		return errors.New("cannot remove Open Print Room from Installed apps")
+	}
+	return nil
+}
+
+// uninstallAllPlatform asks for confirmation and reports whether it removed anything.
+func uninstallAllPlatform() (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), installTimeout)
+	defer cancel()
+	return uninstallAllWith(ctx, false)
+}
+
+// uninstallAllWith removes the service and its event log change, the data
+// folder and the program files, schedules the self-delete and removes the
+// Installed apps entry last, so a failure leaves it in place. Every error is
+// shown in a window as well as returned.
+func uninstallAllWith(ctx context.Context, confirmed bool) (bool, error) {
+	if !confirmed && !confirmUninstallFunc() {
+		return false, nil
+	}
+	if err := uninstallAllSteps(ctx); err != nil {
+		showUninstallErrorFunc(err.Error())
+		return false, err
+	}
+	return true, nil
+}
+
+func uninstallAllSteps(ctx context.Context) error {
+	installRoot, dataRoot, err := installRoots()
+	if err != nil {
+		return err
+	}
+	if err := checkProtectedPaths(dataRoot, installRoot); err != nil {
+		return err
+	}
+	if err := uninstallServiceWithContext(ctx); err != nil {
+		return err
+	}
+	if err := removeFolder(dataRoot, "cannot remove the Open Print Room data folder"); err != nil {
+		return err
+	}
+	if err := removeProgramFiles(installRoot); err != nil {
+		return err
+	}
+	return removeAppRegistration(ctx, runWindowsCommand)
+}
+
+func removeFolder(path, message string) error {
+	if err := os.RemoveAll(path); err != nil {
+		return errors.New(message)
+	}
+	if _, err := os.Stat(path); err == nil || !os.IsNotExist(err) {
+		return errors.New(message)
+	}
+	return nil
+}
+
+func removeProgramFiles(installRoot string) error {
+	const message = "cannot remove the Open Print Room program files"
+	exe, exeErr := executablePath()
+	if exeErr != nil || !pathInside(installRoot, exe) {
+		return removeFolder(installRoot, message)
+	}
+	entries, err := os.ReadDir(installRoot)
+	if err != nil && !os.IsNotExist(err) {
+		return errors.New(message)
+	}
+	for _, entry := range entries {
+		path := filepath.Join(installRoot, entry.Name())
+		if samePath(path, exe) {
+			continue
+		}
+		if err := os.RemoveAll(path); err != nil {
+			return errors.New(message)
+		}
+	}
+	if entries, err := os.ReadDir(installRoot); err == nil {
+		if len(entries) != 1 || !samePath(filepath.Join(installRoot, entries[0].Name()), exe) {
+			return errors.New(message)
+		}
+	} else if !os.IsNotExist(err) {
+		return errors.New(message)
+	}
+	if err := startSelfDelete(exe, installRoot); err != nil {
+		return errors.New("cannot finish removing the Open Print Room program files")
+	}
+	return nil
+}

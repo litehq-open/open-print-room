@@ -5,13 +5,18 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"syscall"
 	"unsafe"
 )
 
 var (
-	winspoolDLL = syscall.NewLazyDLL("winspool.drv")
+	winspoolKernel32DLL     = syscall.NewLazyDLL("kernel32.dll")
+	procGetSystemDirectoryW = winspoolKernel32DLL.NewProc("GetSystemDirectoryW")
+
+	winspoolDLL = syscall.NewLazyDLL(winspoolLibraryPath())
 
 	procWinspoolOpenPrinterW      = winspoolDLL.NewProc("OpenPrinterW")
 	procWinspoolClosePrinter      = winspoolDLL.NewProc("ClosePrinter")
@@ -22,6 +27,28 @@ var (
 	procWinspoolEndPagePrinter    = winspoolDLL.NewProc("EndPagePrinter")
 	procWinspoolEndDocPrinter     = winspoolDLL.NewProc("EndDocPrinter")
 )
+
+// system32Path returns System32 from the system itself, not the environment.
+func system32Path() string {
+	buf := make([]uint16, 260)
+	n, _, _ := procGetSystemDirectoryW.Call(
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(len(buf)),
+	)
+	if n > 0 && int(n) < len(buf) {
+		return syscall.UTF16ToString(buf[:int(n)])
+	}
+	root := os.Getenv("SystemRoot")
+	if root == "" || !filepath.IsAbs(root) {
+		root = `C:\Windows`
+	}
+	return filepath.Join(root, "System32")
+}
+
+// winspoolLibraryPath returns winspool.drv in System32, never beside the exe.
+func winspoolLibraryPath() string {
+	return filepath.Join(system32Path(), "winspool.drv")
+}
 
 func openPrinter(queue string) (syscall.Handle, error) {
 	name, err := syscall.UTF16PtrFromString(queue)

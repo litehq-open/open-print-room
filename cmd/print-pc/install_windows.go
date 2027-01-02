@@ -24,6 +24,7 @@ const (
 	installTimeout      = 30 * time.Second
 	rollbackTimeout     = 30 * time.Second
 	startWaitTimeout    = 20 * time.Second
+	stopWaitTimeout     = 20 * time.Second
 	servicePollInterval = 250 * time.Millisecond
 )
 
@@ -45,6 +46,13 @@ func installWithContext(ctx context.Context, configPath string) error {
 		return errors.New("cannot resolve print-pc config path")
 	}
 	dataDir := filepath.Dir(configPath)
+	installRoot, dataRoot, err := installRoots()
+	if err != nil {
+		return err
+	}
+	if err := checkProtectedPaths(installRoot, dataRoot, dataDir, configPath); err != nil {
+		return err
+	}
 	cfg, err := LoadConfig(configPath)
 	if err != nil {
 		return errors.New("configuration is not ready for installation")
@@ -52,10 +60,6 @@ func installWithContext(ctx context.Context, configPath string) error {
 	cfg, err = resolveConfigPaths(configPath, cfg)
 	if err != nil {
 		return errors.New("cannot resolve config filesystem paths")
-	}
-	installRoot, dataRoot, err := installRoots()
-	if err != nil {
-		return err
 	}
 	journalPath := strings.TrimSpace(cfg.JournalPath)
 	if journalPath == "" {
@@ -294,11 +298,7 @@ func queryServiceConfig(ctx context.Context, runner commandRunner) (*serviceConf
 	return config, nil
 }
 
-func queryServiceState(ctx context.Context, runner commandRunner) (string, error) {
-	out, err := runner(ctx, "sc.exe", "query", serviceName)
-	if err != nil {
-		return "", err
-	}
+func parseServiceState(out []byte) string {
 	for _, line := range strings.Split(string(out), "\n") {
 		key, value, ok := strings.Cut(strings.TrimSpace(line), ":")
 		if !ok {
@@ -309,10 +309,22 @@ func queryServiceState(ctx context.Context, runner commandRunner) (string, error
 		}
 		fields := strings.Fields(strings.TrimSpace(value))
 		if len(fields) >= 2 {
-			return strings.ToLower(fields[1]), nil
+			return strings.ToLower(fields[1])
 		}
 	}
-	return "", errors.New("service state is not readable")
+	return ""
+}
+
+func queryServiceState(ctx context.Context, runner commandRunner) (string, error) {
+	out, err := runner(ctx, "sc.exe", "query", serviceName)
+	if err != nil {
+		return "", err
+	}
+	state := parseServiceState(out)
+	if state == "" {
+		return "", errors.New("service state is not readable")
+	}
+	return state, nil
 }
 
 func serviceIsRunning(ctx context.Context, runner commandRunner) (bool, error) {
@@ -342,6 +354,28 @@ func stopService(ctx context.Context, runner commandRunner) error {
 		}
 		if !sleepContext(ctx, servicePollInterval) {
 			return ctx.Err()
+		}
+	}
+}
+
+// waitServiceStopped polls until the service is STOPPED or absent.
+func waitServiceStopped(ctx context.Context, runner commandRunner) error {
+	waitCtx, cancel := context.WithTimeout(ctx, stopWaitTimeout)
+	defer cancel()
+	for {
+		out, err := runner(waitCtx, "sc.exe", "query", serviceName)
+		if err != nil {
+			if strings.Contains(strings.ToLower(string(out)), "1060") {
+				return nil
+			}
+			return errors.New("cannot stop print-pc service")
+		}
+		state := parseServiceState(out)
+		if state == "stopped" {
+			return nil
+		}
+		if state == "" || !sleepContext(waitCtx, servicePollInterval) {
+			return errors.New("cannot stop print-pc service")
 		}
 	}
 }
@@ -470,7 +504,21 @@ func installRolledBack(message string) error {
 func uninstallPlatform() error {
 	ctx, cancel := context.WithTimeout(context.Background(), installTimeout)
 	defer cancel()
+	installRoot, dataRoot, err := installRoots()
+	if err != nil {
+		return err
+	}
+	if err := checkProtectedPaths(dataRoot, installRoot); err != nil {
+		return err
+	}
+	return uninstallServiceWithContext(ctx)
+}
+
+func uninstallServiceWithContext(ctx context.Context) error {
 	_, _ = runWindowsCommand(ctx, "sc.exe", "stop", serviceName)
+	if err := waitServiceStopped(ctx, runWindowsCommand); err != nil {
+		return err
+	}
 	if _, err := runWindowsCommand(ctx, "sc.exe", "delete", serviceName); err != nil {
 		out, _ := runWindowsCommand(ctx, "sc.exe", "query", serviceName)
 		if !strings.Contains(strings.ToLower(string(out)), "1060") {
@@ -519,6 +567,55 @@ func installRoots() (string, string, error) {
 	}
 	dataRoot := filepath.Join(programData, "Open Print Room")
 	return filepath.Clean(installRoot), filepath.Clean(dataRoot), nil
+}
+
+// checkProtectedPaths refuses links and foreign owners before any change.
+func checkProtectedPaths(paths ...string) error {
+	for _, path := range paths {
+		if err := checkProtectedTree(path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkProtectedTree refuses path, or anything under it, when it is a link or
+// is not owned by SYSTEM or Administrators. A missing path is fine.
+func checkProtectedTree(path string) error {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("cannot inspect protected path %s", path)
+	}
+	isLink, err := pathIsReparsePoint(path)
+	if err != nil {
+		return fmt.Errorf("cannot inspect protected path %s", path)
+	}
+	if isLink {
+		return fmt.Errorf("the protected path %s is a link (junction, symlink or mount point); Open Print Room refuses links and stops", path)
+	}
+	allowed, err := pathOwnerAllowed(path)
+	if err != nil {
+		return fmt.Errorf("cannot read the owner of protected path %s", path)
+	}
+	if !allowed {
+		return aclOwnerRefusal(path)
+	}
+	if !info.IsDir() {
+		return nil
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return fmt.Errorf("cannot inspect protected path %s", path)
+	}
+	for _, entry := range entries {
+		if err := checkProtectedTree(filepath.Join(path, entry.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func checkInstallPaths(configDir, tempDir, journalDir, installRoot, dataRoot string) error {
@@ -620,13 +717,13 @@ func applyACL(ctx context.Context, path string, directory bool) error {
 	if directory {
 		permissions = "(OI)(CI)(F)"
 	}
-	if out, err := runWindowsCommand(ctx, "icacls.exe", path, "/setowner", "*S-1-5-32-544"); err != nil {
+	if out, err := runWindowsCommand(ctx, "icacls.exe", path, "/setowner", "*S-1-5-32-544", "/L"); err != nil {
 		return fmt.Errorf("cannot set print-pc owner: %s", strings.ReplaceAll(strings.TrimSpace(string(out)), path, "<protected path>"))
 	}
-	if out, err := runWindowsCommand(ctx, "icacls.exe", path, "/reset"); err != nil {
+	if out, err := runWindowsCommand(ctx, "icacls.exe", path, "/reset", "/L"); err != nil {
 		return fmt.Errorf("cannot reset print-pc permissions: %s", strings.ReplaceAll(strings.TrimSpace(string(out)), path, "<protected path>"))
 	}
-	args := []string{path, "/inheritance:r", "/grant:r", "*S-1-5-18:" + permissions, "*S-1-5-32-544:" + permissions}
+	args := []string{path, "/inheritance:r", "/grant:r", "*S-1-5-18:" + permissions, "*S-1-5-32-544:" + permissions, "/L"}
 	if out, err := runWindowsCommand(ctx, "icacls.exe", args...); err != nil {
 		return fmt.Errorf("cannot set print-pc permissions: %s", strings.ReplaceAll(strings.TrimSpace(string(out)), path, "<protected path>"))
 	}

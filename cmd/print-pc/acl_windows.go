@@ -66,6 +66,8 @@ const (
 	systemRID                           = 18
 	builtinDomainRID                    = 32
 	administratorsRID                   = 544
+	fileAttributeReparsePoint           = 0x00000400
+	invalidFileAttributes               = 0xFFFFFFFF
 )
 
 var (
@@ -75,8 +77,59 @@ var (
 	procGetNamedSecurityInfoW = aclAdvapi32DLL.NewProc("GetNamedSecurityInfoW")
 	procGetAclInformation     = aclAdvapi32DLL.NewProc("GetAclInformation")
 	procGetAce                = aclAdvapi32DLL.NewProc("GetAce")
+	procGetFileAttributesW    = aclKernel32DLL.NewProc("GetFileAttributesW")
 	procLocalFree             = aclKernel32DLL.NewProc("LocalFree")
+
+	// Variables so tests can simulate a link or a foreign owner.
+	pathIsReparsePoint = realPathIsReparsePoint
+	pathOwnerAllowed   = realPathOwnerAllowed
 )
+
+// realPathIsReparsePoint reports whether path is a junction, symlink or mount
+// point; GetFileAttributesW does not follow the last path component.
+func realPathIsReparsePoint(path string) (bool, error) {
+	pathPtr, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return false, errors.New("protected path is not valid")
+	}
+	attrs, _, e1 := procGetFileAttributesW.Call(uintptr(unsafe.Pointer(pathPtr)))
+	if uint32(attrs) == invalidFileAttributes {
+		if e1 == syscall.Errno(0) {
+			e1 = errors.New("cannot inspect protected path")
+		}
+		return false, e1
+	}
+	return uint32(attrs)&fileAttributeReparsePoint != 0, nil
+}
+
+// realPathOwnerAllowed reports whether path is owned by SYSTEM or Administrators.
+func realPathOwnerAllowed(path string) (bool, error) {
+	pathPtr, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return false, errors.New("protected path is not valid")
+	}
+	var owner, group, dacl, sacl, sd unsafe.Pointer
+	r1, _, e1 := procGetNamedSecurityInfoW.Call(
+		uintptr(unsafe.Pointer(pathPtr)),
+		uintptr(seFileObject),
+		uintptr(ownerSecurityInformation),
+		uintptr(unsafe.Pointer(&owner)),
+		uintptr(unsafe.Pointer(&group)),
+		uintptr(unsafe.Pointer(&dacl)),
+		uintptr(unsafe.Pointer(&sacl)),
+		uintptr(unsafe.Pointer(&sd)),
+	)
+	if r1 != 0 {
+		if e1 == syscall.Errno(0) {
+			e1 = errors.New("cannot read the owner of the protected path")
+		}
+		return false, e1
+	}
+	if sd != nil {
+		defer procLocalFree.Call(uintptr(sd))
+	}
+	return isAllowedReadSID(sidBytes(owner)), nil
+}
 
 // CheckTokenFileACL refuses a config file that any account other than SYSTEM
 // and Administrators can read, or that is owned by any other account. The

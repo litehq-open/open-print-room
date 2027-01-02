@@ -563,6 +563,18 @@ code. Its HTTP client refuses redirects to another host or to a non-HTTPS
 address. Paired computers can be withdrawn in the admin page; config-file
 computers are listed as read-only.
 
+On the print PC, install and uninstall only touch `C:\Program Files\Open Print
+Room` and `%ProgramData%\Open Print Room`. Before reading the config, changing
+rights or removing anything, they refuse a link (junction, symlink or mount
+point) or a path owned by an account other than SYSTEM or Administrators,
+anywhere in those trees. `winspool.drv` is loaded only from
+`%SystemRoot%\System32`. `print-pc -uninstall-all` asks first, then removes the
+service and restores the event log, removes the data folder and program files
+with a bounded self-delete, and removes the Installed apps entry
+(`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\OpenPrintRoom`,
+display name and publisher `Open Print Room`) last. Any error is shown in a
+window and returned; an earlier failure keeps the entry.
+
 Heartbeats carry the program `version`. The admin page shows each computer's
 printer name, its label when set, its version and last-seen time in the
 building time zone. A computer is `behind`

@@ -8,8 +8,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"strconv"
-	"strings"
 )
 
 // programVersion is sent in the heartbeat request.
@@ -26,30 +24,16 @@ func main() {
 	install := flag.Bool("install", false, "install and start the Windows service")
 	uninstall := flag.Bool("uninstall", false, "stop and remove the Windows service")
 	uninstallAll := flag.Bool("uninstall-all", false, "confirm and remove the service, program, settings and logs")
-	finishUninstall := flag.String("finish-uninstall", "", "internal: finish removing the program files after the parent exits (parent process id)")
 	flag.Parse()
-	finishUninstallMode := false
-	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "finish-uninstall" {
-			finishUninstallMode = true
-		}
-	})
 	modes := 0
-	for _, enabled := range []bool{*install, *uninstall, *uninstallAll, *pairMode, finishUninstallMode} {
+	for _, enabled := range []bool{*install, *uninstall, *uninstallAll, *pairMode} {
 		if enabled {
 			modes++
 		}
 	}
 	if modes > 1 {
-		fmt.Fprintln(os.Stderr, "print-pc: choose only one of -install, -uninstall, -uninstall-all, -pair or -finish-uninstall")
+		fmt.Fprintln(os.Stderr, "print-pc: choose only one of -install, -uninstall, -uninstall-all or -pair")
 		os.Exit(1)
-	}
-	if finishUninstallMode {
-		if err := finishUninstallPlatform(*finishUninstall); err != nil {
-			fmt.Fprintln(os.Stderr, "print-pc:", err)
-			os.Exit(1)
-		}
-		return
 	}
 	if *uninstallAll {
 		removed, err := uninstallAllPlatform()
@@ -58,7 +42,7 @@ func main() {
 			os.Exit(1)
 		}
 		if removed {
-			fmt.Println("Finishing removal.")
+			fmt.Println("Removed.")
 		}
 		return
 	}
@@ -93,19 +77,6 @@ func main() {
 		fmt.Fprintln(os.Stderr, "print-pc:", err)
 		os.Exit(1)
 	}
-}
-
-// parseFinishUninstallPID accepts only a positive numeric parent process id.
-func parseFinishUninstallPID(value string) (int, error) {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return 0, fmt.Errorf("finish-uninstall requires a parent process id")
-	}
-	pid, err := strconv.Atoi(value)
-	if err != nil || pid <= 0 {
-		return 0, fmt.Errorf("finish-uninstall requires a positive parent process id")
-	}
-	return pid, nil
 }
 
 // defaultConfigPath returns %ProgramData%\Open Print Room\print-pc.json on

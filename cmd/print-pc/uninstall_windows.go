@@ -4,234 +4,90 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
-	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
-	"strings"
 	"syscall"
-	"time"
 	"unsafe"
 )
 
 const (
-	uninstallRegistryKey  = `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\OpenPrintRoom`
-	appDisplayName        = "Open Print Room"
-	appPublisherName      = "Open Print Room"
-	mbYesNo               = 0x00000004
-	mbIconError           = 0x00000010
-	mbIconQuestion        = 0x00000020
-	mbDefaultButton2      = 0x00000100
-	idYes                 = 6
-	selfDeleteAttempts    = 30
-	finishHelperPrefix    = "OpenPrintRoom-finish-"
-	finishUninstallWait   = 60 * time.Second
-	processSynchronize    = 0x00100000
-	waitObject0           = 0x00000000
-	waitTimeout           = 0x00000102
-	errorInvalidParameter = 87
-	detachedProcess       = 0x00000008
-	createNewProcessGroup = 0x00000200
+	uninstallRegistryKey     = `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\OpenPrintRoom`
+	appDisplayName           = "Open Print Room"
+	appPublisherName         = "Open Print Room"
+	mbYesNo                  = 0x00000004
+	mbIconError              = 0x00000010
+	mbIconQuestion           = 0x00000020
+	mbDefaultButton2         = 0x00000100
+	idYes                    = 6
+	moveFileDelayUntilReboot = 0x00000004
 )
 
 var (
 	uninstallUser32DLL       = syscall.NewLazyDLL("user32.dll")
 	procUninstallMessageBoxW = uninstallUser32DLL.NewProc("MessageBoxW")
+	uninstallKernel32DLL     = syscall.NewLazyDLL("kernel32.dll")
+	procMoveFileExW          = uninstallKernel32DLL.NewProc("MoveFileExW")
 
-	startFinishUninstall = launchFinishUninstall
+	// Variables so tests can drive the rename and the reboot delete.
+	renameRunningExe = os.Rename
+	moveFileEx       = moveFileExWindows
 
-	removeInstalledExe    = os.Remove
-	removeInstalledFolder = os.RemoveAll
-
-	waitForParentExit      = waitForParentExitWindows
 	confirmUninstallFunc   = confirmUninstallDialog
 	showUninstallErrorFunc = showUninstallErrorDialog
 )
 
-// launchFinishUninstall copies the running program into a fresh random folder
-// secured for SYSTEM and Administrators before the copy is placed, then starts
-// the copy detached in helper mode with this process id. It never waits for
-// the helper, so the running program can exit and release its own image.
-func launchFinishUninstall() error {
-	source, err := executablePath()
-	if err != nil {
-		return errors.New("cannot locate print-pc executable")
+// newOldExeName returns old-<16 lowercase hex characters>.exe from crypto/rand.
+func newOldExeName() (string, error) {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", errors.New("cannot generate a name for the running Open Print Room program file")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	helperDir, err := os.MkdirTemp("", finishHelperPrefix)
-	if err != nil {
-		return errors.New("cannot prepare the Open Print Room cleanup helper")
-	}
-	if err := applyACL(ctx, helperDir, true); err != nil {
-		_ = os.RemoveAll(helperDir)
-		return errors.New("cannot secure the Open Print Room cleanup helper")
-	}
-	helperExe := filepath.Join(helperDir, "print-pc.exe")
-	if err := copyExecutable(source, helperExe); err != nil {
-		_ = os.RemoveAll(helperDir)
-		return errors.New("cannot prepare the Open Print Room cleanup helper")
-	}
-	cmd := exec.Command(helperExe, "-finish-uninstall", strconv.Itoa(os.Getpid()))
-	cmd.Dir = helperDir
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags: detachedProcess | createNewProcessGroup,
-	}
-	if err := cmd.Start(); err != nil {
-		_ = os.RemoveAll(helperDir)
-		return errors.New("cannot start the Open Print Room cleanup helper")
-	}
-	_ = cmd.Process.Release()
-	return nil
+	return "old-" + hex.EncodeToString(raw[:]) + ".exe", nil
 }
 
-// finishUninstallPlatform is the detached helper mode. It takes only the
-// parent process id and re-derives every path itself.
-func finishUninstallPlatform(parentPIDText string) error {
-	parentPID, err := parseFinishUninstallPID(parentPIDText)
+// renameRunningExecutable renames the running executable in place inside the
+// program folder. Windows allows a running executable to be renamed.
+func renameRunningExecutable(exe string) (string, error) {
+	name, err := newOldExeName()
 	if err != nil {
-		return err
+		return "", err
 	}
-	err = finishUninstallWith(context.Background(), parentPID, waitForParentExit, showUninstallErrorFunc, runWindowsCommand)
-	if err != nil {
-		_ = scheduleHelperSelfDelete()
-		return err
+	oldExe := filepath.Join(filepath.Dir(exe), name)
+	if err := renameRunningExe(exe, oldExe); err != nil {
+		return "", errors.New("cannot rename the running Open Print Room program file")
 	}
-	if err := scheduleHelperSelfDelete(); err != nil {
-		showUninstallErrorFunc(err.Error())
-		return err
-	}
-	return nil
+	return oldExe, nil
 }
 
-// finishUninstallWith waits for the parent to exit, removes the installed
-// executable and folder, verifies both are gone and only then removes the
-// Installed apps entry. Any failure keeps the entry and shows a window.
-func finishUninstallWith(ctx context.Context, parentPID int, wait func(context.Context, int) error, showError func(string), runner commandRunner) error {
-	if parentPID <= 0 {
-		return errors.New("finish-uninstall requires a positive parent process id")
-	}
-	if err := wait(ctx, parentPID); err != nil {
-		showError(err.Error())
-		return err
-	}
-	installRoot, dataRoot, err := installRoots()
+// moveFileExWindows asks Windows to delete existing at the next restart. With
+// MOVEFILE_DELAY_UNTIL_REBOOT the new name must be empty.
+func moveFileExWindows(existing, newName string, flags uint32) error {
+	existingPtr, err := syscall.UTF16PtrFromString(existing)
 	if err != nil {
-		showError(err.Error())
-		return err
+		return errors.New("cannot schedule the Open Print Room program file for removal at restart")
 	}
-	if err := checkProtectedPaths(dataRoot, installRoot); err != nil {
-		showError(err.Error())
-		return err
-	}
-	exe := filepath.Join(installRoot, "print-pc.exe")
-	if err := removeInstalledExe(exe); err != nil && !os.IsNotExist(err) {
-		err = errors.New("cannot finish removing the Open Print Room program files")
-		showError(err.Error())
-		return err
-	}
-	if err := removeInstalledFolder(installRoot); err != nil && !os.IsNotExist(err) {
-		err = errors.New("cannot finish removing the Open Print Room program files")
-		showError(err.Error())
-		return err
-	}
-	if _, err := os.Stat(exe); err == nil || !os.IsNotExist(err) {
-		err = errors.New("cannot finish removing the Open Print Room program files")
-		showError(err.Error())
-		return err
-	}
-	if _, err := os.Stat(installRoot); err == nil || !os.IsNotExist(err) {
-		err = errors.New("cannot finish removing the Open Print Room program files")
-		showError(err.Error())
-		return err
-	}
-	if err := removeAppRegistration(ctx, runner); err != nil {
-		showError(err.Error())
-		return err
-	}
-	return nil
-}
-
-// waitForParentExitWindows waits up to finishUninstallWait for pid to exit.
-func waitForParentExitWindows(ctx context.Context, pid int) error {
-	if pid <= 0 {
-		return errors.New("parent process id is not valid")
-	}
-	handle, err := syscall.OpenProcess(processSynchronize, false, uint32(pid))
-	if err != nil {
-		if err == syscall.Errno(errorInvalidParameter) {
-			return nil
-		}
-		return errors.New("cannot wait for the previous print-pc process")
-	}
-	defer syscall.CloseHandle(handle)
-	deadline := time.Now().Add(finishUninstallWait)
-	for {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return errors.New("the previous print-pc process did not exit")
-		}
-		waitMillis := uint32(remaining / time.Millisecond)
-		if waitMillis > 1000 {
-			waitMillis = 1000
-		}
-		if waitMillis == 0 {
-			waitMillis = 1
-		}
-		event, err := syscall.WaitForSingleObject(handle, waitMillis)
+	var newPtr *uint16
+	if newName != "" {
+		newPtr, err = syscall.UTF16PtrFromString(newName)
 		if err != nil {
-			return errors.New("cannot wait for the previous print-pc process")
-		}
-		switch event {
-		case waitObject0:
-			return nil
-		case waitTimeout:
-			if ctx.Err() != nil {
-				return errors.New("the previous print-pc process did not exit")
-			}
-		default:
-			return errors.New("cannot wait for the previous print-pc process")
+			return errors.New("cannot schedule the Open Print Room program file for removal at restart")
 		}
 	}
-}
-
-// scheduleHelperSelfDelete starts a bounded System32 cmd.exe detached to wait
-// briefly for this helper to exit, then delete its own copy and folder.
-func scheduleHelperSelfDelete() error {
-	exe, err := executablePath()
-	if err != nil {
-		return errors.New("cannot locate the Open Print Room cleanup helper")
+	r1, _, _ := procMoveFileExW.Call(
+		uintptr(unsafe.Pointer(existingPtr)),
+		uintptr(unsafe.Pointer(newPtr)),
+		uintptr(flags),
+	)
+	runtime.KeepAlive(existingPtr)
+	runtime.KeepAlive(newPtr)
+	if r1 == 0 {
+		return errors.New("cannot schedule the Open Print Room program file for removal at restart")
 	}
-	dir := filepath.Dir(exe)
-	if !strings.HasPrefix(filepath.Base(dir), finishHelperPrefix) {
-		return nil
-	}
-	system32, err := system32Path()
-	if err != nil {
-		return errors.New("cannot locate the Windows system folder")
-	}
-	cmdPath := filepath.Join(system32, "cmd.exe")
-	cmd := exec.Command(cmdPath)
-	cmd.Dir = system32
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CmdLine:       `"` + cmdPath + `" /s /c "` + selfDeleteScript(exe, dir) + `"`,
-		CreationFlags: detachedProcess | createNewProcessGroup,
-	}
-	if err := cmd.Start(); err != nil {
-		return errors.New("cannot remove the Open Print Room cleanup helper")
-	}
-	_ = cmd.Process.Release()
 	return nil
-}
-
-// selfDeleteScript builds a bounded command that waits briefly and deletes the
-// given file and folder, retrying while the process still holds the file.
-func selfDeleteScript(exe, dir string) string {
-	script := `ping -n 2 127.0.0.1 >nul & for /l %%i in (1,1,%d) do @(if exist "%s" (del /f /q "%s" >nul 2>&1 & ping -n 2 127.0.0.1 >nul)) & rmdir /q "%s"`
-	return fmt.Sprintf(script, selfDeleteAttempts, exe, exe, dir)
 }
 
 func messageBox(text, title string, flags uintptr) bool {
@@ -318,10 +174,10 @@ func uninstallAllPlatform() (bool, error) {
 }
 
 // uninstallAllWith removes the service and its event log change, the data
-// folder and every program file except the running executable, then starts the
-// detached cleanup helper. The helper removes the running executable, the
-// program folder and last the Installed apps entry. Every error is shown in a
-// window as well as returned.
+// folder and every program file except the running executable, renames the
+// running executable and plans its deletion at the next restart, then removes
+// the Installed apps entry last. Every error is shown in a window as well as
+// returned.
 func uninstallAllWith(ctx context.Context, confirmed bool) (bool, error) {
 	if !confirmed && !confirmUninstallFunc() {
 		return false, nil
@@ -347,11 +203,21 @@ func uninstallAllSteps(ctx context.Context) error {
 	if err := removeFolder(dataRoot, "cannot remove the Open Print Room data folder"); err != nil {
 		return err
 	}
-	if err := removeProgramFiles(installRoot); err != nil {
+	exe, err := removeProgramFiles(installRoot)
+	if err != nil {
 		return err
 	}
-	if err := startFinishUninstall(); err != nil {
-		return errors.New("cannot finish removing the Open Print Room program files")
+	if exe != "" {
+		oldExe, err := renameRunningExecutable(exe)
+		if err != nil {
+			return err
+		}
+		if err := moveFileEx(oldExe, "", moveFileDelayUntilReboot); err != nil {
+			return errors.New("cannot schedule the Open Print Room program file for removal at restart")
+		}
+	}
+	if err := removeAppRegistration(ctx, runWindowsCommand); err != nil {
+		return err
 	}
 	return nil
 }
@@ -366,15 +232,22 @@ func removeFolder(path, message string) error {
 	return nil
 }
 
-func removeProgramFiles(installRoot string) error {
+// removeProgramFiles removes every entry in installRoot except the running
+// executable and verifies that only the running executable remains. It returns
+// the running executable path when it is inside installRoot, or "" when there
+// is no installed executable to rename.
+func removeProgramFiles(installRoot string) (string, error) {
 	const message = "cannot remove the Open Print Room program files"
 	exe, exeErr := executablePath()
 	if exeErr != nil || !pathInside(installRoot, exe) {
-		return removeFolder(installRoot, message)
+		if err := removeFolder(installRoot, message); err != nil {
+			return "", err
+		}
+		return "", nil
 	}
 	entries, err := os.ReadDir(installRoot)
 	if err != nil && !os.IsNotExist(err) {
-		return errors.New(message)
+		return "", errors.New(message)
 	}
 	for _, entry := range entries {
 		path := filepath.Join(installRoot, entry.Name())
@@ -382,15 +255,15 @@ func removeProgramFiles(installRoot string) error {
 			continue
 		}
 		if err := os.RemoveAll(path); err != nil {
-			return errors.New(message)
+			return "", errors.New(message)
 		}
 	}
 	if entries, err := os.ReadDir(installRoot); err == nil {
 		if len(entries) != 1 || !samePath(filepath.Join(installRoot, entries[0].Name()), exe) {
-			return errors.New(message)
+			return "", errors.New(message)
 		}
 	} else if !os.IsNotExist(err) {
-		return errors.New(message)
+		return "", errors.New(message)
 	}
-	return nil
+	return exe, nil
 }

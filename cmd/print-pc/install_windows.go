@@ -13,11 +13,12 @@ import (
 	"time"
 )
 
-// installDir and executablePath are variables so tests can point the
-// installer at temporary paths.
+// installDir, executablePath and removeOldExecutable are variables so tests
+// can point the installer at temporary paths and drive cleanup failures.
 var (
-	installDir     = `C:\Program Files\Open Print Room`
-	executablePath = os.Executable
+	installDir          = `C:\Program Files\Open Print Room`
+	executablePath      = os.Executable
+	removeOldExecutable = os.Remove
 )
 
 const (
@@ -229,7 +230,55 @@ func installWithContext(ctx context.Context, configPath string) error {
 		// removes it; failing to remove it does not undo a working install.
 		_ = os.Remove(oldExecutable)
 	}
+	// Leftover renamed executables from an uninstall are best effort too.
+	removeOldExecutables(installDir)
 	return nil
+}
+
+// isOldExecutableName reports whether name is old-<16 hex digits>.exe. New
+// names are always generated in lowercase; matching ignores case because
+// Windows file names are case-insensitive.
+func isOldExecutableName(name string) bool {
+	lower := strings.ToLower(name)
+	if !strings.HasPrefix(lower, "old-") || !strings.HasSuffix(lower, ".exe") {
+		return false
+	}
+	hexPart := strings.TrimSuffix(strings.TrimPrefix(lower, "old-"), ".exe")
+	if len(hexPart) != 16 {
+		return false
+	}
+	for _, c := range hexPart {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// removeOldExecutables removes leftover old-<16 hex>.exe files directly in the
+// install folder. It skips directories, links and anything that is not a plain
+// regular file, and it never follows a link. A file that cannot be removed is
+// left for the next install.
+func removeOldExecutables(installRoot string) {
+	entries, err := os.ReadDir(installRoot)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !isOldExecutableName(entry.Name()) {
+			continue
+		}
+		path := filepath.Join(installRoot, entry.Name())
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		isLink, err := pathIsReparsePoint(path)
+		if err != nil || isLink {
+			continue
+		}
+		_ = removeOldExecutable(path)
+	}
 }
 
 func copyExecutable(source, target string) error {

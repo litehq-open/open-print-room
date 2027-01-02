@@ -31,13 +31,14 @@ type pairExchangeResponse struct {
 	Token       string `json:"token"`
 }
 
-// Injectable so tests on every platform can simulate a refused folder, watch
-// the lock and rule checks before the pairing request, and simulate an
-// existing config file that fails the rule.
+// Injectable so tests on every platform can simulate a refused folder outside
+// the install roots, watch the lock and rule checks before the pairing request,
+// and simulate an existing config file that fails the rule.
 var (
-	lockConfigFolder  = lockConfigFolderPlatform
-	checkConfigFolder = checkConfigFolderRulePlatform
-	checkConfigFile   = checkConfigFileRulePlatform
+	checkConfigFolderRoot = checkConfigFolderRootPlatform
+	lockConfigFolder      = lockConfigFolderPlatform
+	checkConfigFolder     = checkConfigFolderRulePlatform
+	checkConfigFile       = checkConfigFileRulePlatform
 )
 
 // pairTransport builds the HTTP transport for the pairing request. Tests
@@ -47,17 +48,27 @@ var pairTransport = func(tlsConfig *tls.Config) *http.Transport {
 }
 
 func pairPrintPC(ctx context.Context, service, code, configPath, queue, name string, color bool) error {
+	configDir := filepath.Dir(configPath)
+	if err := checkConfigFolderRoot(configDir); err != nil {
+		return err
+	}
 	u, err := url.Parse(service)
 	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return errors.New("service must be an https URL")
 	}
 	u.Path = strings.TrimRight(u.Path, "/")
-	configDir := filepath.Dir(configPath)
 
 	if err := checkConfigFolder(configDir); err != nil {
 		return err
 	}
+	folderExisted := true
+	if _, statErr := os.Lstat(configDir); os.IsNotExist(statErr) {
+		folderExisted = false
+	}
 	if err := lockConfigFolder(configDir); err != nil {
+		if !folderExisted {
+			removeConfigFolderIfEmpty(configDir)
+		}
 		return err
 	}
 	// Re-check after locking so a swap between the first check and the lock is
@@ -178,12 +189,14 @@ func loadTrustedConfig(configPath, configDir string) (Config, error) {
 		return Config{}, errors.New("config could not be read")
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
+		printOldConfigIgnored(configPath)
 		return Config{}, nil
 	}
 	if err := checkConfigFile(configPath, configDir); err != nil {
 		if info.IsDir() {
 			return Config{}, errors.New("config could not be read")
 		}
+		printOldConfigIgnored(configPath)
 		return Config{}, nil
 	}
 	if info.IsDir() {
@@ -198,6 +211,24 @@ func loadTrustedConfig(configPath, configDir string) (Config, error) {
 		return Config{}, errors.New("config is not valid")
 	}
 	return cfg, nil
+}
+
+// printOldConfigIgnored prints one line when an existing config is ignored, so
+// the person knows pairing did not keep it. It prints only the config path.
+func printOldConfigIgnored(configPath string) {
+	fmt.Println("Old config ignored (not written by Open Print Room): " + configPath)
+}
+
+// removeConfigFolderIfEmpty removes a config folder that pairing created when
+// the lock failed and the folder is empty. It removes only the config folder
+// itself, never its parents, so a failed non-elevated attempt does not leave a
+// folder owned by that person that blocks a later try as administrator.
+func removeConfigFolderIfEmpty(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 0 {
+		return
+	}
+	_ = os.Remove(dir)
 }
 
 // probeConfigFolder makes sure the locked config folder can be written before

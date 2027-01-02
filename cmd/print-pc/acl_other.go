@@ -13,6 +13,12 @@ func CheckTokenFileACL(path string) error {
 	return nil
 }
 
+// checkConfigFolderRootPlatform is a no-op outside Windows. Tests inject the
+// hook to simulate a config folder outside the install roots on every platform.
+func checkConfigFolderRootPlatform(dir string) error {
+	return nil
+}
+
 // lockConfigFolderPlatform creates the config folder if it is missing. Outside
 // Windows there are no Windows ACLs to apply.
 func lockConfigFolderPlatform(dir string) error {

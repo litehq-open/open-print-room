@@ -555,21 +555,26 @@ admin selected an existing printer, the printer fields in the request are
 ignored. `version` is validated like the heartbeat version. A successful
 response contains `print_pc_id`, `printer_id`,
 `printer_name` and the raw `token` once. The command `print-pc -pair -service
-<url> -code <code> -config <path>` stores the result in the local config.
-Pairing creates the config folder if it is missing and locks it so only SYSTEM
-and Administrators can access it, and it checks the folder rule (not a link,
-owner SYSTEM or Administrators) on the config folder and the config file
-before it sends the pairing code; a config folder that fails the rule is
-refused with a plain message and no code is sent. An existing config file is
-trusted, including its `ca_file`, only when the file is a regular file inside
-that folder, is not a link and is owned by SYSTEM or Administrators; a config
-file that fails the rule is ignored and the new config replaces it. A new
-config gets `temp_dir` set to the `tmp` folder next to the config file, so the
-install folder rule accepts it. Pairing checks that the config folder can be
-written before it sends the code, so an unwritable folder never uses the code.
-Its HTTP client refuses redirects to another host or to a non-HTTPS address.
-Paired computers can be withdrawn in the admin page; config-file computers are
-listed as read-only.
+<url> -code <code> -config <path>` stores the result in the local config and is
+run from an elevated prompt (a prompt with administrator rights). The config
+folder must be inside `C:\Program Files\Open Print Room` or `%ProgramData%\Open
+Print Room`; a config folder elsewhere is refused with a plain message before
+anything is locked or sent. Pairing creates the config folder if it is missing
+and locks it so only SYSTEM and Administrators can access it; if the lock fails
+and pairing created the folder and it is empty, the folder is removed. It then
+checks the folder rule (not a link, owner SYSTEM or Administrators) on the
+config folder and the config file before it sends the pairing code; a config
+folder that fails the rule is refused with a plain message and no code is sent.
+An existing config file is trusted, including its `ca_file`, only when the file
+is a regular file inside that folder, is not a link and is owned by SYSTEM or
+Administrators; a config file that is a link or fails the rule is ignored,
+pairing prints one line with the ignored config path, and the new config
+replaces it. A new config gets `temp_dir` set to the `tmp` folder next to the
+config file, so the install folder rule accepts it. Pairing checks that the
+config folder can be written before it sends the code, so an unwritable folder
+never uses the code. Its HTTP client refuses redirects to another host or to a
+non-HTTPS address. Paired computers can be withdrawn in the admin page;
+config-file computers are listed as read-only.
 
 On the print PC, install and uninstall only touch `C:\Program Files\Open Print
 Room` and `%ProgramData%\Open Print Room`. Before reading the config, changing

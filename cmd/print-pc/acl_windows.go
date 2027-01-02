@@ -131,6 +131,20 @@ func realPathOwnerAllowed(path string) (bool, error) {
 	return isAllowedReadSID(sidBytes(owner)), nil
 }
 
+// checkConfigFolderRootPlatform refuses a config folder outside the program
+// folder and %ProgramData%\Open Print Room before anything is locked, read or
+// sent. It uses the same roots and message as install.
+func checkConfigFolderRootPlatform(dir string) error {
+	installRoot, dataRoot, err := installRoots()
+	if err != nil {
+		return err
+	}
+	if !pathInsideAny(dir, installRoot, dataRoot) {
+		return installPathError("the config file", installRoot, dataRoot)
+	}
+	return nil
+}
+
 // lockConfigFolderPlatform creates the config folder if it is missing and
 // locks it to SYSTEM and Administrators with the same icacls rule as install.
 func lockConfigFolderPlatform(dir string) error {

@@ -31,10 +31,15 @@ func (s *Service) handleConnected(w http.ResponseWriter, r *http.Request) {
 			writeMethodNotAllowedAPI(w)
 			return
 		}
+		s.mu.Lock()
 		people := make([]protocol.Person, 0, len(s.peopleOrder))
 		for _, person := range s.peopleOrder {
-			people = append(people, protocol.Person{Person: person})
+			people = append(people, protocol.Person{
+				Person:  person,
+				Company: s.companyFor(person),
+			})
 		}
+		s.mu.Unlock()
 		writeJSON(w, http.StatusOK, people)
 	case "/connected/v1/printers":
 		if r.Method != http.MethodGet {
@@ -60,39 +65,96 @@ func (s *Service) handleConnected(w http.ResponseWriter, r *http.Request) {
 }
 
 type pageSplitEntry struct {
-	Color bool   `json:"color"`
-	Paper string `json:"paper"`
-	Pages int    `json:"pages"`
-	Jobs  int    `json:"jobs"`
+	Company        string `json:"company"`
+	Printer        string `json:"printer"`
+	Paper          string `json:"paper"`
+	Color          bool   `json:"color"`
+	Sides          string `json:"sides"`
+	Pages          int    `json:"pages"`
+	Jobs           int    `json:"jobs"`
+	TwoSidedSheets int    `json:"two_sided_sheets"`
+	OneSidedSheets int    `json:"one_sided_sheets"`
+}
+
+type countBucket struct {
+	Pages          int              `json:"pages"`
+	Jobs           int              `json:"jobs"`
+	TwoSidedSheets int              `json:"two_sided_sheets"`
+	OneSidedSheets int              `json:"one_sided_sheets"`
+	Split          []pageSplitEntry `json:"split"`
+
+	splitMap map[countKey]*pageSplitEntry
 }
 
 type pageCountEntry struct {
-	Person string           `json:"person"`
-	Pages  int              `json:"pages"`
-	Jobs   int              `json:"jobs"`
-	Split  []pageSplitEntry `json:"split"`
+	Person         string           `json:"person"`
+	Pages          int              `json:"pages"`
+	Jobs           int              `json:"jobs"`
+	TwoSidedSheets int              `json:"two_sided_sheets"`
+	OneSidedSheets int              `json:"one_sided_sheets"`
+	Split          []pageSplitEntry `json:"split"`
+	Days           []dayCount       `json:"days"`
+	Weeks          []weekCount      `json:"weeks"`
 
-	splitTotals map[splitKey]*splitTotal
+	splitMap map[countKey]*pageSplitEntry
+	dayMap   map[string]*countBucket
+	weekMap  map[string]*countBucket
 }
 
-type splitKey struct {
-	color bool
-	paper string
+type dayCount struct {
+	Date string `json:"date"`
+	countBucket
 }
 
-type splitTotal struct {
-	pages int
-	jobs  int
+type weekCount struct {
+	WeekStart string `json:"week_start"`
+	WeekEnd   string `json:"week_end"`
+	countBucket
 }
 
-func paperOrder(paper string) int {
-	switch paper {
-	case protocol.PaperA4:
-		return 0
-	case protocol.PaperA3:
-		return 1
+type countKey struct {
+	company string
+	printer string
+	paper   string
+	color   bool
+	sides   string
+}
+
+// addSheets returns the two-sided and one-sided sheet counts for pages on
+// each copy. A two-sided job puts two pages on each two-sided sheet and
+// leaves an odd last page on a one-sided sheet. A one-sided job uses one
+// one-sided sheet per page.
+func addSheets(pages, copies int, duplex bool) (two, one int) {
+	if duplex {
+		return pages / 2 * copies, pages % 2 * copies
 	}
-	return 2
+	return 0, pages * copies
+}
+
+func addToBucket(b *countBucket, key countKey, pages, jobs, two, one int) {
+	b.Pages += pages
+	b.Jobs += jobs
+	b.TwoSidedSheets += two
+	b.OneSidedSheets += one
+	entry := b.splitMap[key]
+	if entry == nil {
+		entry = &pageSplitEntry{
+			Company: key.company,
+			Printer: key.printer,
+			Paper:   key.paper,
+			Color:   key.color,
+			Sides:   key.sides,
+		}
+		b.splitMap[key] = entry
+	}
+	entry.Pages += pages
+	entry.Jobs += jobs
+	entry.TwoSidedSheets += two
+	entry.OneSidedSheets += one
+}
+
+func newBucket() *countBucket {
+	return &countBucket{splitMap: make(map[countKey]*pageSplitEntry)}
 }
 
 // localDayStart returns the first instant whose local date in loc is dateStr.
@@ -176,51 +238,161 @@ func (s *Service) pageCountsForPeriod(fromStr, toStr string, loc *time.Location)
 		if local.Before(from) || !local.Before(toExclusive) {
 			continue
 		}
-		pages := j.Pages * j.Options.Copies
 		c := counts[j.Person]
 		if c == nil {
-			c = &pageCountEntry{Person: j.Person, splitTotals: make(map[splitKey]*splitTotal)}
+			c = &pageCountEntry{
+				Person:   j.Person,
+				splitMap: make(map[countKey]*pageSplitEntry),
+				dayMap:   make(map[string]*countBucket),
+				weekMap:  make(map[string]*countBucket),
+			}
 			counts[j.Person] = c
+		}
+		pages := j.Pages * j.Options.Copies
+		two, one := addSheets(j.Pages, j.Options.Copies, j.Options.Duplex)
+		sides := "one-sided"
+		if j.Options.Duplex {
+			sides = "two-sided"
+		}
+		key := countKey{
+			company: j.Company,
+			printer: j.Printer,
+			paper:   j.Options.Paper,
+			color:   j.Options.Color,
+			sides:   sides,
 		}
 		c.Pages += pages
 		c.Jobs++
-		key := splitKey{color: j.Options.Color, paper: j.Options.Paper}
-		total := c.splitTotals[key]
-		if total == nil {
-			total = &splitTotal{}
-			c.splitTotals[key] = total
+		c.TwoSidedSheets += two
+		c.OneSidedSheets += one
+		entry := c.splitMap[key]
+		if entry == nil {
+			entry = &pageSplitEntry{
+				Company: key.company,
+				Printer: key.printer,
+				Paper:   key.paper,
+				Color:   key.color,
+				Sides:   key.sides,
+			}
+			c.splitMap[key] = entry
 		}
-		total.pages += pages
-		total.jobs++
+		entry.Pages += pages
+		entry.Jobs++
+		entry.TwoSidedSheets += two
+		entry.OneSidedSheets += one
+
+		date := local.Format("2006-01-02")
+		d := c.dayMap[date]
+		if d == nil {
+			d = newBucket()
+			c.dayMap[date] = d
+		}
+		addToBucket(d, key, pages, 1, two, one)
+
+		monthStart := time.Date(local.Year(), local.Month(), 1, 0, 0, 0, 0, loc)
+		monthEnd := monthStart.AddDate(0, 1, -1)
+		monday := local.AddDate(0, 0, -((int(local.Weekday()) + 6) % 7))
+		ws := monday
+		if ws.Before(monthStart) {
+			ws = monthStart
+		}
+		if ws.Before(from) {
+			ws = from
+		}
+		we := monday.AddDate(0, 0, 6)
+		if we.After(monthEnd) {
+			we = monthEnd
+		}
+		if we.After(to) {
+			we = to
+		}
+		wk := c.weekMap[ws.Format("2006-01-02")]
+		if wk == nil {
+			wk = newBucket()
+			c.weekMap[ws.Format("2006-01-02")] = wk
+		}
+		addToBucket(wk, key, pages, 1, two, one)
 	}
 	s.mu.Unlock()
 
 	out := make([]pageCountEntry, 0, len(counts))
 	for _, c := range counts {
-		split := make([]pageSplitEntry, 0, len(c.splitTotals))
-		for key, total := range c.splitTotals {
-			if total.pages <= 0 {
-				continue
+		c.Split = sortedSplit(c.splitMap)
+		c.splitMap = nil
+		for _, d := range sortedDates(c.dayMap) {
+			b := c.dayMap[d]
+			b.Split = sortedSplit(b.splitMap)
+			c.Days = append(c.Days, dayCount{Date: d, countBucket: *b})
+		}
+		for _, start := range sortedDates(c.weekMap) {
+			b := c.weekMap[start]
+			b.Split = sortedSplit(b.splitMap)
+			st, _ := time.Parse("2006-01-02", start)
+			monday := st.AddDate(0, 0, -((int(st.Weekday()) + 6) % 7))
+			end := monday.AddDate(0, 0, 6)
+			monthEnd := time.Date(st.Year(), st.Month()+1, 0, 0, 0, 0, 0, time.UTC)
+			if end.After(monthEnd) {
+				end = monthEnd
 			}
-			split = append(split, pageSplitEntry{
-				Color: key.color,
-				Paper: key.paper,
-				Pages: total.pages,
-				Jobs:  total.jobs,
+			rangeEnd, _ := time.Parse("2006-01-02", toStr)
+			if end.After(rangeEnd) {
+				end = rangeEnd
+			}
+			c.Weeks = append(c.Weeks, weekCount{
+				WeekStart:   start,
+				WeekEnd:     end.Format("2006-01-02"),
+				countBucket: *b,
 			})
 		}
-		sort.Slice(split, func(i, j int) bool {
-			if split[i].Color != split[j].Color {
-				return split[i].Color
-			}
-			return paperOrder(split[i].Paper) < paperOrder(split[j].Paper)
-		})
-		c.Split = split
-		c.splitTotals = nil
+		c.dayMap = nil
+		c.weekMap = nil
 		out = append(out, *c)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Person < out[j].Person })
 	return out, ""
+}
+
+func sortedDates[V any](m map[string]*V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sortedSplit(m map[countKey]*pageSplitEntry) []pageSplitEntry {
+	out := make([]pageSplitEntry, 0, len(m))
+	for _, v := range m {
+		out = append(out, *v)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.Company != b.Company {
+			return a.Company < b.Company
+		}
+		if a.Printer != b.Printer {
+			return a.Printer < b.Printer
+		}
+		if a.Paper != b.Paper {
+			return paperOrder(a.Paper) < paperOrder(b.Paper)
+		}
+		if a.Color != b.Color {
+			return a.Color
+		}
+		return a.Sides < b.Sides
+	})
+	return out
+}
+
+func paperOrder(paper string) int {
+	switch paper {
+	case protocol.PaperA4:
+		return 0
+	case protocol.PaperA3:
+		return 1
+	}
+	return 2
 }
 
 func (s *Service) handlePageCounts(w http.ResponseWriter, r *http.Request) {

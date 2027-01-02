@@ -24,6 +24,7 @@ The service never calls the print PC or the connected system. The print PC makes
 - A member can also print through a personal IPP address made in the admin page. The address is shown once and can be replaced or withdrawn.
 - Errors use `{"error":{"code":"...","message":"..."}}` with plain-word messages.
 - Every API path carries the `v1` prefix.
+- People may have a company value. Printed-job counts retain the company and printer from the accepted job and report page and sheet totals by day and month-bounded week.
 
 ## Sample names
 

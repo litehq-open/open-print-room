@@ -22,11 +22,14 @@ var (
 var errPDFCycle = errors.New("pdf page tree cycle")
 
 const (
+	// MaxPages is the page limit shared by PDF counting (the web upload path)
+	// and the PWG Raster converter. It is the only page cap in both.
+	MaxPages = 1 << 20
+
 	maxPDFNesting     = 64
 	maxPDFStreamBytes = 128 << 20
 	maxPDFObjects     = 1 << 24
-	maxPDFPages       = 1 << 20
-	maxPDFTreeNodes   = 2 * maxPDFPages
+	maxPDFTreeNodes   = 2 * MaxPages
 	maxPDFMemory      = 64 << 20
 	maxPDFTime        = 5 * time.Second
 	// xrefEntryCost is the memory charged for one xref map entry, including
@@ -663,7 +666,7 @@ func pdfInt(v pdfValue) (int, bool) {
 // pdfPageCount reads a page tree /Count. A huge declared count is refused.
 func pdfPageCount(v pdfValue) (int, bool) {
 	n, ok := pdfInt(v)
-	if !ok || n <= 0 || n > maxPDFPages {
+	if !ok || n <= 0 || n > MaxPages {
 		return 0, false
 	}
 	return n, true
@@ -1666,7 +1669,7 @@ func (p *pdfParser) countPageNode(v pdfValue, visited map[int]bool, depth int) (
 				return 0, err
 			}
 			total += n
-			if total > maxPDFPages {
+			if total > MaxPages {
 				return 0, ErrUnreadable
 			}
 		}

@@ -1414,10 +1414,7 @@ func resolveIPPJob(op, job *ipp.Group, printer protocol.Printer, base protocol.O
 			}
 			switch string(a.Values[0]) {
 			case "color":
-				if !printer.Color {
-					return res, ipp.StatusClientErrorAttributesOrValuesNotSupported
-				}
-				opts.Color = true
+				opts.Color = printer.Color
 			case "monochrome", "auto":
 				// "auto" is not advertised; a client that sends it gets
 				// monochrome until colour detection exists.
@@ -1799,9 +1796,9 @@ func (s *Service) ippPrinterAttributes(person string, printer protocol.Printer, 
 	if printer.Color {
 		colorSupported = append(colorSupported, "color")
 	}
-	rasterTypes := []string{"sgray_8", "srgb_8"}
+	rasterTypes := []string{"sgray_8"}
 	if printer.Color {
-		rasterTypes = append(rasterTypes, "cmyk_8")
+		rasterTypes = append(rasterTypes, "srgb_8", "cmyk_8")
 	}
 	sides := []string{"one-sided"}
 	if printer.Duplex {

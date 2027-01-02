@@ -1074,7 +1074,10 @@ func TestIPPGetPrinterAttributes(t *testing.T) {
 	}
 	_, _, bwColorResp := ippDoDoc(t, env, bwFrontToken, ippPrintJobRequest(11, "application/pdf",
 		ippReqKeyword("print-color-mode", "color")), makeTestPDF(1))
-	ippExpectStatus(t, bwColorResp, ipp.StatusClientErrorAttributesOrValuesNotSupported)
+	ippExpectStatus(t, bwColorResp, ipp.StatusSuccessfulOK)
+	if j := env.ippJobByID(ippResponseJobID(t, bwColorResp)); j.Options.Color {
+		t.Errorf("monochrome address color request stored options = %+v, want monochrome", j.Options)
+	}
 	if v, ok := g.MimeMediaType("document-format-default"); !ok || v != "application/pdf" {
 		t.Errorf("document-format-default = (%q, %v), want application/pdf", v, ok)
 	}
@@ -1309,11 +1312,8 @@ func TestIPPGetPrinterAttributes(t *testing.T) {
 		t.Errorf("mono sides-default = (%q, %v), want one-sided", v, ok)
 	}
 	monoTypes := ippStringsAttr(t, mono, "pwg-raster-document-type-supported")
-	if ippContainsString(monoTypes, "cmyk_8") {
-		t.Errorf("mono pwg-raster-document-type-supported = %v, must not offer cmyk_8", monoTypes)
-	}
-	if !ippContainsString(monoTypes, "sgray_8") || !ippContainsString(monoTypes, "srgb_8") {
-		t.Errorf("mono pwg-raster-document-type-supported = %v, want sgray_8 and srgb_8", monoTypes)
+	if len(monoTypes) != 1 || monoTypes[0] != "sgray_8" {
+		t.Errorf("mono pwg-raster-document-type-supported = %v, want only sgray_8", monoTypes)
 	}
 	if monoMedia := ippStringsAttr(t, mono, "media-supported"); len(monoMedia) != 1 || monoMedia[0] != "iso_a4_210x297mm" {
 		t.Errorf("mono media-supported = %v, want only A4", monoMedia)
@@ -1387,7 +1387,9 @@ func TestIPPGetPrinterAttributes(t *testing.T) {
 	_, _, badResp := ippDo(t, env, token, badReq)
 	ippExpectStatus(t, badResp, ipp.StatusClientErrorBadRequest)
 
-	// queued-job-count counts this person's jobs on this printer only.
+	// queued-job-count counts this person's jobs on this printer only. The
+	// monochrome-address colour request above is member-001's job on
+	// harbour-front too.
 	clock.Tick(2 * time.Minute)
 	ippPrintJob(t, env, token, 20, makeTestPDF(1))
 	clock.Tick(2 * time.Minute)
@@ -1400,8 +1402,8 @@ func TestIPPGetPrinterAttributes(t *testing.T) {
 
 	_, _, countResp := ippDo(t, env, token, ippGetPrinterRequest(24, "queued-job-count"))
 	ippExpectStatus(t, countResp, ipp.StatusSuccessfulOK)
-	if v, ok := ippPrinterGroup(t, countResp).Int("queued-job-count"); !ok || v != 2 {
-		t.Errorf("queued-job-count for member-001 on harbour-front = (%d, %v), want 2", v, ok)
+	if v, ok := ippPrinterGroup(t, countResp).Int("queued-job-count"); !ok || v != 3 {
+		t.Errorf("queued-job-count for member-001 on harbour-front = (%d, %v), want 3", v, ok)
 	}
 	_, _, countResp = ippDo(t, env, otherToken, ippGetPrinterRequest(25, "queued-job-count"))
 	if v, ok := ippPrinterGroup(t, countResp).Int("queued-job-count"); !ok || v != 1 {
@@ -1809,6 +1811,17 @@ func TestIPPPrintJobPDFAndOptions(t *testing.T) {
 		t.Errorf("auto print-color-mode stored options = %+v, want monochrome", j.Options)
 	}
 
+	// print-color-mode color on the monochrome printer is accepted and
+	// printed in monochrome.
+	rateSafe()
+	_, _, resp = ippDoDoc(t, env, monoToken, ippPrintJobRequest(32, "application/pdf",
+		ippReqKeyword("print-color-mode", "color"),
+	), makeTestPDF(1))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	if j := env.ippJobByID(ippResponseJobID(t, resp)); j.Options.Color {
+		t.Errorf("mono color print-color-mode stored options = %+v, want monochrome", j.Options)
+	}
+
 	before := env.ippSnapshot()
 
 	// Refusals: every one returns the documented IPP status and stores
@@ -1837,8 +1850,6 @@ func TestIPPPrintJobPDFAndOptions(t *testing.T) {
 	// A3 is not available on the monochrome A4 printer.
 	rateSafe()
 	ippExpectDocStatus(t, env, monoToken, ippPrintJobRequest(31, "application/pdf", ippReqKeyword("media", "A3")), makeTestPDF(1), ipp.StatusClientErrorAttributesOrValuesNotSupported)
-	rateSafe()
-	ippExpectDocStatus(t, env, monoToken, ippPrintJobRequest(32, "application/pdf", ippReqKeyword("print-color-mode", "color")), makeTestPDF(1), ipp.StatusClientErrorAttributesOrValuesNotSupported)
 	rateSafe()
 	ippExpectDocStatus(t, env, token, ippPrintJobRequest(33, "application/pdf", ippReqKeyword("media-col", "A4")), pdf, ipp.StatusClientErrorBadRequest)
 	rateSafe()
@@ -1882,6 +1893,51 @@ func TestIPPPrintJobPDFAndOptions(t *testing.T) {
 			t.Errorf("service logs contain private value %q", secret)
 		}
 	}
+}
+
+func TestIPPRasterTypesPerAddressKind(t *testing.T) {
+	env := newIPPEnv(t, nil)
+	adminCookie, adminCSRF := env.adminLogin()
+	_, colorToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-001", "harbour-front", "color")
+	_, monoToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-001", "harbour-front", "monochrome")
+
+	_, _, colorResp := ippDo(t, env, colorToken, ippGetPrinterRequest(1))
+	ippExpectStatus(t, colorResp, ipp.StatusSuccessfulOK)
+	colorTypes := ippStringsAttr(t, ippPrinterGroup(t, colorResp), "pwg-raster-document-type-supported")
+	if got := strings.Join(colorTypes, ","); got != "sgray_8,srgb_8,cmyk_8" {
+		t.Errorf("color pwg-raster-document-type-supported = %v, want sgray_8, srgb_8, cmyk_8", colorTypes)
+	}
+
+	_, _, monoResp := ippDo(t, env, monoToken, ippGetPrinterRequest(2))
+	ippExpectStatus(t, monoResp, ipp.StatusSuccessfulOK)
+	monoTypes := ippStringsAttr(t, ippPrinterGroup(t, monoResp), "pwg-raster-document-type-supported")
+	if len(monoTypes) != 1 || monoTypes[0] != "sgray_8" {
+		t.Errorf("monochrome pwg-raster-document-type-supported = %v, want only sgray_8", monoTypes)
+	}
+}
+
+func TestIPPPrintColorModeOnMonoAndColorPrinters(t *testing.T) {
+	env := newIPPEnv(t, nil)
+	adminCookie, adminCSRF := env.adminLogin()
+	_, colorToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-001", "harbour-front", "color")
+	_, monoToken := env.ippCreateAddress(adminCookie, adminCSRF, "member-001", "harbour-copy", "monochrome")
+
+	_, _, colorResp := ippDoDoc(t, env, colorToken, ippPrintJobRequest(1, "application/pdf",
+		ippReqKeyword("print-color-mode", "color"),
+	), makeTestPDF(1))
+	ippExpectStatus(t, colorResp, ipp.StatusSuccessfulOK)
+	if j := env.ippJobByID(ippResponseJobID(t, colorResp)); !j.Options.Color {
+		t.Errorf("color printer print-color-mode=color stored options = %+v, want color", j.Options)
+	}
+
+	_, _, monoResp := ippDoDoc(t, env, monoToken, ippPrintJobRequest(2, "application/pdf",
+		ippReqKeyword("print-color-mode", "color"),
+	), makeTestPDF(1))
+	ippExpectStatus(t, monoResp, ipp.StatusSuccessfulOK)
+	if j := env.ippJobByID(ippResponseJobID(t, monoResp)); j.Options.Color {
+		t.Errorf("monochrome printer print-color-mode=color stored options = %+v, want monochrome", j.Options)
+	}
+	env.ippAssertNoTempFiles()
 }
 
 func TestIPPPrintJobPWGRaster(t *testing.T) {

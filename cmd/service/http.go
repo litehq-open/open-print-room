@@ -114,7 +114,7 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleAdminLogout(w, r)
-	case path == "/admin/settings" || path == "/admin/settings/timezone":
+	case path == "/admin/settings/timezone":
 		s.handleAdminSettings(w, r)
 	case strings.HasPrefix(path, "/admin/people/"):
 		s.handleAdminPeoplePath(w, r)

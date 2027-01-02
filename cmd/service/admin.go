@@ -251,13 +251,8 @@ func (s *Service) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.adminPostOK(w, r); !ok {
 		return
 	}
+	// Only the documented form field time_zone is read (guide 6.3).
 	zone := r.PostForm.Get("time_zone")
-	if zone == "" {
-		zone = r.PostForm.Get("timezone")
-	}
-	if zone == "" {
-		zone = r.PostForm.Get("building_time_zone")
-	}
 	location, zoneName, err := validateTimeZoneName(zone)
 	if err != nil {
 		writePlain(w, http.StatusBadRequest, "That is not a known time zone.")

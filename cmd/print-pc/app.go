@@ -17,6 +17,11 @@ const (
 // runApp loads the config, opens the log and runs the poll loop until ctx is
 // cancelled.
 func runApp(ctx context.Context, configPath string) error {
+	var err error
+	configPath, err = filepath.Abs(configPath)
+	if err != nil {
+		return fmt.Errorf("cannot resolve config path: %w", err)
+	}
 	if err := CheckTokenFileACL(configPath); err != nil {
 		return err
 	}
@@ -24,8 +29,22 @@ func runApp(ctx context.Context, configPath string) error {
 	if err != nil {
 		return err
 	}
+	cfg, err = resolveConfigPaths(configPath, cfg)
+	if err != nil {
+		return err
+	}
+	journalPath := strings.TrimSpace(cfg.JournalPath)
+	if journalPath == "" {
+		journalPath = filepath.Join(filepath.Dir(configPath), "journal.json")
+	}
+	logDir := filepath.Join(filepath.Dir(configPath), "logs")
+	for _, dir := range []string{filepath.Dir(os.Args[0]), filepath.Dir(configPath), cfg.TempDir, filepath.Dir(journalPath), logDir} {
+		if err := secureProtectedDirectory(dir); err != nil {
+			return err
+		}
+	}
 
-	logPath := filepath.Join(filepath.Dir(configPath), "logs", "print-pc.log")
+	logPath := filepath.Join(logDir, "print-pc.log")
 	logger, err := NewLogger(logPath, logMaxBytes, logMaxFiles, cfg.Token)
 	if err != nil {
 		return err
@@ -43,11 +62,7 @@ func runApp(ctx context.Context, configPath string) error {
 
 	events := winEventLog{}
 
-	journalPath := strings.TrimSpace(cfg.JournalPath)
-	if journalPath == "" {
-		journalPath = filepath.Join(filepath.Dir(configPath), "journal.json")
-	}
-	for _, path := range []string{filepath.Dir(os.Args[0]), cfg.TempDir, filepath.Dir(journalPath), filepath.Join(filepath.Dir(configPath), "logs"), logPath, journalPath} {
+	for _, path := range []string{logPath, journalPath} {
 		if _, statErr := os.Stat(path); os.IsNotExist(statErr) {
 			continue
 		}

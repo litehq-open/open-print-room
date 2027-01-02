@@ -24,9 +24,15 @@ var runWindowsCommand commandRunner = func(ctx context.Context, name string, arg
 func installPlatform(configPath string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	configPath, err := filepath.Abs(configPath)
+	if err != nil {
+		return errors.New("cannot resolve print-pc config path")
+	}
 	dataDir := filepath.Dir(configPath)
 	cfg, err := LoadConfig(configPath)
 	if err != nil { return errors.New("configuration is not ready for installation") }
+	cfg, err = resolveConfigPaths(configPath, cfg)
+	if err != nil { return errors.New("cannot resolve config filesystem paths") }
 	if err := secureFolder(dataDir); err != nil { return err }
 	if err := secureFolder(installDir); err != nil { return err }
 	source, err := os.Executable()
@@ -45,26 +51,81 @@ func installPlatform(configPath string) error {
 	if err := secureFolder(filepath.Dir(journalPath)); err != nil { return err }
 	if err := applyACL(ctx, target, false); err != nil { return err }
 	if err := applyACL(ctx, configPath, false); err != nil { return err }
-	bin := `"` + target + `" -config "` + configPath + `"`
-	if _, err := runWindowsCommand(ctx, "sc.exe", "create", serviceName, "binPath=", bin, "start=", "auto"); err != nil {
-		// Existing service is the repeat case. Replace its command line safely.
-		if _, changeErr := runWindowsCommand(ctx, "sc.exe", "config", serviceName, "binPath=", bin, "start=", "auto"); changeErr != nil { return errors.New("cannot register print-pc service") }
-	}
 	wasEnabled, err := printLogEnabled(ctx)
 	if err != nil { return err }
-	if _, err := runWindowsCommand(ctx, wevtutilPath(), "sl", printServiceLog, "/e:true"); err != nil { return errors.New("cannot enable print service operational log") }
 	statePath := installStatePath()
 	if err := secureFolder(filepath.Dir(statePath)); err != nil { return err }
-	if _, statErr := os.Stat(statePath); os.IsNotExist(statErr) {
-		state := "enabled-by-install\n"; if wasEnabled { state = "already-enabled\n" }
-		if err := os.WriteFile(statePath, []byte(state), 0o600); err != nil { return errors.New("cannot save event log state") }
+	stateExisted := false
+	if _, statErr := os.Stat(statePath); statErr == nil {
+		stateExisted = true
+	} else if !os.IsNotExist(statErr) {
+		return errors.New("cannot read saved print service log state")
 	}
-	if err := applyACL(ctx, statePath, false); err != nil { return err }
+	if !stateExisted {
+		state := "enabled-by-install\n"; if wasEnabled { state = "already-enabled\n" }
+		if err := writeInstallState(statePath, []byte(state)); err != nil { return errors.New("cannot save event log state") }
+	}
+	if err := applyACL(ctx, statePath, false); err != nil {
+		if !stateExisted { _ = os.Remove(statePath) }
+		return installFailure("cannot secure saved print service log state", statePath)
+	}
+
+	serviceCreated := false
+	logChanged := false
+	rollback := func(cause error) error {
+		rollbackInstall(ctx, runWindowsCommand, serviceCreated, logChanged, wasEnabled, stateExisted, statePath)
+		return installFailure(cause.Error(), statePath)
+	}
+	bin := serviceBinaryPath(target, configPath)
+	if _, err := runWindowsCommand(ctx, "sc.exe", "create", serviceName, "binPath=", bin, "start=", "auto"); err != nil {
+		// Existing service is the repeat case. Do not claim ownership of it for rollback.
+		if _, changeErr := runWindowsCommand(ctx, "sc.exe", "config", serviceName, "binPath=", bin, "start=", "auto"); changeErr != nil {
+			if !stateExisted { _ = os.Remove(statePath) }
+			return installFailure("cannot register print-pc service", statePath)
+		}
+	} else {
+		serviceCreated = true
+	}
+	if _, err := runWindowsCommand(ctx, wevtutilPath(), "sl", printServiceLog, "/e:true"); err != nil {
+		return rollback(errors.New("cannot enable print service operational log"))
+	}
+	logChanged = !wasEnabled
 	if _, err := runWindowsCommand(ctx, "sc.exe", "start", serviceName); err != nil {
 		out, queryErr := runWindowsCommand(ctx, "sc.exe", "query", serviceName)
-		if queryErr != nil || !strings.Contains(strings.ToLower(string(out)), "running") { return errors.New("cannot start print-pc service") }
+		if queryErr != nil || !strings.Contains(strings.ToLower(string(out)), "running") { return rollback(errors.New("cannot start print-pc service")) }
 	}
 	return nil
+}
+
+func rollbackInstall(ctx context.Context, runner commandRunner, serviceCreated, logChanged, wasEnabled, stateExisted bool, statePath string) {
+	if serviceCreated {
+		_, _ = runner(ctx, "sc.exe", "stop", serviceName)
+		_, _ = runner(ctx, "sc.exe", "delete", serviceName)
+	}
+	if logChanged && !wasEnabled {
+		_, _ = runner(ctx, wevtutilPath(), "sl", printServiceLog, "/e:false")
+	}
+	if !stateExisted {
+		_ = os.Remove(statePath)
+	}
+}
+
+func serviceBinaryPath(target, configPath string) string {
+	return `"` + target + `" -config "` + configPath + `"`
+}
+
+func writeInstallState(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".print-pc-state-*")
+	if err != nil { return err }
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil { _ = tmp.Close(); return err }
+	if err := tmp.Close(); err != nil { return err }
+	return os.Rename(tmpName, path)
+}
+
+func installFailure(message, statePath string) error {
+	return fmt.Errorf("%s; repair state: %s; if needed remove the print-pc service with `sc.exe delete %s` and restore the event log with `wevtutil.exe sl %s /e:false`", message, statePath, serviceName, printServiceLog)
 }
 
 func uninstallPlatform() error {
@@ -97,9 +158,16 @@ func secureFolder(path string) error {
 	return applyACL(ctx, path, true)
 }
 
+func secureProtectedDirectory(path string) error {
+	return secureFolder(path)
+}
+
 func applyACL(ctx context.Context, path string, directory bool) error {
-	_ = directory
-	args := []string{path, "/inheritance:r", "/grant:r", "*S-1-5-18:(F)", "*S-1-5-32-544:(F)"}
+	permissions := "(F)"
+	if directory {
+		permissions = "(OI)(CI)(F)"
+	}
+	args := []string{path, "/inheritance:r", "/grant:r", "*S-1-5-18:" + permissions, "*S-1-5-32-544:" + permissions}
 	args = append(args, "/setowner", "*S-1-5-18")
 	if _, err := runWindowsCommand(ctx, "icacls.exe", args...); err != nil { return fmt.Errorf("cannot secure print-pc permissions") }
 	return nil

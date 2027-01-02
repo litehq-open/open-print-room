@@ -161,6 +161,7 @@ func TestAceDisallowedRead(t *testing.T) {
 		{"allow Everyone", buildACE(accessAllowedAceType, read, sidEveryone), true, true},
 		{"allow Users", buildACE(accessAllowedAceType, read, sidUsers), true, true},
 		{"write access for Everyone", buildACE(accessAllowedAceType, writeOnly, sidEveryone), true, true},
+		{"directory delete child for Everyone", buildACE(accessAllowedAceType, fileDeleteChild, sidEveryone), true, true},
 		{"deny Everyone", buildACE(accessDeniedAceType, read, sidEveryone), false, true},
 		{"callback allow Everyone", buildACE(accessAllowedCallbackAceType, read, sidEveryone), true, true},
 		{"callback allow SYSTEM", buildACE(accessAllowedCallbackAceType, read, sidSystem), false, true},

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -23,6 +24,25 @@ type Config struct {
 	JournalPath    string `json:"journal_path,omitempty"`
 	TimeoutMinutes int    `json:"timeout_minutes"`
 	PollSeconds    int    `json:"poll_seconds"`
+}
+
+// resolveConfigPaths anchors filesystem paths to the config file, because a
+// service's working directory is not the directory used by its installer.
+func resolveConfigPaths(configPath string, cfg Config) (Config, error) {
+	base, err := filepath.Abs(filepath.Dir(configPath))
+	if err != nil {
+		return Config{}, err
+	}
+	resolve := func(path string) string {
+		if path == "" || filepath.IsAbs(path) {
+			return path
+		}
+		return filepath.Join(base, path)
+	}
+	cfg.TempDir = resolve(cfg.TempDir)
+	cfg.JournalPath = resolve(cfg.JournalPath)
+	cfg.CAFile = resolve(cfg.CAFile)
+	return cfg, nil
 }
 
 // LoadConfig reads and validates the config file at path.

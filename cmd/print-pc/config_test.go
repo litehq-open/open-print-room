@@ -34,6 +34,29 @@ func writeConfigMap(t *testing.T, m map[string]any) string {
 	return path
 }
 
+func TestResolveConfigPathsAnchorsRelativePathsToConfig(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "settings", "print-pc.json")
+	cfg, err := resolveConfigPaths(config, Config{
+		TempDir:     "tmp",
+		JournalPath: filepath.Join("state", "journal.json"),
+		CAFile:      "ca.pem",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := filepath.Abs(filepath.Dir(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, got := range map[string]string{
+		"temp": cfg.TempDir, "journal": cfg.JournalPath, "ca": cfg.CAFile,
+	} {
+		if !filepath.IsAbs(got) || !strings.HasPrefix(got, base+string(os.PathSeparator)) {
+			t.Errorf("%s path = %q, want absolute path under %q", name, got, base)
+		}
+	}
+}
+
 func TestLoadConfigValid(t *testing.T) {
 	path := writeConfigMap(t, validConfigMap())
 	cfg, err := LoadConfig(path)

@@ -1801,7 +1801,8 @@ func TestIPPCreateJobSendDocument(t *testing.T) {
 		t.Fatalf("second Create-Job job-id = %d, want 2", id)
 	}
 	rateSafe()
-	ippExpectDocStatus(t, env, token, ippSendDocumentRequest(2, 2, true, ""), pdf, ipp.StatusSuccessfulOK)
+	_, _, resp = ippDoDoc(t, env, token, ippSendDocumentRequest(2, 2, true, ""), pdf)
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 	if after := env.ippSnapshot(); after.pending != 0 || after.jobs != 2 || after.files != 2 {
 		t.Fatalf("Send-Document completion state = %+v, want 0 pending and 2 jobs/files", after)
 	}
@@ -1840,6 +1841,8 @@ func TestIPPCreateJobSendDocument(t *testing.T) {
 		t.Errorf("Create-Job with changed options job-id = %d, want 4", id)
 	}
 	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(30, 4))
+	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	_, _, resp = ippDo(t, env, token, ippCancelJobRequest(31, 3))
 	ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
 
 	// Missing or false last-document is refused and drops the pending job.
@@ -1940,6 +1943,57 @@ func TestIPPCreateJobSendDocument(t *testing.T) {
 		t.Errorf("after owner Send-Document snapshot = %+v, want 0 pending and 3 jobs", snap)
 	}
 	env.ippAssertNoTempFiles()
+}
+
+func TestIPPMacTwoPrintSequenceRequestIDsRestartForEachJob(t *testing.T) {
+	env, _ := newIPPClockEnv(t, nil)
+	token := env.ippNewAddress("member-001", "harbour-front")
+	pdf := makeTestPDF(1)
+
+	// Each print starts request-ids over at 1. ID 4 creates the waiting job,
+	// ID 6 asks for it while the document for ID 5 is still in flight. The
+	// remaining IDs model the surrounding printer and queue attribute polls.
+	printOnce := func(copies int32, wantID int32) {
+		_, _, resp := ippDo(t, env, token, ippGetPrinterRequest(1))
+		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+		_, _, resp = ippDo(t, env, token, ippGetJobsRequest(2, ""))
+		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+		_, _, resp = ippDo(t, env, token, ippValidateJobRequest(3, "application/pdf"))
+		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+		attrs := []ipp.Attribute{ippReqInteger("copies", copies)}
+		_, _, resp = ippDo(t, env, token, ippCreateJobRequest(4, "application/pdf", attrs...))
+		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+		id := ippResponseJobID(t, resp)
+		if id != wantID { t.Fatalf("Create-Job request-id 4 returned %d, want %d", id, wantID) }
+		_, _, resp = ippDo(t, env, token, ippGetJobRequest(6, id))
+		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+		if reasons := ippStringsAttr(t, ippJobGroup(t, resp), "job-state-reasons"); len(reasons) != 1 || reasons[0] != "job-incoming" {
+			t.Fatalf("waiting Get-Job-Attributes reasons = %v, want job-incoming", reasons)
+		}
+		_, _, resp = ippDoDoc(t, env, token, ippSendDocumentRequest(5, id, true, ""), pdf)
+		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+		_, _, resp = ippDo(t, env, token, ippGetJobRequest(6, id))
+		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+		if reasons := ippStringsAttr(t, ippJobGroup(t, resp), "job-state-reasons"); len(reasons) != 1 || reasons[0] != "none" {
+			t.Fatalf("queued Get-Job-Attributes reasons = %v, want none", reasons)
+		}
+		_, _, resp = ippDo(t, env, token, ippGetJobsRequest(7, "not-completed"))
+		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+		_, _, resp = ippDo(t, env, token, ippGetPrinterRequest(8))
+		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+		_, _, resp = ippDo(t, env, token, ippGetJobsRequest(9, ""))
+		ippExpectStatus(t, resp, ipp.StatusSuccessfulOK)
+	}
+
+	printOnce(1, 1)
+	printOnce(1, 2)
+	printOnce(2, 3)
+	if got := len(env.ippJobs()); got != 3 {
+		t.Fatalf("same request-id sequence queued %d jobs, want 3", got)
+	}
+	if env.ippJobByID(1).Options.Copies != 1 || env.ippJobByID(2).Options.Copies != 1 || env.ippJobByID(3).Options.Copies != 2 {
+		t.Fatal("the two matching requests and changed-options request did not produce the expected three jobs")
+	}
 }
 
 func TestIPPCreateJobPendingLimit(t *testing.T) {
